@@ -143,6 +143,7 @@ fn Engine.make_volume(mut e: Engine, wanted: VolumeSetup) -> str needs { std.sys
         // Programs of any user may look around in it.
         let _ = linux.Sys.chmod(linux.HERE, linux.text(files)?.view_of(), 0o755, 0)?
         save("$VOLUMES/$name/volume.json", std.json.encode(saved))?
+        flush_directory(VOLUMES)?
     }
     if got is .Err(_) {
         discard("$VOLUMES/$name")
@@ -175,8 +176,7 @@ fn Engine.remove_volume(mut e: Engine, name: str) -> str needs { std.sys.Host, l
     let users: Vec<str> = []
     for n in e.users_of(name) { users.push(e.containers[n].saved.id.clone()) }
     if !users.is_empty() { fail problem(409, "remove $name: volume is in use - [${joined(users, ", ")}]") }
-    let trash = "$TRASH/${random_hex(16)}"
-    linux.rename("$VOLUMES/$name", trash) ?? fail problem(500, "remove $name: could not remove it from the disk")
+    let trash = retire("$VOLUMES/$name") ?? fail problem(500, "remove $name: could not remove it from the disk")
     let _ = e.volumes.remove(name)
     e.event("volume", "destroy", name, [("driver", "local")])
     e.untidy = true

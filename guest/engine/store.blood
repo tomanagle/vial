@@ -70,27 +70,6 @@ fn stack(layers: [str]) -> Vec<str> {
 
 fn Image.path(i: Image) -> str { "$IMAGES/${hex_of(i.id)}.json" }
 
-/// Writes a file so that it's either all there or not at all, even if the VM is cut off. Several processes
-/// may write the same one at once.
-fn save(path: str, bytes: [u8]) needs { linux.Sys } fails { std.os.Errno } { linux.rename(write_next(path, bytes)?, path)? }
-
-/// Writes what will take the place of a file, and returns its name for now.
-fn write_next(path: str, bytes: [u8]) -> str needs { linux.Sys } fails { std.os.Errno } {
-    let next = "$path.${linux.Sys.getpid()}.new"
-    let at = linux.open(std.path.parent(next) ?? "/", linux.O_PATH | linux.O_DIRECTORY)?
-    defer { let _ = linux.Sys.close(at) }
-    let name = std.path.file_name(next) ?? ""
-    let _ = (try linux.remove_file(at, name)).ok()
-    let fd = linux.create_file(at, name, 0o600)?
-    let got = try {
-        linux.write_all(fd, bytes)?
-        linux.write_out(fd)?
-    }
-    let _ = linux.Sys.close(fd)
-    if got is .Err(e) { fail e }
-    next
-}
-
 fn read_document(digest: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
     std.bytes.Bytes.from_vec(std.sys.Fs.read("$DOCUMENTS/${hex_of(digest)}")?)
 }

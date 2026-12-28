@@ -109,6 +109,7 @@ fn Engine.name_image(mut e: Engine, at: u64, name: str) -> bool needs { linux.Sy
     }
     // Right after each other, so that a power cut doesn't leave two images with the name.
     for (next, path) in ready { linux.rename(next, path)? }
+    flush_directory(IMAGES)?
     true
 }
 
@@ -180,10 +181,7 @@ fn Engine.remove_versions(mut e: Engine, wanted: str, platforms: Vec<str>, force
 priv fn Engine.forget_image(mut e: Engine, at: u64) -> Vec<Removed> needs { std.sys.Host, linux.Sys } fails { Problem } {
     let id = e.images[at].id.clone()
     let out: Vec<Removed> = []
-    let folder = linux.open(IMAGES, linux.O_PATH | linux.O_DIRECTORY) ?? fail problem(500, "could not open $IMAGES")
-    let removed = try linux.remove_file(folder, "${hex_of(id)}.json")
-    let _ = linux.Sys.close(folder)
-    if removed is .Err(_) { fail problem(500, "could not remove the image from the disk") }
+    erase_record(e.images[at].path()) ?? fail problem(500, "could not remove the image from the disk")
     for name in e.images[at].names.clone() {
         out.push(Removed { untagged: short_name(name), deleted: "" })
         e.event("image", "untag", id, [("name", short_name(name))])

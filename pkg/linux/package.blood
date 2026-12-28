@@ -9,7 +9,7 @@ Package {
             "sigwaitinfo", "unshare", "sethostname", "setdomainname", "setrlimit", "setgroups"
             "setresgid", "setresuid", "prctl", "setpriority", "sched_getaffinity", "sched_setaffinity", "open_by_handle_at", "syscall", "mmap", "munmap", "memcpy",
             "flistxattr", "fgetxattr", "sendfile", "splice"
-            "fchown", "fcntl", "pread", "lseek", "ftruncate", "fchmod", "fchmodat", "utimensat", "fsetxattr", "unlinkat", "linkat", "renameat", "fstatat", "statfs", "syncfs", "sync_file_range", "swapon", "fallocate"
+            "fchown", "fcntl", "pread", "lseek", "ftruncate", "fchmod", "fchmodat", "utimensat", "fsetxattr", "unlinkat", "linkat", "renameat", "fstatat", "statfs", "fsync", "syncfs", "sync_file_range", "swapon", "fallocate"
             "connect", "recvfrom", "sendto", "getsockname", "getpeername", "getsockopt", "setsockopt", "socketpair", "signalfd", "setns", "adjtimex", "posix_spawn", "posix_spawn_file_actions_init"
             "posix_spawn_file_actions_adddup2", "posix_spawn_file_actions_destroy", "posix_spawnattr_init"
             "posix_spawnattr_setflags", "posix_spawnattr_setsigmask"

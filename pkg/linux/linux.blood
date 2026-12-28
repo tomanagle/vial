@@ -65,6 +65,7 @@ pub shareable extern service Sys {
     fn adjust_clock(@ptr mut how: [u8]) -> i32 fails { std.os.Errno } = "adjtimex"
     fn swap_on(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "swapon"
     fn allocate(fd: i32, mode: i32, from: i64, size: i64) -> i32 fails { std.os.Errno } = "fallocate"
+    fn flush(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
     fn sync_disk(fd: i32) -> i32 fails { std.os.Errno } = "syncfs"
     fn sync_part(fd: i32, from: i64, size: i64, how: u32) -> i32 fails { std.os.Errno } = "sync_file_range"
     fn symlink(@ptr to: [u8], at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlinkat"

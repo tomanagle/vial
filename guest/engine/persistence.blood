@@ -1,0 +1,53 @@
+namespace engine
+
+// A record is durable once both its contents and its directory entry
+// have reached the disk. Writeback alone can lose the name after a cut.
+fn flush_directory(path: str) needs { linux.Sys } fails { std.os.Errno } {
+    let fd = linux.open(path, linux.O_DIRECTORY | linux.O_RDONLY)?
+    defer { let _ = linux.Sys.close(fd) }
+    let _ = linux.Sys.flush(fd)?
+}
+
+fn save(path: str, bytes: [u8]) needs { linux.Sys } fails { std.os.Errno } {
+    let next = write_next(path, bytes)?
+    let got = try linux.rename(next, path)
+    if got is .Err(e) {
+        let _ = (try linux.remove_file(linux.HERE, next)).ok()
+        fail e
+    }
+    flush_directory(std.path.parent(path) ?? "/")?
+}
+
+fn erase_record(path: str) needs { linux.Sys } fails { std.os.Errno } {
+    linux.remove_file(linux.HERE, path)?
+    flush_directory(std.path.parent(path) ?? "/")?
+}
+
+/// An acknowledged removal must survive even if the sweeper never runs.
+fn retire(path: str) -> str needs { linux.Sys, std.sys.Random } fails { std.os.Errno } {
+    let trash = "$TRASH/${random_hex(16)}"
+    linux.rename(path, trash)?
+    flush_directory(TRASH)?
+    flush_directory(std.path.parent(path) ?? "/")?
+    trash
+}
+
+/// Writes what will take the place of a file, and returns its name for now.
+fn write_next(path: str, bytes: [u8]) -> str needs { linux.Sys } fails { std.os.Errno } {
+    let next = "$path.${linux.Sys.getpid()}.new"
+    let at = linux.open(std.path.parent(next) ?? "/", linux.O_PATH | linux.O_DIRECTORY)?
+    defer { let _ = linux.Sys.close(at) }
+    let name = std.path.file_name(next) ?? ""
+    let _ = (try linux.remove_file(at, name)).ok()
+    let fd = linux.create_file(at, name, 0o600)?
+    let got = try {
+        linux.write_all(fd, bytes)?
+        let _ = linux.Sys.flush(fd)?
+    }
+    let _ = linux.Sys.close(fd)
+    if got is .Err(e) {
+        let _ = (try linux.remove_file(at, name)).ok()
+        fail e
+    }
+    next
+}

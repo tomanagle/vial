@@ -248,8 +248,8 @@ fn Engine.remove_network(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys 
         users.push("name:\"${e.containers[c].saved.name}\" id:\"${e.containers[c].saved.endpoints[i].id[0..12]}\"")
     }
     if !users.is_empty() { fail problem(403, "error while removing network: network ${s.name} has active endpoints ($users)") }
+    erase_record("$NETWORKS/${s.id}.json") ?? fail problem(500, DISK_FAILED)
     if e.networks[n].link != 0 { let _ = (try linux.remove_link(e.routes, e.networks[n].bridge_name())).ok() }
-    let _ = (try std.sys.Fs.remove("$NETWORKS/${s.id}.json")).ok()
     e.networks[n].gone = true
     e.networks[n].link = 0
     e.event("network", "destroy", s.id, [("name", s.name), ("type", "bridge")])
