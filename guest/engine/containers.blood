@@ -122,7 +122,7 @@ fn Engine.load_containers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
             e.inventory.missing("$folder/container.json")
             continue
         }
-        let terms: Terms = oci.read_json<Terms>(saved.terms) ?? { e.inventory.missing("$folder/container.json"); continue }
+        let terms = effective_terms(saved.terms) ?? { e.inventory.missing("$folder/container.json"); continue }
         // One that was about to start may not have it in writing yet. What it wrote wasn't saved with any care.
         if terms.auto_remove && (saved.started > 0 || (try std.sys.Fs.stat("$folder/work/${oci.PASSING}")) is .Ok(_)) {
             discard(folder)
@@ -172,16 +172,8 @@ priv fn Container.starts_again(c: Container) -> bool {
 fn Engine.create_container(mut e: Engine, name: str, body: [u8], platform: Option<oci.Platform>, given: Option<Image>) -> u64 needs { std.sys.Host, linux.Sys } fails { Problem } {
     let setup = oci.read_json<Setup>(body) ?? fail problem(400, "invalid container config")
     let extras = oci.read_json<Extras>(body) ?? fail problem(400, "invalid container config")
-    let terms: Terms = if extras.host_config.is_empty() || extras.host_config == "null" {
-        std.Default.default()
-    } else {
-        oci.read_json<Terms>(extras.host_config) ?? fail problem(400, "invalid HostConfig")
-    }
-    if terms.clone().unsupported() is .Some(option) { fail problem(501, "Vial doesn't support $option yet") }
-    terms.check_modes()?
+    let terms = effective_terms(extras.host_config)?
     if terms.uts_mode == "host" && !setup.hostname.is_empty() { fail problem(400, "conflicting options: hostname and the UTS mode") }
-    terms.restart_policy.check()?
-    if terms.auto_remove && !(terms.restart_policy.name is "" | "no") { fail problem(400, "can't create 'AutoRemove' container with restart policy") }
     if !setup.stop_signal.is_empty() && signal_number(setup.stop_signal) is .None { fail problem(400, "invalid signal: ${setup.stop_signal}") }
 
     let image = given.clone() ?? e.images[e.find_image(setup.image)?].choose(platform)?
@@ -211,21 +203,12 @@ fn Engine.create_container(mut e: Engine, name: str, body: [u8], platform: Optio
         // It could be renamed.
         let o = e.find_container(other) ?? fail problem(400, "No such container: $other")
         let id = e.containers[o].saved.id.clone()
-        extras.host_config = extras.host_config.replace("\"container:$other\"", "\"container:$id\"")
-        let (before, after) = ("container:$other", "container:$id")
-        if terms.network_mode == before { terms.network_mode = after.clone() }
-        if terms.pid_mode == before { terms.pid_mode = after.clone() }
-        if terms.ipc_mode == before { terms.ipc_mode = after }
-    }
-    // People who ask see what they get, even if they didn't choose it.
-    for mode in ["IpcMode", "CgroupnsMode"] { extras.host_config = extras.host_config.replace("\"$mode\":\"\"", "\"$mode\":\"private\"") }
-    if terms.network_mode is "" | "default" {
-        extras.host_config = extras.host_config.replace("\"NetworkMode\":\"default\"", "\"NetworkMode\":\"$DEFAULT\"")
+        terms.resolve_partner(other, id)
     }
     if setup.hostname.is_empty() { setup.hostname = id[0..12].clone() }
     let saved = Saved {
         id: id.clone(), name: named, created: std.sys.Clock.wall().ns, image: image.id.clone(), manifest: image.manifest.clone(), config: image.config.clone(), layers: image.layers.clone()
-        setup, terms: if extras.host_config.is_empty() { "{}" } else { extras.host_config }, command
+        setup, terms: terms.record(extras.host_config)?, command
         started: 0, finished: 0, exit_code: 0, error: "", out_of_memory: false, running: false, stopped: false, restarts: 0
         endpoints, mounts: [], ours: false, machine: e.for_machines
     }

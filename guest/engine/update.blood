@@ -42,7 +42,7 @@ fn Engine.update_container(mut e: Engine, n: u64, c: u64, body: [u8]) needs { st
         fail problem(400, "$failed: Memory limit should be smaller than already set memoryswap limit, update the memoryswap at the same time")
     }
     let text = merge(old, wanted, changed).encode()
-    let terms = oci.read_json<Terms>(text) ?? fail problem(400, "invalid update config")
+    let terms = effective_terms(text)?
     let all = limits(terms, [])?
     // Only what changes, because a program in the container may have changed the rest.
     let news = limits(only(terms, changed), [])?
@@ -99,7 +99,7 @@ priv fn only(t: Terms, names: Vec<str>) -> Terms {
 
 /// Remembers a container's new terms.
 fn Engine.container_updated(mut e: Engine, c: u64, terms: str) needs { linux.Sys, std.sys.Clock } fails { Problem } {
-    let parsed = oci.read_json<Terms>(terms) ?? fail problem(400, "invalid update config")
+    let parsed = effective_terms(terms)?
     let next = e.containers[c].saved.clone()
     next.terms = terms.clone()
     next.persist()?

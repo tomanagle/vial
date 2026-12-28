@@ -1,0 +1,22 @@
+namespace engine
+
+test "host settings round trip with resolved namespaces and untouched extensions" {
+    let raw = r#"{"NetworkMode" : "container:web","PidMode":"container:web","Extension":{"Name":"container:web"},"IpcMode":""}"#
+    let t = effective_terms(raw)?
+    t.resolve_partner("web", "1234")
+    let saved = t.record(raw)?
+    let restored = effective_terms(saved)?
+    assert restored.network_mode == "container:1234" && restored.pid_mode == t.pid_mode
+    assert restored.ipc_mode == "private" && restored.cgroupns_mode == "private"
+    assert restored.shm_size == 67108864 && restored.restart_policy.name == "no"
+    let shown = std.json.Cursor.new(whole_terms(saved, restored, "client"))
+    assert shown.field("Extension")?.str_or("Name", "")? == "container:web"
+    assert shown.str_or("NetworkMode", "")? == "container:1234"
+    assert restored.record(saved)? == saved
+}
+
+test "absent and empty network modes use the same bridge" {
+    for raw in ["", "null", "{}", r#"{"NetworkMode":"default"}"#] {
+        assert effective_terms(raw)?.network_mode == DEFAULT
+    }
+}

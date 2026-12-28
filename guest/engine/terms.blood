@@ -69,3 +69,55 @@ priv fn list_json(words: [str]) -> str {
 priv fn says_nothing(json: str) -> bool {
     json is "null" | "\"\"" | "0" | "{}" | "{\"Type\":\"\",\"Config\":{}}" | "{\"Type\":\"\",\"Config\":null}" | "{\"Name\":\"\",\"MaximumRetryCount\":0}" | "{\"Name\":\"\"}"
 }
+
+/// Apply defaults and validate complete host settings at creation, restore
+/// and update. A partial update must first be merged with the stored record.
+fn effective_terms(raw: str) -> Terms fails { Problem } {
+    let t: Terms = if raw is "" | "null" { std.Default.default() } else {
+        oci.read_json<Terms>(raw) ?? fail problem(400, "invalid HostConfig")
+    }
+    if t.clone().unsupported() is .Some(option) { fail problem(501, "Vial doesn't support $option yet") }
+    t.check_modes()?
+    t.restart_policy.check()?
+    if t.auto_remove && !(t.restart_policy.name is "" | "no") { fail problem(400, "can't create 'AutoRemove' container with restart policy") }
+    t.network_mode = t.main_network()
+    if t.ipc_mode.is_empty() { t.ipc_mode = "private" }
+    if t.cgroupns_mode.is_empty() { t.cgroupns_mode = "private" }
+    if t.restart_policy.name.is_empty() { t.restart_policy.name = "no" }
+    t.shm_size = t.memory_size()
+    t
+}
+
+/// Only namespace references follow the partner's immutable ID. A command,
+/// mount or extension field containing the same text must be left alone.
+fn Terms.resolve_partner(mut t: Terms, name: str, id: str) {
+    let before = "container:$name"
+    if t.network_mode == before { t.network_mode = "container:$id" }
+    if t.pid_mode == before { t.pid_mode = "container:$id" }
+    if t.ipc_mode == before { t.ipc_mode = "container:$id" }
+}
+
+/// Keep compatibility fields that we don't model, without string
+/// substitutions in JSON or copying inspection-only fields into storage.
+fn Terms.record(t: Terms, raw: str) -> str fails { Problem } {
+    let fields = [
+        ("NetworkMode", std.json.encode(t.network_mode)), ("IpcMode", std.json.encode(t.ipc_mode))
+        ("PidMode", std.json.encode(t.pid_mode)), ("CgroupnsMode", std.json.encode(t.cgroupns_mode))
+        ("ShmSize", std.json.encode(t.shm_size)), ("RestartPolicy", std.json.encode(t.restart_policy))
+    ]
+    let out = "{"
+    for (name, value) in fields { out.push("\"$name\":$value,") }
+    let cursor = std.json.Cursor.new(if raw is "" | "null" { "{}" } else { raw.clone() })
+    let copied = try {
+        while cursor.next_field()? is .Some(f) {
+            let name = f.key_str()?
+            let managed = false
+            for (key, _) in fields { if key == name { managed = true; break } }
+            if managed { continue }
+            let value = std.bytes.to_str(f.value.raw()?) ?? "null"
+            out.push("${std.json.encode(name)}:$value,")
+        }
+    }
+    if copied is .Err(_) { fail problem(400, "invalid HostConfig") }
+    "${out[0..out.len()-1]}}"
+}
