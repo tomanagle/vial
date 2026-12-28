@@ -1,5 +1,7 @@
 # Vial build. `make help` lists the targets.
 SHELL := /bin/bash
+# Blood builds share one compiler store. A concurrent invocation supersedes the previous one.
+.NOTPARALLEL:
 export PATH := /opt/homebrew/bin:$(PATH)
 BLOOD ?= $(HOME)/.blood/bin/blood
 
@@ -12,16 +14,19 @@ LINUX_TARGET   := aarch64-unknown-linux-musl
 # "-" signs for this Mac only. Releases will need a Developer ID.
 SIGN_ID        ?= -
 
-BLOOD_SOURCES := $(shell find pkg apps guest tests -name '*.blood' ! -name '*_tests.blood') workspace.blood
+BLOOD_SOURCES := $(shell find pkg apps guest tests -name '*.blood' ! -name '*_tests.blood') workspace.blood package.lock
 LINUX_PROGRAMS := init engine agent runtime minder
 SYSROOT       := build/sysroot/VERSIONS
 
-.PHONY: help all setup check test boot-test vm-test container-test docker-test stress-test power-test kernel fex graphics sysroot
+.PHONY: help all programs setup check test boot-test vm-test container-test docker-test stress-test power-test kernel fex graphics sysroot
 
 help: ## List the targets
 	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
 
 all: build/app/bin/vial ## Build Vial into build/app
+
+# Also used on build hosts with a Linux sysroot but no Docker daemon.
+programs: build/vial build/viald build/fetch build/resolve build/domains build/desktop build/menubar $(LINUX_PROGRAMS:%=build/%) build/probe ## Compile every Mac and Linux program
 
 setup: ## Install the Linux linker
 	@test -x "$(BLOOD)" || { echo "Install Blood first: https://github.com/anomalyco/blood" >&2; exit 1; }

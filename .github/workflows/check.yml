@@ -1,0 +1,55 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sysroot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the guest C library and headers
+        run: |
+          make sysroot
+          tar -C build -czf sysroot.tar.gz sysroot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sysroot
+          path: sysroot.tar.gz
+          retention-days: 1
+
+  check:
+    needs: sysroot
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sysroot
+      - name: Install Blood 0.0.19 and the Linux linker
+        run: |
+          mkdir -p build "$HOME/.blood/bin"
+          tar -C build -xzf sysroot.tar.gz
+          touch build/sysroot/VERSIONS
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-macos-arm64.tar.gz -o blood.tar.gz
+          echo "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128  blood.tar.gz" | shasum -a 256 -c -
+          tar -C "$HOME/.blood/bin" -xzf blood.tar.gz
+          "$HOME/.blood/bin/blood" --frozen pkg fetch
+          command -v ld.lld || brew install lld
+      - name: Check and lint
+        run: make check
+      - name: Run unit tests
+        run: make test
+      - name: Compile Mac and Linux programs
+        run: make programs
