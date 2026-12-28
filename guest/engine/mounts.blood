@@ -373,6 +373,7 @@ fn Engine.make_mounts(mut e: Engine, wanted: Vec<Asked>) -> Vec<Mounted> needs {
 
 /// Removes the volumes that were made for a container, unless another one uses them too.
 fn Engine.drop_nameless(mut e: Engine, mounts: Vec<Mounted>) needs { std.sys.Host, linux.Sys } {
+    if !e.inventory.complete() { return }
     for m in mounts {
         if m.nameless { let _ = (try e.remove_volume(m.name)).ok() }
     }

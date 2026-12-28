@@ -85,11 +85,11 @@ fn Network.new(move saved: SavedNetwork) -> Network {
 
 /// Reads the networks that were made before, and makes the ones that are always there.
 fn Engine.load_networks(mut e: Engine) needs { std.sys.Host, linux.Sys } {
-    for entry in std.sys.Fs.list(NETWORKS) ?? [] {
-        if !entry.name.ends_with(".json") { continue }
-        let path = "$NETWORKS/${entry.name}"
+    for file in e.inventory.names(NETWORKS) {
+        if !file.ends_with(".json") { continue }
+        let path = "$NETWORKS/$file"
         let saved = oci.read_json<SavedNetwork>(std.sys.Fs.read(path) ?? []) ?? {
-            std.sys.Stdio.eprintln("engine: could not read $path")
+            e.inventory.missing(path)
             continue
         }
         e.networks.push(Network.new(saved))

@@ -14,6 +14,9 @@ fn Engine.answer(mut e: Engine, n: u64, r: http1.Request, body: std.bytes.Bytes)
     // People can still look, and end what takes too long.
     let ends = path.len() == 3 && path[0] == "containers" && path[2] is "kill" | "stop" | "wait"
     if e.stopping && r.method != "GET" && !ends { fail problem(503, "Vial is stopping") }
+    if !e.inventory.complete() && r.method == "POST" && path.len() == 2 && path[1] == "prune" {
+        fail problem(503, e.inventory.warnings[0])
+    }
     if path.len() > 2 && path[0] == "vial" && path[1] == "machines" {
         for _ in 0..2 { let _ = path.remove(0) ?? "" }
         e.answer_about_machines(n, r, t, path, body)?

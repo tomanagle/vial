@@ -91,10 +91,10 @@ fn read_backing(name: str, options: Option<Map<str, str>>) -> Backing fails { Pr
 
 /// Reads the volumes that were made before.
 fn Engine.load_volumes(mut e: Engine) needs { std.sys.Host, linux.Sys } {
-    for entry in std.sys.Fs.list(VOLUMES) ?? [] {
-        let name = entry.name.clone()
+    for file in e.inventory.names(VOLUMES) {
+        let name = file.clone()
         let saved = oci.read_json<SavedVolume>(std.sys.Fs.read("$VOLUMES/$name/volume.json") ?? []) ?? {
-            std.sys.Stdio.eprintln("engine: could not read $VOLUMES/$name/volume.json")
+            e.inventory.missing("$VOLUMES/$name/volume.json")
             // Its files may still matter to someone.
             SavedVolume { name: name.clone(), created: 0, options: .None, labels: .None }
         }

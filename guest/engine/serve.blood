@@ -39,6 +39,7 @@ struct Engine {
     profile: oci.Profile
     /// Some layers may not be in use any more.
     unused: bool
+    inventory: Inventory
     /// There's something in the trash.
     untidy: bool
     /// The process that empties the trash, or 0.
@@ -107,7 +108,7 @@ priv fn prepare() -> Engine needs { std.sys.Host, linux.Sys } fails { Problem } 
         routes: linux.open_netlink(linux.ROUTES) ?? fail problem(500, "could not set up networks")
         timers: [], projects: [], next_look: 0, presser: (0, 0), events: std.VecDeque.new(), strangers: []
         profile: oci.read_json<oci.Profile>(list) ?? fail problem(500, "/etc/seccomp.json isn't valid")
-        unused: true, untidy: true, sweeper: 0, chores: [], stopping: false, mac: linux.open_mac(), for_machines: false
+        unused: true, inventory: Inventory { warnings: [] }, untidy: true, sweeper: 0, chores: [], stopping: false, mac: linux.open_mac(), for_machines: false
     }
     for (kind, fd) in [
         (LISTENER, linux.listen_vsock(ports.DOCKER) ?? fail problem(500, "could not listen for requests"))

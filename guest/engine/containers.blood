@@ -119,17 +119,17 @@ fn Engine.load_containers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
         if entry.kind == .Dir { e.chore([RUNTIME, "clean", "vial/${entry.name}"]) }
     }
     let left: Vec<Mounted> = []
-    for entry in std.sys.Fs.list(CONTAINERS) ?? [] {
-        let folder = "$CONTAINERS/${entry.name}"
+    for file in e.inventory.names(CONTAINERS) {
+        let folder = "$CONTAINERS/$file"
         let bytes = std.sys.Fs.read("$folder/container.json") ?? {
-            discard(folder)
+            e.inventory.missing("$folder/container.json")
             continue
         }
         let saved = oci.read_json<Saved>(bytes) ?? {
-            std.sys.Stdio.eprintln("engine: could not read $folder/container.json")
+            e.inventory.missing("$folder/container.json")
             continue
         }
-        let terms: Terms = oci.read_json<Terms>(saved.terms) ?? std.Default.default()
+        let terms: Terms = oci.read_json<Terms>(saved.terms) ?? { e.inventory.missing("$folder/container.json"); continue }
         // One that was about to start may not have it in writing yet. What it wrote wasn't saved with any care.
         if terms.auto_remove && (saved.started > 0 || (try std.sys.Fs.stat("$folder/work/${oci.PASSING}")) is .Ok(_)) {
             discard(folder)

@@ -1,0 +1,67 @@
+namespace engine
+
+// Absence from a partial scan is never evidence that a file is unused.
+struct Inventory { warnings: Vec<str> }
+
+fn Inventory.complete(i: Inventory) -> bool { i.warnings.is_empty() }
+
+fn Inventory.missing(mut i: Inventory, path: str) needs { std.sys.Stdio } {
+    let warning = "Could not read $path. Cleanup paused. Preserve the disk and repair the metadata before restarting Vial."
+    std.sys.Stdio.eprintln("engine: $warning")
+    if i.warnings.len() < 10 { i.warnings.push(warning) }
+}
+
+fn Inventory.names(mut i: Inventory, folder: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = std.sys.Fs.list(folder) ?? { i.missing(folder); return [] }
+    let names: Vec<str> = []
+    for entry in entries { names.push(entry.name.clone()) }
+    names
+}
+
+/// Gets rid of what nothing needs any more, in the background.
+fn Engine.tidy(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    if !e.inventory.complete() { return }
+    // Someone may be about to use layers that no image has yet.
+    let pulling = e.is_busy_with_images()
+    for p in e.pulls { pulling = pulling || p.busy }
+    if e.unused && !pulling {
+        e.unused = false
+        let layers: Map<str, bool> = Map.new()
+        let documents: Map<str, bool> = Map.new()
+        for i in e.images {
+            let _ = documents.put(hex_of(i.id), true)
+            for v in i.versions() {
+                for l in v.layers { let _ = layers.put(hex_of(l), true) }
+                let _ = documents.put(hex_of(v.manifest), true)
+                let _ = documents.put(hex_of(v.config), true)
+            }
+            for d in i.others {
+                let _ = layers.put(hex_of(d), true)
+                let _ = documents.put(hex_of(d), true)
+            }
+        }
+        for c in e.containers {
+            if c.gone { continue }
+            for l in c.saved.layers { let _ = layers.put(hex_of(l), true) }
+            let _ = documents.put(hex_of(c.saved.config), true)
+        }
+        let any = false
+        for entry in std.sys.Fs.list(LAYERS) ?? [] {
+            if layers.contains(entry.name) || entry.name.starts_with("new-") { continue }
+            discard("$LAYERS/${entry.name}")
+            any = true
+        }
+        for entry in if any { std.sys.Fs.list(BLOBS) ?? [] } else { [] } {
+            let diff_id = std.sys.Fs.read_text("$BLOBS/${entry.name}") ?? continue
+            if !layers.contains(hex_of(diff_id)) { discard("$BLOBS/${entry.name}") }
+        }
+        for entry in std.sys.Fs.list(DOCUMENTS) ?? [] {
+            if !documents.contains(entry.name) { discard("$DOCUMENTS/${entry.name}") }
+        }
+        e.untidy = true
+    }
+    if e.untidy && e.sweeper == 0 && !e.is_measuring() {
+        e.untidy = false
+        e.sweeper = e.chore([SELF, "sweep"])
+    }
+}

@@ -133,12 +133,15 @@ fn status(home: client.Home) -> u8 needs { std.sys.Host, std.os.Libc } {
     say("  Resources   ${facts.cpus} CPUs, up to ${facts.memory / 1048576} MB of memory")
     if (try std.sys.Fs.stat(home.disk())) is .Ok(disk) { say("  Disk        ${disk.len / GIB} GiB capacity") }
     say("  Docker      unix://${home.docker_socket()}")
-    0
+    for warning in facts.warnings { say("  Warning     $warning") }
+    if facts.warnings.is_empty() { 0 } else { 5 }
 }
 
 /// The parts of Docker's answer about itself that we show.
-@derive(std.Json, Copy)
+@derive(std.Json)
 priv struct Facts {
+    @std.Json(rename: "Warnings", default: true)
+    warnings: Vec<str>
     @std.Json(rename: "ContainersRunning")
     running: u64
     @std.Json(rename: "ContainersStopped")
