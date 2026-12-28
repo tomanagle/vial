@@ -1,0 +1,125 @@
+namespace gpu
+
+/// A graphics card without a screen. Programs in the guest use it through Vulkan, with the driver "Venus" of Mesa.
+///
+/// Nothing is drawn or computed here. Each program in the guest gets a process of its own on the Mac, which has the
+/// Mac's driver and does what the program says. The two then talk through memory that they share, and this device only
+/// introduces them to each other. It speaks to these processes the way `virglrenderer` does with its render server.
+///
+/// One thread runs `serve`, and it sleeps on a semaphore until something in the guest opens the card.
+pub linear struct Card {
+    priv device: virtio.Device
+    /// How to start the program that starts the others.
+    priv program: Vec<str>
+    /// What Mesa wants to know about that program.
+    priv abilities: std.bytes.Bytes
+    /// How many addresses there are for shared memory.
+    priv room: u64
+    priv watch: i32
+    priv bell: std.sync.Semaphore
+    /// Set while the bell was rung and nobody heard it yet.
+    priv rung: std.sync.Atomic<bool>
+    priv closing: std.sync.Atomic<bool>
+}
+
+const GRAPHICS_DEVICE: u32 = 16
+const FEATURE_3D: u64 = 1
+const FEATURE_NAMES: u64 = 1 << 2
+const FEATURE_BLOBS: u64 = 1 << 3
+const FEATURE_CONTEXT_KINDS: u64 = 1 << 4
+/// One for commands, and one for the cursor of a screen, which stays empty.
+const GRAPHICS_QUEUES: u64 = 2
+
+/// How long the program stays after the last one in the guest closed the card. In nanoseconds.
+const REST: u64 = 10000000000
+
+/// A card that shows shared memory to the guest at the addresses in `window`.
+pub fn Card.new(line: u32, window: bus.Span, program: [str], abilities: std.bytes.Bytes) -> Card needs { bus.Watch } fails { bus.Error } {
+    // No events, no screens, and one kind of context.
+    let config = std.bytes.Bytes.zeroed(16)
+    config.put_u32_le(12, 1)
+    let watch = bus.Watch.open_watch()?
+    let features = virtio.FEATURE_EVENT_INDEX | FEATURE_3D | FEATURE_NAMES | FEATURE_BLOBS | FEATURE_CONTEXT_KINDS
+    let device = virtio.Device.new(GRAPHICS_DEVICE, line, features, GRAPHICS_QUEUES, virtio.QUEUE_MAX, move config)
+    device.share(window)
+    let words: Vec<str> = []
+    for word in program { words.push(word.clone()) }
+    Card {
+        device: move device
+        program: move words
+        abilities: abilities.clone()
+        room: window.len
+        watch
+        bell: std.sync.Semaphore.new(0)
+        rung: std.sync.Atomic.new(false)
+        closing: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn Card.free(move c: Card) needs { bus.Watch } {
+    let Card { device, watch, .. } = move c
+    device.free()
+    bus.Watch.close_watch(watch)
+}
+
+pub fn Card.read(c: Card, offset: u64, size: u32) -> u64 { c.device.read(offset, size) }
+
+pub fn Card.write(c: Card, offset: u64, value: u32) needs { bus.Irq, bus.Watch } {
+    match c.device.write(offset, value) {
+        .Nothing => {}
+        .Wake => c.wake()
+        .Retire => {
+            c.wake()
+            c.device.wait_until_idle()
+        }
+    }
+}
+
+/// Makes `serve` return. Nothing answers the guest after that.
+pub fn Card.close(c: Card) needs { bus.Watch } {
+    c.closing.store(true, .SeqCst)
+    c.wake()
+}
+
+/// The thread may be waiting for the bell or for the watch.
+priv fn Card.wake(c: Card) needs { bus.Watch } {
+    bus.Watch.wake(c.watch)
+    if !c.rung.swap(true, .AcqRel) { c.bell.release(1) }
+}
+
+/// Does what the guest asks for until `close`. Call it once.
+pub fn Card.serve(c: Card) needs { bus.Ram, bus.Irq, bus.Watch, bus.Graphics } fails { bus.Error } {
+    // The machine can't reset the device once nobody answers, so always let go of it.
+    defer c.device.release()
+    let desk = Desk.new(c.program, c.abilities, c.room, c.watch)
+    defer desk.close()
+    let queue = virtio.Queue.closed()
+    let chain = virtio.Chain {}
+    let news: Vec<bus.News> = []
+    loop {
+        news.clear()
+        if desk.is_empty() {
+            c.bell.acquire(1)
+            let _ = c.rung.swap(false, .AcqRel)
+        } else {
+            bus.Watch.wait(c.watch, mut news, if desk.has_contexts() { bus.FOREVER } else { REST })?
+            if news.is_empty() && !desk.has_contexts() { desk.close() }
+        }
+        if c.closing.load(.SeqCst) { return }
+        match c.device.changes() {
+            .Nothing => {}
+            .Started => { queue = c.device.queue(0) }
+            .Retired => {
+                queue = virtio.Queue.closed()
+                desk.close()
+                c.device.release()
+            }
+        }
+        for n in news { desk.hear(n.token, mut queue) }
+        loop {
+            while queue.pop(mut chain) { desk.obey(mut chain, mut queue) }
+            if queue.should_interrupt() { c.device.interrupt() }
+            if !queue.listen() { break }
+        }
+    }
+}

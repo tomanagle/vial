@@ -1,0 +1,51 @@
+Find everything in the program's own folder.
+
+The server starts itself again for each program in the VM, from the path that it was installed at. Ours can be
+anywhere, so it asks macOS where it is. And it used to try the names of several Vulkan drivers, which macOS looks
+for in many places. Ours is next to it, and it shouldn't use any other.
+
+diff --git a/server/render_worker.c b/server/render_worker.c
+index 6073cf59..00c3619b 100644
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -436,6 +436,8 @@ render_worker_jail_detach_workers(struct render_worker_jail *jail)
+ #if defined(ENABLE_RENDER_SERVER_WORKER_PROCESS) && defined(__APPLE__)
+ 
+ #include <crt_externs.h>
++#include <limits.h>
++#include <mach-o/dyld.h>
+ #include <spawn.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -457,7 +459,12 @@ render_worker_spawn(const struct render_context_args *ctx_args)
+ {
+    /* for devenv without installing server */
+    char *const server_path = getenv("RENDER_SERVER_EXEC_PATH");
+-   const char *exec_path = server_path ? server_path : RENDER_SERVER_EXEC_PATH;
++   /* Vial: the workers are this very program, wherever it is */
++   char own_path[PATH_MAX];
++   uint32_t own_path_size = sizeof(own_path);
++   if (!server_path && _NSGetExecutablePath(own_path, &own_path_size) != 0)
++      return -1;
++   const char *exec_path = server_path ? server_path : own_path;
+ 
+    char fd_str[16];
+    char id_str[16];
+diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
+index dc1f42c4..fb79a3f9 100644
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -43,11 +43,8 @@ vkr_library_load(struct vulkan_library *lib)
+       return true;
+ 
+ #ifdef __APPLE__
+-   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+-   if (lib->handle == NULL)
+-      lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+-   if (lib->handle == NULL)
+-      lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
++   /* Vial: only the driver that comes with this program */
++   lib->handle = dlopen("@executable_path/libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+ #else
+    lib->handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)

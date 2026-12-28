@@ -1,0 +1,100 @@
+namespace gpu
+
+// What we say to `virgl_render_server`, in the words of its server/render_protocol.h. That changes from one version to
+// the next, so ours comes with the version of the program that Vial brings along, and `graphics/check.c` compares the
+// two when it's built. On macOS, each message starts with its size, with the highest byte first.
+
+/// Venus, nothing else, and fences that are reported by themselves.
+/// `VENUS | NO_VIRGL | THREAD_SYNC | ASYNC_FENCE_CB | RENDER_SERVER`
+const STARTER_FLAGS: u32 = 0x3c2
+/// `VIRGL_RESOURCE_FD_SHM`
+const SHARED_MEMORY: u32 = 2
+/// How much a message with commands has room for. The rest follows in another one.
+const COMMANDS_FIRST: u64 = 256
+const NAME_ROOM: u64 = 32
+
+priv fn begin(mut to: std.bytes.Bytes, size: u64, operation: u32) {
+    push_size(mut to, size)
+    to.push_u32_le(operation)
+}
+
+priv fn push_size(mut to: std.bytes.Bytes, size: u64) {
+    for shift in [24u64, 16, 8, 0] { to.push_byte((size >> shift & 0xff).to_u8()) }
+}
+
+/// The first thing that the program that starts the others hears.
+fn begin_starter(mut to: std.bytes.Bytes) {
+    begin(mut to, 8, 1)
+    to.push_u32_le(STARTER_FLAGS)
+}
+
+/// Its answer is one byte, 1 when it worked, together with a socket.
+fn start_context(mut to: std.bytes.Bytes, id: u32) {
+    begin(mut to, 8 + NAME_ROOM, 3)
+    to.push_u32_le(id)
+    // A name can change how it treats a program, and guests don't get to choose that.
+    let end = to.len() + NAME_ROOM
+    to.push_str("vial")
+    to.resize(end, 0)
+}
+
+fn end_context(mut to: std.bytes.Bytes, id: u32) {
+    begin(mut to, 8, 4)
+    to.push_u32_le(id)
+}
+
+/// The first thing that a process for a context hears, together with the board and the pipe.
+fn begin_context(mut to: std.bytes.Bytes, kind: u32, board_size: u64) {
+    begin(mut to, 16, 1)
+    to.push_u32_le(kind)
+    to.push_u64_le(board_size)
+}
+
+/// Its answer is 64 bytes, which `piece_kind` and `piece_caching` read, together with a file.
+fn ask_for_piece(mut to: std.bytes.Bytes, piece: u32, thing: u64, size: u64, flags: u32) {
+    begin(mut to, 32, 2)
+    to.push_u32_le(piece)
+    to.push_u64_le(thing)
+    to.push_u64_le(size)
+    to.push_u32_le(flags)
+    to.push_u32_le(0)
+}
+
+fn piece_kind(answer: [u8]) -> u32 { std.bytes.load_u32_le(answer, 4) }
+fn piece_caching(answer: [u8]) -> u32 { std.bytes.load_u32_le(answer, 8) & 0xf }
+
+/// Goes together with the file.
+fn take_piece(mut to: std.bytes.Bytes, piece: u32, size: u64) {
+    begin(mut to, 32, 3)
+    to.push_u32_le(piece)
+    to.push_u32_le(SHARED_MEMORY)
+    to.push_u32_le(0)
+    to.push_u64_le(size)
+    to.push_u64_le(0)
+}
+
+fn drop_piece(mut to: std.bytes.Bytes, piece: u32) {
+    begin(mut to, 8, 4)
+    to.push_u32_le(piece)
+}
+
+fn pass_on(mut to: std.bytes.Bytes, commands: [u8]) {
+    let first = std.num.min(commands.len(), COMMANDS_FIRST)
+    begin(mut to, 8 + COMMANDS_FIRST, 5)
+    to.push_u32_le(commands.len().to_u32())
+    let end = to.len() + COMMANDS_FIRST
+    to.push_bytes(commands[0..first])
+    to.resize(end, 0)
+    if commands.len() == first { return }
+    push_size(mut to, commands.len() - first)
+    to.push_bytes(commands[first..commands.len()])
+}
+
+/// Has the process put `number` on the board, at the place of `ring`.
+fn ask_for_number(mut to: std.bytes.Bytes, ring: u32, number: u32) {
+    begin(mut to, 16, 6)
+    // Other fences may be done together with this one.
+    to.push_u32_le(1)
+    to.push_u32_le(ring)
+    to.push_u32_le(number)
+}

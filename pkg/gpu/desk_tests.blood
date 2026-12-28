@@ -1,0 +1,473 @@
+namespace gpu
+
+/// What a test sees of the programs on the Mac, and what it has them do.
+shareable service Backstage {
+    /// How many files are open: sockets, pipes, boards and memory.
+    fn open_files() -> u64
+    /// What was said to a file since the last time, without the sizes: `OPERATION:FIRST NUMBER`, and `+` for each file.
+    fn heard(fd: i32) -> str
+    /// How many programs were started that start others.
+    fn starters() -> u64
+    /// Has everything that's said to a file, and every answer from it, fail from now on.
+    fn cut(fd: i32)
+    /// How the next pieces of memory are: their kind, and how much there really is.
+    fn next_pieces(kind: u32, size: u64)
+    /// Has every process say that it has come this far.
+    fn reach(number: u32)
+    /// Where the guest sees shared memory.
+    fn shown() -> Vec<bus.Span>
+}
+
+struct Theatre {
+    open: Vec<i32>
+    last: i32
+    said: Vec<(i32, str)>
+    starters: u64
+    cut: Vec<i32>
+    kind: u32
+    size: u64
+    number: u32
+    shown: Vec<bus.Span>
+}
+
+priv fn new_theatre() -> Theatre {
+    Theatre { open: [], last: 100, said: [], starters: 0, cut: [], kind: SHARED_MEMORY, size: 1 << 30, number: 0, shown: [] }
+}
+
+priv fn Theatre.new_file(mut t: Theatre) -> i32 {
+    t.last += 1
+    t.open.push(t.last)
+    t.last
+}
+
+priv fn Theatre.close(mut t: Theatre, fd: i32) {
+    let before = t.open.len()
+    let left: Vec<i32> = []
+    for f in t.open { if f != fd { left.push(f) } }
+    // Closing a file twice could close someone else's.
+    assert left.len() == before - 1
+    t.open = left
+}
+
+/// Splits what was said into messages, and notes what each is about.
+priv fn describe(message: [u8], files: u64) -> str {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < message.len() {
+        let size = (message[at + 2].to_u64() << 8) + message[at + 3].to_u64()
+        let body = at + 4
+        out.push("${std.bytes.load_u32_le(message, body)}:${std.bytes.load_u32_le(message, body + 4)}")
+        at = body + size
+    }
+    for _ in 0..files { out.push("+") }
+    std.text.join(out, " ")
+}
+
+/// The file of the program that starts the others is the first one it opens. All other sockets belong to processes.
+layer Stage: bus.Graphics, bus.Watch, Backstage {
+    let t: std.sync.Shared<std.sync.Mutex<Theatre>> = std.sync.Shared.new_mutex<Theatre>(new_theatre())
+
+    fn start_apart(_program: [str]) -> i32 fails { bus.Error } {
+        t.with_mutex { mut t =>
+            t.starters += 1
+            t.new_file()
+        }
+    }
+    fn tell(fd: i32, message: [u8], files: [i32], _patience: u64) fails { bus.Error } {
+        let line = describe(message, files.len())
+        let fine = t.with_mutex { mut t =>
+            assert t.open.contains(fd)
+            for f in files { assert t.open.contains(f) }
+            t.said.push((fd, line))
+            !t.cut.contains(fd)
+        }
+        if !fine { fail .Refused { code: 32 } }
+    }
+    fn hear(fd: i32, mut to: [u8], _patience: u64) -> i32 fails { bus.Error } {
+        let kind = t.with_mutex { mut t => if t.cut.contains(fd) { 99u32 } else { t.kind } }
+        if kind == 99 { fail .Refused { code: 32 } }
+        if to.len() == 5 {
+            to[4] = 1
+        } else {
+            to[4] = kind.to_u8()
+            to[8] = 3
+        }
+        t.with_mutex { mut t => t.new_file() }
+    }
+    fn new_board(_count: u64) -> bus.Board fails { bus.Error } { t.with_mutex { mut t => bus.Board { fd: t.new_file(), at: 0 } } }
+    fn board_number(_board: bus.Board, _index: u64) -> u32 { t.with_mutex { mut t => t.number } }
+    fn close_board(board: bus.Board) { t.with_mutex { mut t => t.close(board.fd) } }
+    fn new_pipe() -> (i32, i32) fails { bus.Error } { t.with_mutex { mut t => (t.new_file(), t.new_file()) } }
+    fn empty_pipe(_fd: i32) {}
+    fn shared_size(_fd: i32) -> u64 { t.with_mutex { mut t => t.size } }
+    fn show(_fd: i32, at: u64, size: u64) -> u64 fails { bus.Error } {
+        t.with_mutex { mut t => t.shown.push(bus.Span { at, len: size }) }
+        at + 7
+    }
+    fn hide(host: u64, at: u64, size: u64) {
+        t.with_mutex { mut t =>
+            assert host == at + 7
+            let left: Vec<bus.Span> = []
+            for s in t.shown { if s.at != at || s.len != size { left.push(s) } }
+            assert left.len() == t.shown.len() - 1
+            t.shown = left
+        }
+    }
+    fn close_file(fd: i32) { t.with_mutex { mut t => t.close(fd) } }
+
+    fn open_watch() -> i32 fails { bus.Error } { 1 }
+    fn await_input(_watch: i32, _fd: i32, _token: u64) fails { bus.Error } {}
+    fn await_changes(_watch: i32, _fd: i32, _token: u64) fails { bus.Error } {}
+    fn await_bytes(_watch: i32, _fd: i32, _token: u64, _least: u64) fails { bus.Error } {}
+    fn wait(_watch: i32, mut _news: Vec<bus.News>, _longest: u64) fails { bus.Error } {}
+    fn now() -> u64 { 0 }
+    fn wake(_watch: i32) {}
+    fn close_watch(_watch: i32) {}
+
+    fn open_files() -> u64 { t.with_mutex { mut t => t.open.len() } }
+    fn heard(fd: i32) -> str {
+        t.with_mutex { mut t =>
+            let lines: Vec<str> = []
+            let left: Vec<(i32, str)> = []
+            for s in t.said { if s.0 == fd { lines.push(s.1.clone()) } else { left.push(s.clone()) } }
+            t.said = left
+            std.text.join(lines, " ")
+        }
+    }
+    fn starters() -> u64 { t.with_mutex { mut t => t.starters } }
+    fn cut(fd: i32) { t.with_mutex { mut t => t.cut.push(fd) } }
+    fn next_pieces(kind: u32, size: u64) {
+        t.with_mutex { mut t =>
+            t.kind = kind
+            t.size = size
+        }
+    }
+    fn reach(number: u32) { t.with_mutex { mut t => t.number = number } }
+    fn shown() -> Vec<bus.Span> { t.with_mutex { mut t => t.shown.clone() } }
+}
+
+/// The guest's kernel, with a desk to send commands to. Each command gets a chain of its own.
+struct Kernel {
+    desk: Desk
+    queue: virtio.Queue
+    sent: u16
+    /// The flags and the ring that the next commands have, and their fence.
+    flags: u32
+    ring: u8
+}
+
+const RINGS_AT: u64 = bus.FAKE_BASE
+const TEXTS_AT: u64 = bus.FAKE_BASE + 0x1000
+const LENGTH: u16 = 32
+const ROOM: u64 = 1 << 28
+
+priv fn new_kernel() -> Kernel {
+    let abilities = std.bytes.Bytes.new()
+    abilities.push_str("what Venus can do")
+    Kernel {
+        desk: Desk.new(["server"], abilities, ROOM, 1)
+        queue: virtio.Queue.open(virtio.Setup { size: LENGTH, ready: true, descriptors: RINGS_AT, available: RINGS_AT + 0x400, used: RINGS_AT + 0x800 }, false)
+        sent: 0, flags: 0, ring: 0
+    }
+}
+
+/// Sends a command, and returns the place of its answer.
+priv fn Kernel.send(mut k: Kernel, kind: u32, context: u32, numbers: [u32]) -> u64 needs { bus.Ram, bus.Watch, bus.Graphics } {
+    let slot = (k.sent % (LENGTH / 2)).to_u64()
+    let command = TEXTS_AT + slot * 0x1000
+    let answer = command + 0x800
+    let text = std.bytes.Bytes.new()
+    text.push_u32_le(kind)
+    text.push_u32_le(k.flags)
+    // The number of the fence, which the answer has to repeat.
+    text.push_u64_le(1000 + k.sent.to_u64())
+    text.push_u32_le(context)
+    text.push_byte(k.ring)
+    text.resize(HEAD, 0)
+    for n in numbers { text.push_u32_le(n) }
+    let _ = (try bus.Ram.copy_in(command, text.view_of())).ok()
+    bus.Ram.store_u32_le(answer, 0)
+    let entry = RINGS_AT + slot * 32
+    bus.Ram.store_u64_le(entry, command)
+    bus.Ram.store_u32_le(entry + 8, text.len().to_u32())
+    bus.Ram.store_u16_le(entry + 12, 1)
+    bus.Ram.store_u16_le(entry + 14, (slot * 2 + 1).to_u16())
+    bus.Ram.store_u64_le(entry + 16, answer)
+    bus.Ram.store_u32_le(entry + 24, 0x400)
+    bus.Ram.store_u16_le(entry + 28, 2)
+    bus.Ram.store_u16_le(RINGS_AT + 0x404 + (k.sent % LENGTH).to_u64() * 2, (slot * 2).to_u16())
+    k.sent += 1
+    bus.Ram.store_u16_le(RINGS_AT + 0x402, k.sent)
+    let chain = virtio.Chain {}
+    assert k.queue.pop(mut chain)
+    k.desk.obey(mut chain, mut k.queue)
+    answer
+}
+
+/// How many commands came back.
+priv fn returned() -> u16 needs { bus.Ram } { bus.Ram.load_u16_le(RINGS_AT + 0x802) }
+
+/// Sends a command that's answered right away, and returns the kind of the answer.
+priv fn Kernel.ask(mut k: Kernel, kind: u32, context: u32, numbers: [u32]) -> u32 needs { bus.Ram, bus.Watch, bus.Graphics } {
+    let before = returned()
+    let at = k.send(kind, context, numbers)
+    assert returned() == before + 1
+    bus.Ram.load_u32_le(at)
+}
+
+/// Opens a context. The debug name after its kind stays empty.
+priv fn Kernel.open(mut k: Kernel, id: u32) -> u32 needs { bus.Ram, bus.Watch, bus.Graphics } {
+    let numbers: Vec<u32> = [0, VENUS]
+    while numbers.len() < 18 { numbers.push(0) }
+    k.ask(OPEN_CONTEXT, id, numbers.view_of())
+}
+
+priv fn Kernel.blob(mut k: Kernel, context: u32, piece: u32, size: u32) -> u32 needs { bus.Ram, bus.Watch, bus.Graphics } {
+    k.ask(MAKE_BLOB, context, [piece, MEMORY_OF_HOST, 1, 0, 55, 0, size, 0])
+}
+
+priv fn Kernel.socket(k: Kernel, id: u32) -> i32 { k.desk.contexts[k.desk.context_at(id) ?? 0].socket }
+
+test "a program gets a process, and gives everything back at the end" {
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        assert k.desk.is_empty()
+        assert k.open(1) == OK && k.open(2) == OK
+        assert Backstage.starters() == 1 && Backstage.heard(k.desk.starter) == "1:${STARTER_FLAGS} 3:1 3:2"
+        // It hears what it is, and gets the board and the pipe.
+        assert Backstage.heard(k.socket(1)) == "1:4 + +"
+        // The number is taken, and there is no context 0.
+        assert k.open(1) == NO_SUCH_CONTEXT && k.open(0) == NO_SUCH_CONTEXT
+        // The one that starts them, and for each its socket, its board and our end of the pipe.
+        assert Backstage.open_files() == 7
+
+        let socket = k.socket(1)
+        assert k.ask(SUBMIT, 1, [4, 0, 7777]) == OK && Backstage.heard(socket) == "5:4"
+        assert k.ask(CLOSE_CONTEXT, 1, []) == OK && k.ask(CLOSE_CONTEXT, 1, []) == NO_SUCH_CONTEXT
+        assert Backstage.heard(k.desk.starter) == "4:1" && Backstage.open_files() == 4
+        assert k.ask(SUBMIT, 1, [4, 0, 7777]) == NO_SUCH_CONTEXT
+        assert k.ask(CLOSE_CONTEXT, 2, []) == OK && !k.desk.has_contexts() && !k.desk.is_empty()
+        k.desk.close()
+        assert k.desk.is_empty() && Backstage.open_files() == 0
+    }
+}
+
+test "Mesa learns what kind of card it is" {
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        let at = k.send(ASK_ABOUT_KIND, 0, [0, 0])
+        assert bus.Ram.load_u32_le(at) == OK_KIND && bus.Ram.load_u32_le(at + 24) == VENUS && bus.Ram.load_u32_le(at + 32) == 17
+        at = k.send(ASK_ABILITIES, 0, [VENUS, 0])
+        let text: [u8; 17] = [0; 17]
+        bus.Ram.copy_out(at + 24, mut text)?
+        assert bus.Ram.load_u32_le(at) == OK_ABILITIES && std.text.from_utf8_lossy(text) == "what Venus can do"
+        assert k.ask(ASK_ABOUT_KIND, 0, [1, 0]) == WRONG && k.ask(ASK_ABILITIES, 0, [1, 0]) == WRONG
+        // Nobody needs a process for that.
+        assert k.desk.is_empty() && Backstage.starters() == 0
+    }
+}
+
+test "memory is shown where the guest wants it, but never in two places or on top of other memory" {
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        let _ = k.open(1)
+        let _ = k.open(2)
+        let (one, two) = (k.socket(1), k.socket(2))
+        for fd in [one, two] { let _ = Backstage.heard(fd) }
+        assert k.blob(1, 10, 0x8000) == OK && Backstage.heard(one) == "2:10"
+        assert k.blob(1, 10, 0x8000) == NO_SUCH_PIECE && k.blob(1, 0, 0x8000) == NO_SUCH_PIECE && k.blob(3, 11, 0x8000) == NO_SUCH_CONTEXT
+        assert k.blob(1, 11, 0) == WRONG && k.ask(MAKE_BLOB, 1, [11, 1, 1, 0, 0, 0, 0x4000, 0]) == WRONG
+        assert k.ask(MAKE_BLOB, 1, [11, MEMORY_OF_HOST, 1, 0, 0, 0, 0x4000, 1]) == WRONG
+        assert k.blob(1, 11, 0x4000) == OK
+
+        let at = k.send(SHOW_BLOB, 0, [10, 0, 0x4000, 0])
+        assert bus.Ram.load_u32_le(at) == OK_SHOWN && bus.Ram.load_u32_le(at + 24) == 3
+        assert k.ask(SHOW_BLOB, 0, [10, 0, 0x100000, 0]) == WRONG
+        for wrong in [0x4000u32, 0x8000, 0x0100, 0x10000000] { assert k.ask(SHOW_BLOB, 0, [11, 0, wrong, 0]) == WRONG }
+        assert k.ask(SHOW_BLOB, 0, [11, 0, 0, 0xffffffff]) == WRONG && k.ask(SHOW_BLOB, 0, [12, 0, 0, 0]) == NO_SUCH_PIECE
+        assert k.ask(SHOW_BLOB, 0, [11, 0, 0, 0]) == OK_SHOWN && Backstage.shown().len() == 2
+        assert k.ask(HIDE_BLOB, 0, [10, 0]) == OK && k.ask(HIDE_BLOB, 0, [10, 0]) == WRONG && k.ask(HIDE_BLOB, 0, [12, 0]) == NO_SUCH_PIECE
+        assert k.ask(SHOW_BLOB, 0, [10, 0, 0x4000, 0]) == OK_SHOWN
+
+        // Each name is there only once.
+        let (first, second) = (k.send(NAME_PIECE, 0, [10, 0]), k.send(NAME_PIECE, 0, [11, 0]))
+        assert bus.Ram.load_u32_le(first) == OK_NAMED && bus.Ram.load_u64_le(first + 32) != bus.Ram.load_u64_le(second + 32)
+        assert k.ask(NAME_PIECE, 0, [12, 0]) == NO_SUCH_PIECE
+
+        // Another process can have it too, and both hear when it goes.
+        let _ = Backstage.heard(one)
+        assert k.ask(ATTACH, 2, [10, 0]) == OK && k.ask(ATTACH, 2, [10, 0]) == OK && Backstage.heard(two) == "3:10 +"
+        assert k.ask(ATTACH, 2, [11, 0]) == OK && k.ask(DETACH, 2, [11, 0]) == OK && k.ask(DETACH, 2, [11, 0]) == OK && Backstage.heard(two) == "3:11 + 4:11"
+        assert k.ask(ATTACH, 2, [12, 0]) == NO_SUCH_PIECE && k.ask(ATTACH, 3, [10, 0]) == NO_SUCH_CONTEXT
+        assert k.ask(FREE_PIECE, 0, [10, 0]) == OK && k.ask(FREE_PIECE, 0, [10, 0]) == NO_SUCH_PIECE
+        assert Backstage.heard(one) == "4:10" && Backstage.heard(two) == "4:10"
+        // The other one is still found after it moved in the list.
+        assert Backstage.shown().len() == 1 && k.ask(HIDE_BLOB, 0, [11, 0]) == OK && Backstage.shown().is_empty()
+        k.desk.close()
+        assert Backstage.open_files() == 0
+    }
+}
+
+test "memory that a process could take away again isn't shown" {
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        let _ = k.open(1)
+        let _ = Backstage.heard(k.socket(1))
+        let before = Backstage.open_files()
+        Backstage.next_pieces(1, 1 << 30)
+        assert k.blob(1, 10, 0x4000) == NO_MEMORY
+        Backstage.next_pieces(SHARED_MEMORY, 0x3fff)
+        assert k.blob(1, 10, 0x4000) == NO_MEMORY
+        // The process is told to forget it both times.
+        assert Backstage.heard(k.socket(1)) == "2:10 4:10 2:10 4:10" && Backstage.open_files() == before
+        Backstage.next_pieces(SHARED_MEMORY, 0x4000)
+        assert k.blob(1, 10, 0x4000) == OK
+        k.desk.close()
+        assert Backstage.open_files() == 0
+    }
+}
+
+test "a fence comes back when its ring has come that far, and not before" {
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        let _ = k.open(1)
+        let socket = k.socket(1)
+        let _ = Backstage.heard(socket)
+        let before = returned()
+        k.flags = FLAG_FENCE | FLAG_RING
+        k.ring = 3
+        let first = k.send(SUBMIT, 1, [4, 0, 5])
+        let second = k.send(SUBMIT, 1, [0, 0])
+        assert returned() == before && Backstage.heard(socket) == "5:4 6:1 6:1"
+        Backstage.reach(1)
+        k.desk.hear(token(1, OF_PROGRESS), mut k.queue)
+        assert returned() == before + 1 && bus.Ram.load_u32_le(first) == OK && bus.Ram.load_u32_le(second) == 0
+        // The answer names the fence and the ring.
+        assert bus.Ram.load_u32_le(first + 4) == FLAG_FENCE | FLAG_RING && bus.Ram.load_u64_le(first + 8) == 1000 + before.to_u64() && bus.Ram.load_u32_le(first + 20) == 3
+        Backstage.reach(2)
+        k.desk.hear(token(1, OF_PROGRESS), mut k.queue)
+        assert returned() == before + 2 && bus.Ram.load_u32_le(second) == OK
+        // One that's done by the time we look needs no news. A ring that doesn't exist has nothing to wait for.
+        Backstage.reach(3)
+        assert k.ask(SUBMIT, 1, [0, 0]) == OK
+        k.ring = 64
+        assert k.ask(SUBMIT, 1, [0, 0]) == OK
+        // What failed has nothing to wait for either.
+        k.ring = 3
+        assert k.ask(SUBMIT, 1, [400, 0]) == WRONG
+        k.desk.close()
+    }
+}
+
+test "counts of fences go on after they wrap" {
+    assert is_reached(5, 5) && is_reached(6, 5) && !is_reached(4, 5)
+    assert is_reached(2, 0xfffffff0) && !is_reached(0xfffffff0, 2)
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        let _ = k.open(1)
+        k.desk.contexts[0].asked[0] = std.u32.MAX - 1
+        Backstage.reach(std.u32.MAX - 1)
+        k.flags = FLAG_FENCE | FLAG_RING
+        let before = returned()
+        let _ = k.send(SUBMIT, 1, [0, 0])
+        // 0 is what a new board says, so nothing waits for that.
+        let _ = k.send(SUBMIT, 1, [0, 0])
+        assert k.desk.contexts[0].asked[0] == 1 && returned() == before
+        Backstage.reach(1)
+        k.desk.hear(token(1, OF_PROGRESS), mut k.queue)
+        assert returned() == before + 2
+        k.desk.close()
+    }
+}
+
+test "a program whose process is gone gets its fences back, and the others go on" {
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        for id in [1u32, 2] { assert k.open(id) == OK }
+        assert k.blob(1, 10, 0x4000) == OK && k.ask(ATTACH, 2, [10, 0]) == OK && k.ask(SHOW_BLOB, 0, [10, 0, 0, 0]) == OK_SHOWN
+        k.flags = FLAG_FENCE | FLAG_RING
+        let before = returned()
+        let waiting = k.send(SUBMIT, 1, [0, 0])
+        let other = k.send(SUBMIT, 2, [0, 0])
+        assert returned() == before
+        k.desk.hear(token(1, OF_SOCKET), mut k.queue)
+        assert returned() == before + 1 && bus.Ram.load_u32_le(waiting) == OK && bus.Ram.load_u32_le(other) == 0
+        assert k.ask(SUBMIT, 1, [0, 0]) == NO_SUCH_CONTEXT && k.blob(1, 11, 0x4000) == NO_SUCH_CONTEXT
+        // Hearing it again, or about one that never was, changes nothing. The memory stays until the kernel frees it.
+        for id in [1u32, 9] { k.desk.hear(token(id, OF_SOCKET), mut k.queue) }
+        assert Backstage.shown().len() == 1 && k.ask(FREE_PIECE, 0, [10, 0]) == OK && Backstage.shown().is_empty()
+        k.flags = 0
+        assert k.ask(CLOSE_CONTEXT, 1, []) == OK && k.ask(SUBMIT, 2, [0, 0]) == OK
+
+        // One that breaks off in the middle of an answer is gone too, and so is one that takes nothing any more.
+        Backstage.cut(k.socket(2))
+        let had = returned()
+        let failed = k.send(MAKE_BLOB, 2, [12, MEMORY_OF_HOST, 1, 0, 55, 0, 0x4000, 0])
+        // Its fence comes back together with that.
+        assert returned() == had + 2 && bus.Ram.load_u32_le(failed) == NO_SUCH_CONTEXT && bus.Ram.load_u32_le(other) == OK
+        assert k.ask(SUBMIT, 2, [0, 0]) == NO_SUCH_CONTEXT
+        k.desk.close()
+        assert Backstage.open_files() == 0
+    }
+}
+
+test "a new starter takes over from one that's gone" {
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        assert k.open(1) == OK
+        Backstage.cut(k.desk.starter)
+        assert k.open(2) == OK && Backstage.starters() == 2 && k.ask(SUBMIT, 1, [0, 0]) == OK
+        k.desk.close()
+        assert Backstage.open_files() == 0
+    }
+}
+
+test "nonsense is answered, and changes nothing" {
+    provide { bus.Fake, Stage } {
+        let k = new_kernel()
+        assert k.open(1) == OK
+        let files = Backstage.open_files()
+        // Commands for screens, which there are none of, and ones that don't exist.
+        for kind in [0x100u32, 0x101, 0x103, 0x10a, 0x204, 0x300, 0, 0xffffffff] { assert k.ask(kind, 1, [1, 2, 3, 4, 5, 6, 7, 8]) == FAILED }
+        // Ones that end too soon.
+        for kind in [MAKE_BLOB, OPEN_CONTEXT, SHOW_BLOB, FREE_PIECE, ATTACH, SUBMIT] { assert k.ask(kind, 1, [1]) == WRONG }
+        assert k.ask(SUBMIT, 1, [0xffffffff, 0]) == WRONG
+        let random: u64 = 88172645463325252
+        for _ in 0..20000 {
+            random = random ^ random << 13
+            random = random ^ random >> 7
+            random = random ^ random << 17
+            let kinds = [FREE_PIECE, MAKE_BLOB, OPEN_CONTEXT, CLOSE_CONTEXT, ATTACH, DETACH, SUBMIT, SHOW_BLOB, HIDE_BLOB]
+            let small = (random >> 8 & 3).to_u32()
+            let kind = kinds[random % 9]
+            let numbers: Vec<u32> = match kind {
+                OPEN_CONTEXT => [0, VENUS]
+                MAKE_BLOB => [(random >> 12 & 7).to_u32(), 2, 1, 0, 0, 0, 0x4000 << (random >> 16 & 3).to_u32(), 0]
+                SHOW_BLOB => [(random >> 12 & 7).to_u32(), 0, (random >> 16 & 15).to_u32() * 0x4000, 0]
+                _ => [(random >> 12 & 7).to_u32(), 0]
+            }
+            while numbers.len() < 18 { numbers.push(0) }
+            let _ = k.ask(kind, small, numbers.view_of())
+            // Nothing that the guest sees may lie on top of something else.
+            let all = Backstage.shown()
+            for i in 0..all.len() { for j in 0..i { assert all[i].at >= all[j].at + all[j].len || all[j].at >= all[i].at + all[i].len } }
+            assert all.len() <= k.desk.pieces.len() && k.desk.places.len() == k.desk.pieces.len()
+        }
+        assert files > 0
+        k.desk.close()
+        assert Backstage.open_files() == 0 && Backstage.shown().is_empty()
+    }
+}
+
+test "long commands arrive whole" {
+    let commands = std.bytes.Bytes.new()
+    for i in 0..1000u64 { commands.push_byte((i % 251).to_u8()) }
+    for size in [1u64, 255, 256, 257, 1000] {
+        let out = std.bytes.Bytes.new()
+        pass_on(mut out, commands.view_range(0, size))
+        // A size, the operation, how many bytes there are, and room for 256. The rest comes with a size of its own.
+        assert out.byte(2) == 1 && out.byte(3) == 8 && std.bytes.load_u32_le(out.view_of(), 8).to_u64() == size
+        assert out.len() == if size <= 256 { 268 } else { 268 + 4 + size - 256 }
+        for i in 0..size { assert out.byte(if i < 256 { 12 + i } else { 16 + i }) == commands.byte(i) }
+    }
+}

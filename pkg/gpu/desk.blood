@@ -1,0 +1,536 @@
+namespace gpu
+
+/// Everything that programs in the guest have on the card. Only the card's thread uses it.
+///
+/// The guest's kernel gives each program that opens the card a context, and each piece of memory a number.
+struct Desk {
+    program: Vec<str>
+    abilities: std.bytes.Bytes
+    room: u64
+    watch: i32
+    /// The socket to the program that starts a process for each context.
+    starter: i32
+    contexts: Vec<Context>
+    pieces: Vec<Piece>
+    /// Where each piece is in that list. There can be thousands.
+    places: Map<u32, u64>
+    /// How many names they have been given.
+    names: u64
+    /// The command that's being read, and what it says to a process.
+    head: std.bytes.Bytes
+    body: std.bytes.Bytes
+    words: std.bytes.Bytes
+}
+
+/// A program in the guest, and its process on the Mac.
+struct Context {
+    id: u32
+    /// `NO_FILE` once the process is gone.
+    socket: i32
+    /// Where the process says how far it has come with each ring, and a pipe through which it says that it did.
+    board: bus.Board
+    progress: i32
+    /// For each ring, how many times we asked to hear when everything before that is done.
+    asked: Vec<u32>
+    waiting: Vec<Waiting>
+}
+
+/// A request that the guest gets back once a ring has come as far as `number`.
+struct Waiting {
+    ring: u64
+    number: u32
+    chain: u16
+    writable: Vec<bus.Span>
+    answer: std.bytes.Bytes
+}
+
+/// Memory that a process shares with the guest.
+struct Piece {
+    id: u32
+    file: i32
+    size: u64
+    /// How the guest's CPUs should treat it.
+    caching: u32
+    /// Contexts that can use it.
+    users: Vec<u32>
+    shown: bool
+    at: u64
+    /// What `hide` needs.
+    host: u64
+}
+
+/// How a command went. With `.Done`, the guest may still have to wait for its fence.
+enum Outcome {
+    Done
+    Told { kind: u32, content: std.bytes.Bytes }
+    Failed { kind: u32 }
+}
+
+/// How long a process may take to answer. It only has to do something small then, so it's stuck if it takes longer.
+const PATIENCE: u64 = 10000000000
+
+/// Contexts can have this many rings, and memory for the numbers of all of them.
+const RINGS: u64 = 64
+
+/// The only kind of context: Vulkan through Venus.
+const VENUS: u32 = 4
+
+const HEAD: u64 = 24
+const FLAG_FENCE: u32 = 1
+const FLAG_RING: u32 = 2
+
+const FREE_PIECE: u32 = 0x102
+const ASK_ABOUT_KIND: u32 = 0x108
+const ASK_ABILITIES: u32 = 0x109
+const NAME_PIECE: u32 = 0x10b
+const MAKE_BLOB: u32 = 0x10c
+const OPEN_CONTEXT: u32 = 0x200
+const CLOSE_CONTEXT: u32 = 0x201
+const ATTACH: u32 = 0x202
+const DETACH: u32 = 0x203
+const SUBMIT: u32 = 0x207
+const SHOW_BLOB: u32 = 0x208
+const HIDE_BLOB: u32 = 0x209
+
+const OK: u32 = 0x1100
+const OK_KIND: u32 = 0x1102
+const OK_ABILITIES: u32 = 0x1103
+const OK_NAMED: u32 = 0x1105
+const OK_SHOWN: u32 = 0x1106
+const FAILED: u32 = 0x1200
+const NO_MEMORY: u32 = 0x1201
+const NO_SUCH_PIECE: u32 = 0x1203
+const NO_SUCH_CONTEXT: u32 = 0x1204
+const WRONG: u32 = 0x1205
+
+/// Memory that belongs to a process of the Mac, and not to the guest.
+const MEMORY_OF_HOST: u32 = 2
+/// Mesa sends most of what it has to say through shared memory, and only little like this.
+const SUBMIT_MAX: u64 = 16777216
+
+fn Desk.new(program: Vec<str>, abilities: std.bytes.Bytes, room: u64, watch: i32) -> Desk {
+    Desk {
+        program: program.clone(), abilities: abilities.clone(), room, watch, starter: bus.NO_FILE, contexts: [], pieces: [], places: Map.new(), names: 0
+        head: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), words: std.bytes.Bytes.new()
+    }
+}
+
+fn Desk.has_contexts(d: Desk) -> bool { !d.contexts.is_empty() }
+
+/// Whether nothing on the Mac is left to hear from.
+fn Desk.is_empty(d: Desk) -> bool { d.contexts.is_empty() && d.starter == bus.NO_FILE }
+
+/// Lets go of everything, without a word to the guest. All processes end when their sockets do.
+fn Desk.close(mut d: Desk) needs { bus.Graphics } {
+    // Without contexts, there's nobody to tell about the pieces.
+    while !d.contexts.is_empty() {
+        d.end_process(0)
+        d.forget_context(0)
+    }
+    while !d.pieces.is_empty() { d.free_piece(0) }
+    d.close_starter()
+}
+
+priv fn Desk.close_starter(mut d: Desk) needs { bus.Graphics } {
+    if d.starter != bus.NO_FILE { bus.Graphics.close_file(d.starter) }
+    d.starter = bus.NO_FILE
+}
+
+/// Takes in news about a file of a context.
+fn Desk.hear(mut d: Desk, token: u64, mut queue: virtio.Queue) needs { bus.Ram, bus.Graphics } {
+    if token == bus.WOKEN { return }
+    let c = d.context_at((token >> 1).to_u32()) ?? return
+    if token & 1 == OF_PROGRESS {
+        bus.Graphics.empty_pipe(d.contexts[c].progress)
+        d.return_finished(c, mut queue)
+    } else {
+        // Processes only say something when asked, and then `obey` hears it. So this one ended, or it's not to be trusted.
+        d.lose_process(c, mut queue)
+    }
+}
+
+const NOWHERE: u64 = 18446744073709551615
+/// The two tokens of a context. The first possible context is 1, so neither is `bus.WOKEN`.
+const OF_PROGRESS: u64 = 0
+const OF_SOCKET: u64 = 1
+
+fn Desk.context_at(d: Desk, id: u32) -> Option<u64> {
+    for i in 0..d.contexts.len() {
+        if d.contexts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the context `id` is, if it still has a process to talk to.
+priv fn Desk.living_at(d: Desk, id: u32) -> Option<u64> {
+    let c = d.context_at(id) ?? return .None
+    if d.contexts[c].socket == bus.NO_FILE { .None } else { .Some(c) }
+}
+
+fn token(id: u32, of: u64) -> u64 { id.to_u64() << 1 | of }
+
+/// Does what the request in `chain` says, and hands it back, or keeps it until its fence.
+fn Desk.obey(mut d: Desk, mut chain: virtio.Chain, mut queue: virtio.Queue) needs { bus.Ram, bus.Watch, bus.Graphics } {
+    if !virtio.take_front(mut chain.readable, mut d.head, HEAD) { return queue.push(chain.head, 0) }
+    let kind = d.word(0)
+    let flags = d.word(4)
+    let id = d.word(16)
+    let ring = d.head.byte(20).to_u64()
+    d.words.clear()
+    let outcome = d.carry_out(kind, id, mut chain, mut queue)
+    // Everything before this command is done by now, except what a context does in its own time.
+    let waits = outcome is .Done && flags & FLAG_FENCE != 0 && flags & FLAG_RING != 0
+    let number: u32 = 0
+    let c = d.living_at(id) ?? NOWHERE
+    if c != NOWHERE {
+        if waits { number = d.ask_for_fence(c, ring) }
+        if !d.words.is_empty() && !d.speak(c) {
+            d.lose_process(c, mut queue)
+            number = 0
+        }
+    }
+    let answer = std.bytes.Bytes.new()
+    answer.push_u32_le(match outcome {
+        .Done => OK
+        .Told { kind, .. } => kind
+        .Failed { kind } => kind
+    })
+    answer.push_u32_le(flags & (FLAG_FENCE | FLAG_RING))
+    answer.push_bytes(d.head.view_range(8, HEAD))
+    if outcome is .Told { content, .. } { answer.push_bytes(content.view_of()) }
+    if number != 0 {
+        d.contexts[c].waiting.push(Waiting { ring, number, chain: chain.head, writable: chain.writable.clone(), answer: move answer })
+        // It may be done already, and have said so before there was anyone to care.
+        d.return_finished(c, mut queue)
+    } else {
+        hand_back(mut queue, chain.head, chain.writable, answer)
+    }
+}
+
+priv fn hand_back(mut queue: virtio.Queue, chain: u16, writable: Vec<bus.Span>, answer: std.bytes.Bytes) needs { bus.Ram } {
+    let filled = virtio.fill_front(writable.view_of(), answer.view_of())
+    queue.push(chain, if filled { answer.len().to_u32() } else { 0 })
+}
+
+/// Four bytes of the command's head, or of what comes after it.
+priv fn Desk.word(d: Desk, at: u64) -> u32 { std.bytes.load_u32_le(d.head.view_of(), at) }
+priv fn Desk.part(d: Desk, at: u64) -> u32 { std.bytes.load_u32_le(d.body.view_of(), at) }
+priv fn Desk.wide_part(d: Desk, at: u64) -> u64 { std.bytes.load_u64_le(d.body.view_of(), at) }
+
+priv fn Desk.carry_out(mut d: Desk, kind: u32, id: u32, mut chain: virtio.Chain, mut queue: virtio.Queue) -> Outcome
+    needs { bus.Ram, bus.Watch, bus.Graphics }
+{
+    let size: u64 = match kind {
+        MAKE_BLOB => 32
+        OPEN_CONTEXT => 72
+        SHOW_BLOB => 16
+        CLOSE_CONTEXT => 0
+        FREE_PIECE | ASK_ABOUT_KIND | ASK_ABILITIES | NAME_PIECE | ATTACH | DETACH | SUBMIT | HIDE_BLOB => 8
+        _ => return .Failed { kind: FAILED }
+    }
+    if !virtio.take_front(mut chain.readable, mut d.body, size) { return .Failed { kind: WRONG } }
+    match kind {
+        ASK_ABOUT_KIND => d.describe_kind()
+        ASK_ABILITIES => if d.part(0) == VENUS { .Told { kind: OK_ABILITIES, content: d.abilities.clone() } } else { .Failed { kind: WRONG } }
+        OPEN_CONTEXT => d.open_context(id)
+        CLOSE_CONTEXT => d.close_context(id, mut queue)
+        MAKE_BLOB => d.make_blob(id, mut queue)
+        NAME_PIECE => d.name_piece(d.part(0))
+        SHOW_BLOB => d.show_blob(d.part(0), d.wide_part(8))
+        HIDE_BLOB => d.hide_blob(d.part(0))
+        FREE_PIECE => {
+            d.free_piece(d.places.lookup(d.part(0)) ?? return .Failed { kind: NO_SUCH_PIECE })
+            .Done
+        }
+        ATTACH => d.attach(id, d.part(0), mut queue)
+        DETACH => d.detach(id, d.part(0))
+        _ => d.submit(id, mut chain)
+    }
+}
+
+priv fn Desk.describe_kind(d: Desk) -> Outcome {
+    if d.part(0) != 0 { return .Failed { kind: WRONG } }
+    let content = std.bytes.Bytes.new()
+    content.push_u32_le(VENUS)
+    content.push_u32_le(0)
+    content.push_u32_le(d.abilities.len().to_u32())
+    content.push_u32_le(0)
+    .Told { kind: OK_KIND, content }
+}
+
+priv fn Desk.open_context(mut d: Desk, id: u32) -> Outcome needs { bus.Watch, bus.Graphics } {
+    if id == 0 || id > std.u32.MAX / 2 || d.context_at(id) is .Some(_) { return .Failed { kind: NO_SUCH_CONTEXT } }
+    if d.part(4) & 0xff != VENUS { return .Failed { kind: WRONG } }
+    let had_starter = d.starter != bus.NO_FILE
+    let got = try d.start_process(id)
+    // The program that starts them may have ended since the last time. A new one gets one chance.
+    if got is .Err(_) && had_starter { got = try d.start_process(id) }
+    match got {
+        .Ok(c) => {
+            d.contexts.push(c)
+            .Done
+        }
+        .Err(_) => .Failed { kind: NO_MEMORY }
+    }
+}
+
+/// Starts a process for a context, and tells it where to report its progress.
+priv fn Desk.start_process(mut d: Desk, id: u32) -> Context needs { bus.Watch, bus.Graphics } fails { bus.Error } {
+    let got = try d.ask_starter(id)
+    let socket = match got {
+        .Ok(s) => s
+        .Err(e) => {
+            d.close_starter()
+            fail e
+        }
+    }
+    errdefer bus.Graphics.close_file(socket)
+    let board = bus.Graphics.new_board(RINGS)?
+    errdefer bus.Graphics.close_board(board)
+    let (progress, report) = bus.Graphics.new_pipe()?
+    // The process has a copy of its end from here on.
+    defer bus.Graphics.close_file(report)
+    errdefer bus.Graphics.close_file(progress)
+    d.words.clear()
+    begin_context(mut d.words, VENUS, RINGS * 4)
+    let told = try bus.Graphics.tell(socket, d.words.view_of(), [board.fd, report], PATIENCE)
+    d.words.clear()
+    told?
+    bus.Watch.await_input(d.watch, progress, token(id, OF_PROGRESS))?
+    bus.Watch.await_input(d.watch, socket, token(id, OF_SOCKET))?
+    Context { id, socket, board, progress, asked: Vec.filled(RINGS, 0u32), waiting: [] }
+}
+
+/// Has a process started, and returns the socket to it.
+priv fn Desk.ask_starter(mut d: Desk, id: u32) -> i32 needs { bus.Graphics } fails { bus.Error } {
+    d.words.clear()
+    if d.starter == bus.NO_FILE {
+        d.starter = bus.Graphics.start_apart(d.program)?
+        begin_starter(mut d.words)
+    }
+    start_context(mut d.words, id)
+    let answer: [u8; 5] = [0; 5]
+    let file = bus.NO_FILE
+    let went = try {
+        bus.Graphics.tell(d.starter, d.words.view_of(), [], PATIENCE)?
+        file = bus.Graphics.hear(d.starter, mut answer, PATIENCE)?
+    }
+    d.words.clear()
+    went?
+    if answer[4] != 1 || file == bus.NO_FILE {
+        if file != bus.NO_FILE { bus.Graphics.close_file(file) }
+        fail .Refused { code: 0 }
+    }
+    file
+}
+
+priv fn Desk.close_context(mut d: Desk, id: u32, mut queue: virtio.Queue) -> Outcome needs { bus.Ram, bus.Graphics } {
+    let c = d.context_at(id) ?? return .Failed { kind: NO_SUCH_CONTEXT }
+    d.lose_process(c, mut queue)
+    d.forget_context(c)
+    .Done
+}
+
+/// Ends the process of a context, and gives the guest back what it still waits for: nothing more will come of it.
+/// Mesa notices that nobody is there any more.
+priv fn Desk.lose_process(mut d: Desk, c: u64, mut queue: virtio.Queue) needs { bus.Ram, bus.Graphics } {
+    d.end_process(c)
+    let waiting: Vec<Waiting> = std.mem.take(mut d.contexts[c].waiting)
+    for w in waiting { hand_back(mut queue, w.chain, w.writable, w.answer) }
+}
+
+priv fn Desk.end_process(mut d: Desk, c: u64) needs { bus.Graphics } {
+    if d.contexts[c].socket == bus.NO_FILE { return }
+    bus.Graphics.close_file(d.contexts[c].socket)
+    d.contexts[c].socket = bus.NO_FILE
+    // It ends with its socket, unless it's stuck. So have it killed.
+    if d.starter == bus.NO_FILE { return }
+    let words = std.bytes.Bytes.new()
+    end_context(mut words, d.contexts[c].id)
+    if (try bus.Graphics.tell(d.starter, words.view_of(), [], PATIENCE)) is .Err(_) { d.close_starter() }
+}
+
+priv fn Desk.forget_context(mut d: Desk, c: u64) needs { bus.Graphics } {
+    let id = d.contexts[c].id
+    bus.Graphics.close_board(d.contexts[c].board)
+    bus.Graphics.close_file(d.contexts[c].progress)
+    let _ = (try d.contexts.remove(c)).ok()
+    for p in 0..d.pieces.len() { d.no_longer_uses(id, p) }
+}
+
+priv fn Desk.uses(d: Desk, id: u32, p: u64) -> bool { d.pieces[p].users.contains(id) }
+
+priv fn Desk.no_longer_uses(mut d: Desk, id: u32, p: u64) {
+    let left: Vec<u32> = []
+    for u in d.pieces[p].users { if u != id { left.push(u) } }
+    d.pieces[p].users = left
+}
+
+/// Sends what's in `words` to the process of a context.
+priv fn Desk.speak(d: Desk, c: u64) -> bool needs { bus.Graphics } {
+    (try bus.Graphics.tell(d.contexts[c].socket, d.words.view_of(), [], PATIENCE)) is .Ok(_)
+}
+
+priv fn Desk.make_blob(mut d: Desk, id: u32, mut queue: virtio.Queue) -> Outcome needs { bus.Ram, bus.Graphics } {
+    let piece = d.part(0)
+    let size = d.wide_part(24)
+    let c = d.living_at(id) ?? return .Failed { kind: NO_SUCH_CONTEXT }
+    if piece == 0 || d.places.contains(piece) { return .Failed { kind: NO_SUCH_PIECE } }
+    if d.part(4) != MEMORY_OF_HOST || size == 0 || size > d.room { return .Failed { kind: WRONG } }
+    ask_for_piece(mut d.words, piece, d.wide_part(16), size, d.part(8))
+    let answer: [u8; 68] = [0; 68]
+    let got: Result<i32, bus.Error> = try {
+        bus.Graphics.tell(d.contexts[c].socket, d.words.view_of(), [], PATIENCE)?
+        bus.Graphics.hear(d.contexts[c].socket, mut answer, PATIENCE)?
+    }
+    d.words.clear()
+    let file = match got {
+        .Ok(f) => f
+        .Err(_) => {
+            // Whatever it says from now on would be the answer to something else.
+            d.lose_process(c, mut queue)
+            return .Failed { kind: NO_SUCH_CONTEXT }
+        }
+    }
+    if file == bus.NO_FILE { return .Failed { kind: NO_MEMORY } }
+    if piece_kind(answer) != SHARED_MEMORY || bus.Graphics.shared_size(file) < size {
+        bus.Graphics.close_file(file)
+        drop_piece(mut d.words, piece)
+        // `obey` sends that, although this failed.
+        return .Failed { kind: NO_MEMORY }
+    }
+    d.places.insert(piece, d.pieces.len())
+    d.pieces.push(Piece { id: piece, file, size, caching: piece_caching(answer), users: [id], shown: false, at: 0, host: 0 })
+    .Done
+}
+
+/// Gives a piece a name of 16 bytes, by which other devices of the VM could find it. None of them looks for any, but
+/// Mesa 23 doesn't use a card without names.
+priv fn Desk.name_piece(mut d: Desk, id: u32) -> Outcome {
+    if !d.places.contains(id) { return .Failed { kind: NO_SUCH_PIECE } }
+    d.names += 1
+    let content = std.bytes.Bytes.new()
+    content.push_str("vial-gpu")
+    content.push_u64_le(d.names)
+    .Told { kind: OK_NAMED, content }
+}
+
+priv fn Desk.show_blob(mut d: Desk, id: u32, at: u64) -> Outcome needs { bus.Graphics } {
+    let p = d.places.lookup(id) ?? return .Failed { kind: NO_SUCH_PIECE }
+    if d.pieces[p].shown { return .Failed { kind: WRONG } }
+    let size = d.pieces[p].size
+    if !bus.inside(0, d.room, at, size) || (at | size) % bus.SHARED_PAGE != 0 { return .Failed { kind: WRONG } }
+    for i in 0..d.pieces.len() {
+        if d.pieces[i].shown && at < d.pieces[i].at + d.pieces[i].size && d.pieces[i].at < at + size { return .Failed { kind: WRONG } }
+    }
+    let got = try bus.Graphics.show(d.pieces[p].file, at, size)
+    match got {
+        .Ok(host) => {
+            d.pieces[p].shown = true
+            d.pieces[p].at = at
+            d.pieces[p].host = host
+        }
+        .Err(_) => return .Failed { kind: NO_MEMORY }
+    }
+    let content = std.bytes.Bytes.new()
+    content.push_u32_le(d.pieces[p].caching)
+    content.push_u32_le(0)
+    .Told { kind: OK_SHOWN, content }
+}
+
+priv fn Desk.hide_blob(mut d: Desk, id: u32) -> Outcome needs { bus.Graphics } {
+    let p = d.places.lookup(id) ?? return .Failed { kind: NO_SUCH_PIECE }
+    if !d.pieces[p].shown { return .Failed { kind: WRONG } }
+    d.hide_piece(p)
+    .Done
+}
+
+priv fn Desk.hide_piece(mut d: Desk, p: u64) needs { bus.Graphics } {
+    if !d.pieces[p].shown { return }
+    bus.Graphics.hide(d.pieces[p].host, d.pieces[p].at, d.pieces[p].size)
+    d.pieces[p].shown = false
+}
+
+/// Takes a piece away from the guest and from every process that has it.
+priv fn Desk.free_piece(mut d: Desk, p: u64) needs { bus.Graphics } {
+    d.hide_piece(p)
+    let words = std.bytes.Bytes.new()
+    drop_piece(mut words, d.pieces[p].id)
+    for user in d.pieces[p].users {
+        // If it doesn't hear this, it's gone, and so is what it had. The watch reports that.
+        let c = d.living_at(user) ?? continue
+        let _ = (try bus.Graphics.tell(d.contexts[c].socket, words.view_of(), [], PATIENCE)).ok()
+    }
+    bus.Graphics.close_file(d.pieces[p].file)
+    let _ = d.places.remove(d.pieces[p].id)
+    // The last one takes its place.
+    let last = (try d.pieces.pop()).ok() ?? return
+    if p < d.pieces.len() {
+        d.places.insert(last.id, p)
+        d.pieces[p] = last
+    }
+}
+
+/// Lets a context use a piece that another one made.
+priv fn Desk.attach(mut d: Desk, id: u32, piece: u32, mut queue: virtio.Queue) -> Outcome needs { bus.Ram, bus.Graphics } {
+    let c = d.living_at(id) ?? return .Failed { kind: NO_SUCH_CONTEXT }
+    let p = d.places.lookup(piece) ?? return .Failed { kind: NO_SUCH_PIECE }
+    if d.uses(id, p) { return .Done }
+    let words = std.bytes.Bytes.new()
+    take_piece(mut words, piece, d.pieces[p].size)
+    let told = try bus.Graphics.tell(d.contexts[c].socket, words.view_of(), [d.pieces[p].file], PATIENCE)
+    if told is .Err(_) {
+        d.lose_process(c, mut queue)
+        return .Failed { kind: NO_SUCH_CONTEXT }
+    }
+    d.pieces[p].users.push(id)
+    .Done
+}
+
+priv fn Desk.detach(mut d: Desk, id: u32, piece: u32) -> Outcome {
+    if d.context_at(id) is .None { return .Failed { kind: NO_SUCH_CONTEXT } }
+    let p = d.places.lookup(piece) ?? return .Done
+    if !d.uses(id, p) { return .Done }
+    d.no_longer_uses(id, p)
+    // `obey` sends that, if there's still someone to hear it.
+    drop_piece(mut d.words, piece)
+    .Done
+}
+
+/// Puts what a program has to say to its process in `words`.
+priv fn Desk.submit(mut d: Desk, id: u32, mut chain: virtio.Chain) -> Outcome needs { bus.Ram } {
+    let size = d.part(0).to_u64()
+    if d.living_at(id) is .None { return .Failed { kind: NO_SUCH_CONTEXT } }
+    if size > SUBMIT_MAX || !virtio.take_front(mut chain.readable, mut d.body, size) { return .Failed { kind: WRONG } }
+    if size > 0 { pass_on(mut d.words, d.body.view_of()) }
+    .Done
+}
+
+/// Adds a question to `words` that the process answers on its board once a ring has done everything before it.
+/// Returns the number that will be there, or 0 if there's no such ring.
+priv fn Desk.ask_for_fence(mut d: Desk, c: u64, ring: u64) -> u32 {
+    if ring >= RINGS { return 0 }
+    let number = d.contexts[c].asked[ring].wrapping_add(1)
+    if number == 0 { number = 1 }
+    d.contexts[c].asked[ring] = number
+    ask_for_number(mut d.words, ring.to_u32(), number)
+    number
+}
+
+/// Gives the guest back the requests of a context whose rings have come far enough.
+priv fn Desk.return_finished(mut d: Desk, c: u64, mut queue: virtio.Queue) needs { bus.Ram, bus.Graphics } {
+    let board = d.contexts[c].board
+    let waiting: Vec<Waiting> = std.mem.take(mut d.contexts[c].waiting)
+    let left: Vec<Waiting> = []
+    for w in move waiting {
+        if is_reached(bus.Graphics.board_number(board, w.ring), w.number) {
+            hand_back(mut queue, w.chain, w.writable, w.answer)
+        } else {
+            left.push(w)
+        }
+    }
+    d.contexts[c].waiting = left
+}
+
+/// Whether a count that wraps has come as far as `wanted`.
+fn is_reached(now: u32, wanted: u32) -> bool { now.wrapping_sub(wanted) < std.u32.MAX / 2 }

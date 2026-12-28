@@ -1,0 +1,4 @@
+Package {
+    name: "gpu"
+    deps: [Dep { name: "bus" }, Dep { name: "virtio" }]
+}
