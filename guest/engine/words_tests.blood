@@ -30,7 +30,7 @@ test "log lines come back with their stream and time" {
     push_record(mut written, .Output, "one\n", 1798005924284733483)
     push_record(mut written, .Errors, "two\n", 1798005925000000000)
     push_record(mut written, .Output, "end", 1798005926000000000)
-    let r = LogReader { fd: -1, at: 0, end: 0, over: false, output: true, errors: true, times: false, follow: false, since: 0, until: 0 }
+    let r = LogReader { parts: [], live: std.bytes.Bytes.new(), over: false, output: true, errors: true, times: false, follow: false, since: 0, until: 0 }
     assert shown(mut r, written, false) == "one\ntwo\nend"
     assert shown(mut r, written, true) == "\u{1}\0\0\0\0\0\0\u{4}one\n\u{2}\0\0\0\0\0\0\u{4}two\n\u{1}\0\0\0\0\0\0\u{3}end"
     r.errors = false

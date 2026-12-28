@@ -14,6 +14,9 @@ enum Stream { Output, Errors }
 
 /// A log that's being written.
 struct Log {
+    path: str
+    limit: Retention
+    write_failed: bool
     fd: i32
     size: u64
     /// Lines that haven't ended yet, by stream.
@@ -23,18 +26,23 @@ struct Log {
 }
 
 fn Log.closed() -> Log {
-    Log { fd: -1, size: 0, output: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), next: std.bytes.Bytes.new() }
+    Log { path: "", write_failed: false, limit: std.Default.default(), fd: -1, size: 0, output: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), next: std.bytes.Bytes.new() }
 }
 
-fn Log.open(path: str) -> Log needs { linux.Sys } fails { std.os.Errno } {
+fn Log.open(path: str, limit: Retention) -> Log needs { linux.Sys } fails { std.os.Errno } {
     let out = Log.closed()
+    if limit.files == 0 { return out }
+    out.path = path.clone()
+    out.limit = limit
     out.fd = linux.append_to(path)?
-    out.size = linux.look_at(out.fd, "")?.size
+    let facts = linux.look_at(out.fd, "") ?? { let _ = linux.Sys.close(out.fd); fail std.os.Errno { code: linux.EIO } }
+    out.size = facts.size
     out
 }
 
 /// Keeps what a stream brought. Lines are written once they end.
-fn Log.add(mut l: Log, stream: Stream, bytes: [u8], now: i64) needs { linux.Sys } {
+fn Log.add(mut l: Log, stream: Stream, bytes: [u8], now: i64) {
+    if l.fd < 0 { return }
     let from: u64 = 0
     while from < bytes.len {
         let end = std.bytes.find_byte(bytes, from, bytes.len, '\n')
@@ -43,7 +51,6 @@ fn Log.add(mut l: Log, stream: Stream, bytes: [u8], now: i64) needs { linux.Sys 
         from = to
         if end < bytes.len || l.unfinished(stream) >= LINE_LONGEST { l.end_line(stream, now) }
     }
-    l.write_out()
 }
 
 priv fn Log.unfinished(l: Log, stream: Stream) -> u64 { if stream == .Output { l.output.len() } else { l.errors.len() } }
@@ -61,31 +68,85 @@ fn push_record(mut out: std.bytes.Bytes, stream: Stream, line: [u8], now: i64) {
     out.push_u32_le(line.len.to_u32())
 }
 
-/// A full disk loses lines, but doesn't stop the container.
-priv fn Log.write_out(mut l: Log) needs { linux.Sys } {
-    if l.next.is_empty() { return }
-    if l.fd >= 0 && (try linux.write_all(l.fd, l.next.view_of())) is .Ok(_) { l.size += l.next.len() }
-    l.next.clear()
+fn log_file(path: str, index: u64) -> str { if index == 0 { path.clone() } else { "$path.$index" } }
+
+priv fn Log.rotate(mut l: Log) needs { linux.Sys } fails { std.os.Errno } {
+    let n = l.limit.files - 1
+    if n == 0 { linux.remove_file(linux.HERE, l.path)? }
+    while n > 0 {
+        let moved = try linux.rename(log_file(l.path, n - 1), log_file(l.path, n))
+        if moved is .Err(e) && e.code != linux.ENOENT { fail e }
+        n -= 1
+    }
+    let _ = linux.Sys.close(l.fd)
+    l.fd = -1
+    l.fd = linux.append_to(l.path)?
+    l.size = 0
 }
 
-/// Writes lines that never ended, and closes the log.
-fn Log.close(mut l: Log, now: i64) needs { linux.Sys } {
+// Rotate only between records. Keep the normal unbounded path at one
+// write per read from the container, even with thousands of short lines.
+priv fn Log.write_out(mut l: Log) needs { linux.Sys } fails { std.os.Errno } {
+    let start: u64 = 0
+    while start < l.next.len() {
+        let end = l.next.len()
+        if l.limit.bytes > 0 {
+            end = start
+            while end < l.next.len() {
+                let whole = std.bytes.load_u32_le(l.next.view_of(), end).to_u64() + FRONT + BACK
+                if l.size + (end - start) + whole > l.limit.bytes {
+                    if end > start { break }
+                    if l.size > 0 { l.rotate()? }
+                }
+                end += whole
+            }
+        }
+        linux.write_all(l.fd, l.next.view_range(start, end))?
+        l.size += end - start
+        start = end
+    }
+}
+
+fn Log.finish(mut l: Log, now: i64) {
     for stream in [Stream.Output, Stream.Errors] {
         if l.unfinished(stream) > 0 { l.end_line(stream, now) }
     }
-    l.write_out()
+}
+
+// Snapshot readers hold the old inodes while a writer rotates. Followers
+// receive complete new records in order after that initial snapshot.
+fn Engine.flush_log(mut e: Engine, c: u64) needs { linux.Sys, std.sys.Stdio } {
+    if e.containers[c].log.next.is_empty() { return }
+    for client in mut e.clients {
+        if client.fd < 0 || client.doing != .Logs || client.container != c || !client.log.follow { continue }
+        if client.log.live.len() > CONTENT_MAX {
+            client.log.follow = false
+            client.closing = true
+            continue
+        }
+        client.log.live.push_bytes(e.containers[c].log.next.view_of())
+    }
+    let failed = (try e.containers[c].log.write_out()) is .Err(_)
+    if failed && !e.containers[c].log.write_failed {
+        std.sys.Stdio.eprintln("engine: could not write log for ${e.containers[c].saved.id}")
+    }
+    e.containers[c].log.write_failed = failed
+    e.containers[c].log.next.clear()
+}
+
+fn Log.close(mut l: Log) needs { linux.Sys } {
     if l.fd >= 0 { let _ = linux.Sys.close(l.fd) }
     l.fd = -1
 }
 
-/// What someone wants to see of a log, and how far they are.
 @derive(Copy)
+struct LogPart { fd: i32, at: u64, end: u64 }
+
+/// What someone wants to see of a log, and how far they are.
 struct LogReader {
-    fd: i32
-    /// The next record starts here.
-    at: u64
-    /// Where the log ended when this began, or when the container did.
-    end: u64
+    // Newest first. Pop the oldest remaining segment for every read.
+    parts: Vec<LogPart>
+    live: std.bytes.Bytes
     /// The rest is newer than they want.
     over: bool
     output: bool
@@ -100,15 +161,54 @@ struct LogReader {
 /// How much to read at once. It holds at least one record.
 const LOG_PART: u64 = 262144
 
-/// Adds the next records to `out`. Returns false when there are none for now.
+fn LogReader.open(mut r: LogReader, path: str, count: u64, tail: str) needs { linux.Sys } fails { Problem } {
+    let all = tail is "" | "all"
+    let left = std.num.parse_u64(tail) ?? 0
+    for n in 0..count {
+        if !all && left == 0 { break }
+        let fd = match (try linux.open(log_file(path, n), linux.O_RDONLY)) {
+            .Ok(opened) => opened
+            .Err(why) if why.code == linux.ENOENT => break
+            .Err(_) => { r.close(); fail problem(500, "could not open $path") }
+        }
+        let end = (linux.look_at(fd, "") ?? {
+            let _ = linux.Sys.close(fd)
+            r.close()
+            fail problem(500, "could not read $path")
+        }).size
+        let at = if all { 0 } else { find_tail(fd, end, mut left) }
+        r.parts.push(LogPart { fd, at, end })
+    }
+}
+
+fn LogReader.close(mut r: LogReader) needs { linux.Sys } {
+    for part in r.parts { let _ = linux.Sys.close(part.fd) }
+    r.parts.clear()
+    r.live.clear()
+}
+
 fn LogReader.next(mut r: LogReader, framed: bool, mut out: std.bytes.Bytes) -> bool needs { linux.Sys } {
-    let most = if r.follow { LOG_PART } else if r.end > r.at { std.num.min(LOG_PART, r.end - r.at) } else { 0 }
-    if most == 0 || r.over || r.fd < 0 { return false }
-    let part = std.bytes.Bytes.zeroed(most)
-    let got = (linux.Sys.read_at(r.fd, mut part.slice_mut(0, most), r.at.cast_signed()) ?? return false).cast_unsigned()
-    let used = r.show(part.view_range(0, got), framed, mut out)
-    r.at += used
-    used > 0
+    if r.over { return false }
+    while !r.parts.is_empty() {
+        let segment = r.parts.pop() ?? break
+        if segment.at < segment.end {
+            let most = std.num.min(LOG_PART, segment.end - segment.at)
+            let part = std.bytes.Bytes.zeroed(most)
+            let got = (linux.Sys.read_at(segment.fd, mut part.slice_mut(0, most), segment.at.cast_signed()) ?? 0).cast_unsigned()
+            let used = r.show(part.view_range(0, got), framed, mut out)
+            if used > 0 {
+                segment.at += used
+                r.parts.push(segment)
+                return true
+            }
+        }
+        let _ = linux.Sys.close(segment.fd)
+        if r.over { return false }
+    }
+    if r.live.is_empty() { return false }
+    let bytes = std.mem.take(mut r.live)
+    let _ = r.show(bytes.view_of(), framed, mut out)
+    true
 }
 
 /// Adds the records that `part` has all of, and returns their size.
@@ -144,9 +244,8 @@ fn push_frame(mut out: std.bytes.Bytes, stream: u8, size: u64) {
 }
 
 /// Where the last `lines` records start in a log of `end` bytes.
-fn find_tail(fd: i32, end: u64, lines: u64) -> u64 needs { linux.Sys } {
+fn find_tail(fd: i32, end: u64, mut left: u64) -> u64 needs { linux.Sys } {
     let at = end
-    let left = lines
     let part = std.bytes.Bytes.new()
     // `part` holds the bytes from `from` on.
     let from = end

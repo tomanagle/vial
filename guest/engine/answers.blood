@@ -140,7 +140,7 @@ fn Engine.container_facts(e: Engine, n: u64) -> ContainerFacts {
             exit_code: s.exit_code, error: s.error.clone(), started_at: time_words(s.started), finished_at: time_words(s.finished), health: c.health.facts()
         }
         image: s.image.clone(), resolv_conf_path: "$run/resolv.conf", hostname_path: "$run/hostname", hosts_path: "$run/hosts"
-        log_path: "${container_folder(s.id)}/log", name: "/${s.name}", restart_count: s.restarts, driver: "overlayfs", platform: "linux"
+        log_path: if c.terms.log_config.driver == "none" { "" } else { "${container_folder(s.id)}/log" }, name: "/${s.name}", restart_count: s.restarts, driver: "overlayfs", platform: "linux"
         mount_label: "", process_label: "", app_armor_profile: "", exec_ids: if execs.is_empty() { .None } else { .Some(execs) }
         host_config: whole_terms(s.terms, c.terms, s.name), mounts: mount_facts(s.mounts), config: s.setup.clone(), network_settings: e.network_settings(n)
         size_rw: .None, size_root_fs: .None
@@ -496,7 +496,7 @@ fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clo
     let indexes: Map<str, IndexFacts> = Map.new()
     indexes.insert("docker.io", IndexFacts { name: "docker.io", mirrors: [], secure: true, official: true })
     SystemFacts {
-        driver_status: [["Backing Filesystem", "ext4"]], plugins: PluginFacts { volume: ["local"], network: ["bridge", "host", "null"], authorization: .None, log: ["json-file"] }
+        driver_status: [["Backing Filesystem", "ext4"]], plugins: PluginFacts { volume: ["local"], network: ["bridge", "host", "null"], authorization: .None, log: ["json-file", "none"] }
         swarm: SwarmFacts { node_id: "", node_addr: "", local_node_state: "inactive", control_available: false, error: "", remote_managers: .None }
         runtimes, registry_config: RegistryFacts { plain_places: ["127.0.0.0/8"], index_configs: indexes, mirrors: .None }
         debug: false, experimental_build: false, ipv4_forwarding: true, live_restore_enabled: false, init_binary: "docker-init", isolation: "", http_proxy: "", https_proxy: "", no_proxy: ""

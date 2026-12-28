@@ -262,7 +262,11 @@ priv fn Engine.read_output(mut e: Engine, n: u64, stream: Stream) -> bool needs 
         let had = e.execs[x.cast_unsigned()].said.len()
         if had < ANSWER_LONGEST { e.execs[x.cast_unsigned()].said.push_bytes(part[0..std.num.min(size, ANSWER_LONGEST - had)]) }
     }
-    if e.programs[n].exec < 0 { e.containers[e.programs[n].container].log.add(stream, part[0..size], std.sys.Clock.wall().ns) }
+    if x < 0 {
+        let c = e.programs[n].container
+        e.containers[c].log.add(stream, part[0..size], std.sys.Clock.wall().ns)
+        e.flush_log(c)
+    }
     true
 }
 

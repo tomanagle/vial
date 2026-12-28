@@ -35,6 +35,7 @@ fn whole_terms(given: str, t: Terms, called: str) -> str {
     for (name, usual) in USUAL_TERMS {
         // Here it's inside that they leave things out.
         let own = match name {
+            "LogConfig" if !t.log_config.driver.is_empty() => std.json.encode(t.log_config)
             "PortBindings" => std.json.encode(t.port_bindings)
             "Links" if !t.links.is_empty() => {
                 let all: Vec<str> = []
@@ -77,6 +78,8 @@ fn effective_terms(raw: str) -> Terms fails { Problem } {
         oci.read_json<Terms>(raw) ?? fail problem(400, "invalid HostConfig")
     }
     if t.clone().unsupported() is .Some(option) { fail problem(501, "Vial doesn't support $option yet") }
+    if t.log_config.driver.is_empty() { t.log_config.driver = "json-file" }
+    let _ = t.log_config.retention()?
     t.check_modes()?
     t.restart_policy.check()?
     if t.auto_remove && !(t.restart_policy.name is "" | "no") { fail problem(400, "can't create 'AutoRemove' container with restart policy") }
@@ -103,7 +106,7 @@ fn Terms.record(t: Terms, raw: str) -> str fails { Problem } {
     let fields = [
         ("NetworkMode", std.json.encode(t.network_mode)), ("IpcMode", std.json.encode(t.ipc_mode))
         ("PidMode", std.json.encode(t.pid_mode)), ("CgroupnsMode", std.json.encode(t.cgroupns_mode))
-        ("ShmSize", std.json.encode(t.shm_size)), ("RestartPolicy", std.json.encode(t.restart_policy))
+        ("LogConfig", std.json.encode(t.log_config)), ("ShmSize", std.json.encode(t.shm_size)), ("RestartPolicy", std.json.encode(t.restart_policy))
     ]
     let out = "{"
     for (name, value) in fields { out.push("\"$name\":$value,") }

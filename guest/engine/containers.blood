@@ -343,13 +343,13 @@ priv fn Engine.run_container(mut e: Engine, c: u64, network: str) needs { std.sy
         ] { linux.write_file("$folder/$name", text, 0o644)? }
     }
     if made is .Err(why) { fail problem(500, "could not write to $folder: ${std.sys.io_of(why.code, "").kind.message()}") }
-    let log = Log.open("${container_folder(id)}/log") ?? fail problem(500, "could not open the container's log")
+    let log = Log.open("${container_folder(id)}/log", e.containers[c].terms.log_config.retention()?) ?? fail problem(500, "could not open the container's log")
     let how = Streams { terminal: e.containers[c].saved.setup.tty, input: e.containers[c].saved.setup.open_stdin }
     let n = try e.launch(c, -1, [RUNTIME, "start", "--bundle", folder, id], how)
     match n {
         .Ok(n) => e.containers[c].program = n
         .Err(p) => {
-            let _ = linux.Sys.close(log.fd)
+            log.close()
             fail problem(p.status, p.why)
         }
     }
@@ -445,7 +445,9 @@ fn Engine.container_over(mut e: Engine, p: Program) needs { std.sys.Host, linux.
     let c = p.container
     let id = e.containers[c].saved.id.clone()
     let now = std.sys.Clock.wall().ns
-    e.containers[c].log.close(now)
+    e.containers[c].log.finish(now)
+    e.flush_log(c)
+    e.containers[c].log.close()
     e.leave_project(c)
     e.unplug(c)
     e.unmount_volumes(c)
@@ -484,7 +486,6 @@ fn Engine.container_over(mut e: Engine, p: Program) needs { std.sys.Host, linux.
         if e.clients[n].watches(c, -1) { e.clients[n].closing = true }
         if e.clients[n].fd >= 0 && e.clients[n].doing == .Logs && e.clients[n].container == c && e.clients[n].log.follow {
             e.clients[n].log.follow = false
-            e.clients[n].log.end = e.containers[c].log.size
         }
     }
     if p.failure is .Some((status, why)) {

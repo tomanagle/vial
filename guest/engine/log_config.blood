@@ -1,0 +1,45 @@
+namespace engine
+
+@derive(std.Json, Default)
+struct LogConfig {
+    @std.Json(default: true, rename: "Type")
+    driver: str
+    @std.Json(default: true, rename: "Config")
+    options: Map<str, str>
+}
+
+@derive(Copy, Default)
+struct Retention { bytes: u64, files: u64 }
+
+fn LogConfig.retention(l: LogConfig) -> Retention fails { Problem } {
+    if l.driver == "none" && l.options.is_empty() { return Retention { bytes: 0, files: 0 } }
+    if !(l.driver is "" | "json-file") { fail problem(501, "unsupported log driver or options: ${l.driver}") }
+    let out = Retention { bytes: 0, files: 1 }
+    for name in l.options.keys() {
+        let value = l.options.get(name) ?? ""
+        match name {
+            "max-size" => if value != "-1" { out.bytes = log_size(value)? }
+            "max-file" => {
+                let count = std.num.parse_u64(value) ?? 0
+                if count == 0 || count > 64 { fail problem(400, "max-file must be between 1 and 64") }
+                out.files = count
+            }
+            "compress" if value == "false" => {}
+            _ => fail problem(501, "unsupported log option: $name")
+        }
+    }
+    out
+}
+
+priv fn log_size(text: str) -> u64 fails { Problem } {
+    let lower = http1.lower(text)
+    let base = lower.strip_suffix("b") ?? lower.clone()
+    let factor: u64 = 1
+    let digits = base.clone()
+    for (suffix, scale) in [("k", 1024u64), ("m", 1048576u64), ("g", 1073741824u64)] {
+        if (try base.strip_suffix(suffix)) is .Ok(value) { factor = scale; digits = value.clone() }
+    }
+    let value = std.num.parse_u64(digits) ?? 0
+    if value == 0 || value > 0x7fffffffffffffffu64 / factor { fail problem(400, "invalid log max-size: $text") }
+    value * factor
+}

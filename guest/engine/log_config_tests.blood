@@ -1,0 +1,20 @@
+namespace engine
+
+test "log retention is parsed once from Docker host settings" {
+    let raw = r#"{"LogConfig":{"Config":{"max-size":"10KB","max-file":"2"}}}"#
+    let t = effective_terms(raw)?
+    let limit = t.log_config.retention()?
+    assert limit.bytes == 10240 && limit.files == 2
+    let shown = std.json.Cursor.new(whole_terms(raw, t, "rotate"))
+    assert shown.field("LogConfig")?.str_or("Type", "")? == "json-file"
+    assert shown.field("LogConfig")?.field("Config")?.str_or("max-file", "")? == "2"
+    assert effective_terms(r#"{"LogConfig":{"Type":"none"}}"#)?.log_config.retention()?.files == 0
+}
+
+test "unsupported logging or invalid bounds fail before the container starts" {
+    for pair in [r#""max-file":"0""#, r#""max-size":"-2""#, r#""max-size":"18446744073709551615g""#, r#""compress":"true""#] {
+        let raw = "{\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{$pair}}}"
+        assert (try effective_terms(raw)) is .Err(_)
+    }
+    assert (try effective_terms(r#"{"LogConfig":{"Type":"syslog"}}"#)) is .Err(p) && p.status == 501
+}

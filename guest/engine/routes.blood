@@ -299,19 +299,14 @@ priv fn Engine.start_logs(mut e: Engine, n: u64, c: u64, t: http1.Target) needs 
     for name in ["since", "until"] { if read_time(t.value(name)) is .None && !(t.value(name) is "" | "0") { fail problem(400, "invalid value for \"$name\": ${t.value(name)}") } }
     let framed = !e.containers[c].saved.setup.tty
     let log = LogReader {
-        fd: -1, at: 0, end: 0, over: false, output, errors, times: t.is_on("timestamps"), follow: t.is_on("follow") && e.containers[c].state.is_live()
+        parts: [], live: std.bytes.Bytes.new(), over: false, output, errors, times: t.is_on("timestamps"), follow: t.is_on("follow") && e.containers[c].state.is_live()
         since: read_time(t.value("since")) ?? 0, until: read_time(t.value("until")) ?? 0
     }
+    let limit = e.containers[c].terms.log_config.retention()?
+    if limit.files == 0 { fail problem(501, "logging is disabled for this container") }
+    log.open("${container_folder(e.containers[c].saved.id)}/log", limit.files, t.value("tail"))?
     e.respond_slowly(n, if framed { "application/vnd.docker.multiplexed-stream" } else { "application/vnd.docker.raw-stream" }, .Logs)
     e.clients[n].framed = framed
-    let path = "${container_folder(e.containers[c].saved.id)}/log"
-    // Without a log, it never ran, and there's nothing to show.
-    log.fd = linux.open(path, linux.O_RDONLY) ?? -1
-    if log.fd >= 0 {
-        log.end = (linux.look_at(log.fd, "") ?? fail problem(500, "could not read $path")).size
-        let tail = t.value("tail")
-        if !(tail is "" | "all") { log.at = find_tail(log.fd, log.end, std.num.parse_u64(tail) ?? log.end) }
-    }
     e.clients[n].log = log
 }
 

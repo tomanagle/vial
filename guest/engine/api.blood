@@ -54,6 +54,8 @@ struct Setup {
 @std.Json(rename_all: "PascalCase")
 struct Terms {
     @std.Json(default: true)
+    log_config: LogConfig
+    @std.Json(default: true)
     network_mode: str
     @std.Json(default: true)
     restart_policy: RestartPolicy

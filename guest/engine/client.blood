@@ -91,7 +91,7 @@ priv fn Client.new() -> Client {
         fd: -1, watching: 0, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), ended: false, closing: false, last: false
         doing: .Request, request: .None, for_builder: ("", ""), build: "", files: "", body: .Rest, content: std.bytes.Bytes.new(), brief: false, skipping: false, container: 0, exec: -1, removed: false
         sends_input: false, streams: (false, false), framed: false
-        log: LogReader { fd: -1, at: 0, end: 0, over: false, output: false, errors: false, times: false, follow: false, since: 0, until: 0 }, events: std.Default.default(), stats: std.Default.default(), pull: 0, project: 0
+        log: LogReader { parts: [], live: std.bytes.Bytes.new(), over: false, output: false, errors: false, times: false, follow: false, since: 0, until: 0 }, events: std.Default.default(), stats: std.Default.default(), pull: 0, project: 0
     }
 }
 
@@ -130,7 +130,7 @@ fn Engine.client_ready(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } 
 /// Ends the connection, and what only this client was waiting for.
 fn Engine.drop_client(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
     let c = std.mem.replace(mut e.clients[n], Client.new())
-    if c.log.fd >= 0 { let _ = linux.Sys.close(c.log.fd) }
+    c.log.close()
     if c.doing == .Pull { e.cancel_pull(c.pull) }
     if c.doing is .Job | .Lent { e.leave_job(n) }
     e.drop_file(c.fd, c.watching)
@@ -315,8 +315,7 @@ priv fn Engine.send_log(mut e: Engine, n: u64) -> bool needs { std.sys.Host, lin
     http1.push_piece(mut e.clients[n].output, part.view_of())
     if more { return true }
     if e.clients[n].log.follow && !e.clients[n].log.over { return false }
-    if e.clients[n].log.fd >= 0 { let _ = linux.Sys.close(e.clients[n].log.fd) }
-    e.clients[n].log.fd = -1
+    e.clients[n].log.close()
     e.finish_response(n)
     true
 }
