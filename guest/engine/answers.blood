@@ -469,6 +469,8 @@ struct SystemFacts {
     os_type: str
     architecture: str
     index_server_address: str
+    @std.Json(rename: "NFd")
+    open_files: u64
     @std.Json(rename: "NCPU")
     cpus: u64
     @std.Json(rename: "MemTotal")
@@ -505,6 +507,8 @@ fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clo
         system_time: time_words(std.sys.Clock.wall().ns), logging_driver: "json-file", cgroup_driver: "cgroupfs", cgroup_version: "2", kernel_version: kernel_version()
         operating_system: "Vial", os_type: "linux", architecture: "aarch64", index_server_address: "https://index.docker.io/v1/", cpus: count_cpus(), memory: memory_size()
         docker_root_dir: DOCKER_ROOT, name: "vial", labels: [], server_version: compatible_version(), default_runtime: "runc", security_options: ["name=seccomp,profile=builtin", "name=cgroupns"]
+        // The listing itself opens a directory descriptor.
+        open_files: (std.sys.Fs.list("/proc/self/fd") ?? []).len().saturating_sub(1)
         warnings: e.inventory.warnings.clone()
     }
 }
