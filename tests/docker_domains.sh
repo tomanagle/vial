@@ -29,7 +29,10 @@ d-ports"
   d run -d --name d-shy $image nc -lk -s 127.0.0.1 -p 3000 -e true >/dev/null
   has "one that only listens to itself" "$(get http://d-shy.vial.local:$http/)" "port 3000 in d-shy only listens on 127.0.0.1"
   is "from another container" "$(run wget -qO- http://d-web.vial.local:$http/ | cut -d ' ' -f 1-3)" "d-web GET /"
-  is "on the host's network" "$(web d-host 18999 --network host; get http://d-host.vial.local:$http/ | cut -d ' ' -f 2-3)" "GET /"
+  web d-host 18999 --network host
+  web d-other 18998 --network host
+  is "each host-network domain reaches its own server" "$(for name in d-host d-other; do get "http://$name.vial.local:$http/" | cut -d ' ' -f 1-3; done)" "d-host GET /
+d-other GET /"
   has "vial domains" "$("$vial" domains | tr -s ' ')" "api.d-shop.vial.local d-shop-api-1 port 3000"
   # The app only makes links of names that lead to something that a browser can show.
   d run -d --name d-sql $image nc -lk -p 5432 -e true >/dev/null
@@ -54,6 +57,6 @@ d-front GET /c HTTP/1.1}"
   "$vial" sleep d-web >/dev/null
   is "a project that sleeps" "$("$vial" status | grep -c 'Asleep.*d-web'; get http://d-web.vial.local:$http/ | cut -d ' ' -f 1)" "1
 d-web"
-  d rm -f d-web d-shop-api-1 d_my_app d-ports d-late d-shy d-sql d-host >/dev/null
+  d rm -f d-web d-shop-api-1 d_my_app d-ports d-late d-shy d-sql d-host d-other >/dev/null
   is "nobody has a name any more" "$("$vial" domains | grep -c '^d[-_]')" 0
 }

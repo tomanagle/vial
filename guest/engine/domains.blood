@@ -308,7 +308,14 @@ priv fn Engine.find_door(e: Engine, c: u64, secure: bool) -> WebDoor needs { lin
     // Those that the image says it has, or that are published.
     let known: Vec<u16> = []
     for port in e.containers[c].saved.setup.exposed_ports.keys() { if read_port(port) is .Some((p, "tcp")) { known.push(p) } }
-    let got = if e.containers[c].saved.machine { try e.machine_listeners(c) } else { try listeners_in(e.containers[c].net) }
+    let got = if e.containers[c].saved.machine {
+        try e.machine_listeners(c)
+    } else if ip == ports.HOST_NETWORK {
+        let group = linux.look_at(linux.HERE, e.containers[c].group()) ?? fail problem(500, "could not find the group of $name")
+        try linux.listeners_for(e.host_sockets, .Some(group.place.1))
+    } else {
+        try listeners_in(e.containers[c].net)
+    }
     let listeners = got.ok() ?? fail problem(500, "could not look at the network of $name")
     let inside: Vec<u16> = []
     if e.containers[c].saved.machine {

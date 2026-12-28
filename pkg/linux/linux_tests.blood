@@ -103,3 +103,18 @@ test "programs that listen" {
     add_listener(mut all, Listener { protocol: tcp, port: 80, local: false, at: 0 })
     assert all == [Listener { protocol: tcp, port: 80, local: false, at: 0 }, Listener { protocol: udp, port: 80, local: true, at: 0 }]
 }
+
+test "a listener's group follows other attributes and their padding" {
+    let m = std.bytes.Bytes.zeroed(72)
+    assert socket_group(m.view_of()) is .None
+    m.push_u16_le(5)
+    m.push_u16_le(8)
+    m.push_u32_le(1)
+    m.push_u16_le(12)
+    m.push_u16_le(21)
+    m.push_u64_le(0x100000002)
+    assert socket_group(m.view_of()) == .Some(0x100000002)
+    assert socket_group(m.view_range(0, m.len() - 1)) is .None
+    m.set(72, 0)
+    assert socket_group(m.view_of()) is .None
+}

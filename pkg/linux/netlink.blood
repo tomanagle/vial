@@ -344,16 +344,36 @@ pub struct Listener {
 
 /// Who listens on the network that `fd` was opened in.
 pub fn listeners(fd: i32) -> Vec<Listener> needs { Sys } fails { std.os.Errno } {
+    listeners_for(fd, .None)?
+}
+
+/// Filter before combining equivalent addresses. Host-network containers share a
+/// network namespace, but the socket's cgroup identifies the service that owns it.
+pub fn listeners_for(fd: i32, group: Option<u64>) -> Vec<Listener> needs { Sys } fails { std.os.Errno } {
     let (listening, unconnected): (u32, u32) = (1 << 10, 1 << 7)
     let out: Vec<Listener> = []
     for (protocol, states) in [(TCP, listening), (UDP, unconnected)] {
         for family in [AF_INET, AF_INET6] {
             for m in sockets(fd, family, protocol, states)? {
+                if group is .Some(id) && socket_group(m.view_of()) != .Some(id) { continue }
                 if read_listener(m.view_of(), protocol) is .Some(l) { add_listener(mut out, l) }
             }
         }
     }
     out
+}
+
+/// INET_DIAG_CGROUP_ID follows the fixed 72-byte inet_diag_msg. Netlink
+/// attributes include their four-byte header and are padded to four bytes.
+fn socket_group(m: [u8]) -> Option<u64> {
+    let at: u64 = 72
+    while at + 4 <= m.len {
+        let size = std.bytes.load_u16_le(m, at).to_u64()
+        if size < 4 || at + size > m.len { return .None }
+        if std.bytes.load_u16_le(m, at + 2) == 21 && size == 12 { return .Some(std.bytes.load_u64_le(m, at + 4)) }
+        at += (size + 3) & ~3
+    }
+    .None
 }
 
 /// One end of a TCP connection.
