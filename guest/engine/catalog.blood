@@ -1,0 +1,69 @@
+namespace engine
+
+// Prepare new records without changing the catalog. A tag can move from
+// one owner to another, and an import can move several tags at once.
+struct ImageChange { at: u64, image: Image }
+
+fn Image.drop_name(mut i: Image, name: str) {
+    let left: Vec<str> = []
+    for n in i.names { if n != name { left.push(n.clone()) } }
+    i.names = left
+}
+
+fn plan_names(images: Vec<Image>, at: u64, move target: Image) -> Vec<ImageChange> {
+    let changes: Vec<ImageChange> = []
+    for n in 0..images.len() {
+        if n == at { continue }
+        let moved = false
+        for name in target.names { if images[n].names.contains(name) { moved = true; break } }
+        if !moved { continue }
+        let other = images[n].clone()
+        for name in target.names { other.drop_name(name) }
+        changes.push(ImageChange { at: n, image: other })
+    }
+    changes.push(ImageChange { at, image: target })
+    changes
+}
+
+fn publish_names(mut images: Vec<Image>, move changes: Vec<ImageChange>) {
+    for change in changes {
+        if change.at == images.len() { images.push(change.image.clone()) }
+        else { images[change.at] = change.image.clone() }
+    }
+}
+
+fn replace_image(mut images: Vec<Image>, at: u64, move next: Image) needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    if journal_pending() { fail std.os.Errno { code: linux.EBUSY } }
+    save(next.path(), std.json.encode(next))?
+    if at == images.len() { images.push(next) } else { images[at] = next }
+}
+
+priv fn change_names(mut images: Vec<Image>, at: u64, move target: Image) needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    let changes = plan_names(images, at, target)
+    if changes.len() == 1 { return replace_image(mut images, at, changes[0].image.clone())? }
+    commit_names(changes)?
+    publish_names(mut images, changes)
+}
+
+fn Engine.add_image(mut e: Engine, move image: Image) -> bool needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    let at = e.images.len()
+    for n in 0..e.images.len() { if e.images[n].id == image.id { at = n; break } }
+    let known = at < e.images.len()
+    let next = if known { e.images[at].clone() } else { image.clone() }
+    if known && next.add_versions(image.versions()) { known = false }
+    for name in image.names {
+        if !next.names.contains(name) { next.names.push(name.clone()); known = false }
+    }
+    for d in image.digests { if !next.digests.contains(d) { next.digests.push(d.clone()) } }
+    next.find_plain()
+    change_names(mut e.images, at, next)?
+    known
+}
+
+fn Engine.name_image(mut e: Engine, at: u64, name: str) -> bool needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    if e.images[at].names.contains(name) { return false }
+    let next = e.images[at].clone()
+    next.names.push(name.clone())
+    change_names(mut e.images, at, next)?
+    true
+}

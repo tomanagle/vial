@@ -121,6 +121,7 @@ priv fn prepare() -> Engine needs { std.sys.Host, linux.Sys } fails { Problem } 
     // It has nothing for programs that start now.
     let _ = (try linux.remove_file(linux.HERE, STORE)).ok()
     e.start_agent()
+    recover_names() ?? fail problem(500, "Could not recover image names. Preserve the disk and inspect $NAME_JOURNAL.")
     e.load_images()
     e.load_networks()?
     e.load_volumes()

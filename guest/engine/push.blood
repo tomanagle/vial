@@ -44,10 +44,11 @@ priv fn refers_to(r: oci.Reference) -> str { "{\"status\":\"The push refers to r
 fn Engine.image_pushed(mut e: Engine, image: Image) needs { std.sys.Host, linux.Sys } fails { Problem } {
     for at in 0..e.images.len() {
         if e.images[at].id != image.id { continue }
+        let next = e.images[at].clone()
         for d in image.digests {
-            if !e.images[at].digests.contains(d) { e.images[at].digests.push(d.clone()) }
+            if !next.digests.contains(d) { next.digests.push(d.clone()) }
         }
-        save(e.images[at].path(), std.json.encode(e.images[at])) ?? fail problem(500, DISK_FAILED)
+        replace_image(mut e.images, at, next) ?? fail problem(500, DISK_FAILED)
     }
     for full in image.names {
         let name = short_name(full)

@@ -1,0 +1,17 @@
+namespace engine
+
+test "retagging stages every owner without mutating the live images" {
+    let all: Vec<Image> = [
+        Image { id: "a", names: ["keep", "one"], ..std.Default.default() }
+        Image { id: "b", names: ["two"], ..std.Default.default() }
+        Image { id: "c", names: ["three"], ..std.Default.default() }
+    ]
+    let target = all[2].clone()
+    target.names.push("one")
+    target.names.push("two")
+    let changes = plan_names(all, 2, target)
+    assert changes.len() == 3
+    assert all[0].names == ["keep", "one"] && all[1].names == ["two"] && all[2].names == ["three"]
+    publish_names(mut all, changes)
+    assert all[0].names == ["keep"] && all[1].names.is_empty() && all[2].names == ["three", "one", "two"]
+}

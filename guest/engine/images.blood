@@ -69,58 +69,6 @@ fn Engine.find_image(e: Engine, wanted: str) -> u64 fails { Problem } {
     }
 }
 
-/// Keeps an image that was just downloaded. Its names now stand for this one only. Returns whether we
-/// had it by all of those names already.
-fn Engine.add_image(mut e: Engine, move image: Image) -> bool needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
-    let at = e.images.len()
-    let known = true
-    for n in 0..e.images.len() {
-        if e.images[n].id == image.id { at = n }
-    }
-    if at == e.images.len() {
-        known = false
-        let empty = image.clone()
-        empty.names = []
-        e.images.push(empty)
-    } else if e.images[at].add_versions(image.versions()) {
-        known = false
-    }
-    for name in image.names {
-        if e.name_image(at, name)? { known = false }
-    }
-    for d in image.digests {
-        if !e.images[at].digests.contains(d) { e.images[at].digests.push(d.clone()) }
-    }
-    e.images[at].find_plain()
-    save(e.images[at].path(), std.json.encode(e.images[at]))?
-    known
-}
-
-/// Gives an image a name, and takes it away from the one that had it. Returns whether that changed
-/// anything.
-fn Engine.name_image(mut e: Engine, at: u64, name: str) -> bool needs { linux.Sys } fails { std.os.Errno } {
-    if e.images[at].names.contains(name) { return false }
-    e.images[at].names.push(name.clone())
-    let ready: Vec<(str, str)> = [(write_next(e.images[at].path(), std.json.encode(e.images[at]))?, e.images[at].path())]
-    for n in 0..e.images.len() {
-        if n == at || !e.images[n].names.contains(name) { continue }
-        e.images[n].drop_name(name)
-        ready.push((write_next(e.images[n].path(), std.json.encode(e.images[n]))?, e.images[n].path()))
-    }
-    // Right after each other, so that a power cut doesn't leave two images with the name.
-    for (next, path) in ready { linux.rename(next, path)? }
-    flush_directory(IMAGES)?
-    true
-}
-
-priv fn Image.drop_name(mut i: Image, name: str) {
-    let left: Vec<str> = []
-    for n in i.names {
-        if n != name { left.push(n.clone()) }
-    }
-    i.names = left
-}
-
 /// Takes a name away from an image, and removes the image when it was the last one. Returns what
 /// happened, as lines for the `docker` command.
 fn Engine.remove_image(mut e: Engine, wanted: str, force: bool) -> Vec<Removed> needs { std.sys.Host, linux.Sys } fails { Problem } {
@@ -130,8 +78,9 @@ fn Engine.remove_image(mut e: Engine, wanted: str, force: bool) -> Vec<Removed> 
         if e.images[at].names.contains(r.full()) { by_name = r.full() }
     }
     if !by_name.is_empty() && e.images[at].names.len() > 1 {
-        e.images[at].drop_name(by_name)
-        save(e.images[at].path(), std.json.encode(e.images[at])) ?? fail problem(500, "could not write to the disk")
+        let next = e.images[at].clone()
+        next.drop_name(by_name)
+        replace_image(mut e.images, at, next) ?? fail problem(500, DISK_FAILED)
         let id = e.images[at].id.clone()
         e.event("image", "untag", id, [("name", short_name(by_name))])
         return [Removed { untagged: short_name(by_name), deleted: "" }]
@@ -170,9 +119,10 @@ fn Engine.remove_versions(mut e: Engine, wanted: str, platforms: Vec<str>, force
         out.push(Removed { untagged: "", deleted: gone })
     }
     if left.is_empty() { return e.forget_image(at)? }
-    e.images[at].set_versions(left)
-    e.images[at].find_plain()
-    save(e.images[at].path(), std.json.encode(e.images[at])) ?? fail problem(500, DISK_FAILED)
+    let next = e.images[at].clone()
+    next.set_versions(left)
+    next.find_plain()
+    replace_image(mut e.images, at, next) ?? fail problem(500, DISK_FAILED)
     e.unused = true
     out
 }
@@ -181,6 +131,7 @@ fn Engine.remove_versions(mut e: Engine, wanted: str, platforms: Vec<str>, force
 priv fn Engine.forget_image(mut e: Engine, at: u64) -> Vec<Removed> needs { std.sys.Host, linux.Sys } fails { Problem } {
     let id = e.images[at].id.clone()
     let out: Vec<Removed> = []
+    if journal_pending() { fail problem(500, DISK_FAILED) }
     erase_record(e.images[at].path()) ?? fail problem(500, "could not remove the image from the disk")
     for name in e.images[at].names.clone() {
         out.push(Removed { untagged: short_name(name), deleted: "" })

@@ -1,0 +1,48 @@
+namespace engine
+
+// The engine is the sole writer. Before the journal is durable the old
+// records win. Afterwards a restart must finish every rename before
+// discovery or collection. Replay requires no new copies on a full disk.
+const NAME_JOURNAL: str = "/data/images/.names"
+
+@derive(std.Json)
+struct PreparedImage { id: str, digest: str }
+
+fn journal_pending() -> bool needs { std.sys.Fs } { std.sys.Fs.exists(NAME_JOURNAL) ?? true }
+
+fn commit_names(changes: Vec<ImageChange>) needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    if journal_pending() { fail std.os.Errno { code: linux.EBUSY } }
+    let entries: Vec<PreparedImage> = []
+    for change in changes {
+        let raw = std.json.encode(change.image)
+        let entry = PreparedImage { id: change.image.id.clone(), digest: oci.digest_of(std.bytes.of_str(raw).view_of()) }
+        save(entry.staged(), raw)?
+        entries.push(entry)
+    }
+    save(NAME_JOURNAL, std.json.encode(entries))?
+    finish_names(entries)?
+}
+
+fn recover_names() needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    if !journal_pending() { return }
+    let raw = std.sys.Fs.read(NAME_JOURNAL) ?? fail std.os.Errno { code: linux.EIO }
+    let entries = oci.read_json<Vec<PreparedImage>>(raw) ?? fail std.os.Errno { code: linux.EIO }
+    finish_names(entries)?
+}
+
+priv fn PreparedImage.staged(p: PreparedImage) -> str { "$IMAGES/.${hex_of(p.id)}.ready" }
+
+priv fn finish_names(entries: Vec<PreparedImage>) needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    if entries.is_empty() { fail std.os.Errno { code: linux.EIO } }
+    for entry in entries {
+        if !oci.is_digest(entry.id) { fail std.os.Errno { code: linux.EIO } }
+        let path = "$IMAGES/${hex_of(entry.id)}.json"
+        let staged = entry.staged()
+        let ready = std.sys.Fs.exists(staged) ?? fail std.os.Errno { code: linux.EIO }
+        let bytes = std.sys.Fs.read(if ready { staged.clone() } else { path.clone() }) ?? fail std.os.Errno { code: linux.EIO }
+        if oci.digest_of(bytes) != entry.digest { fail std.os.Errno { code: linux.EIO } }
+        if ready { linux.rename(staged, path)? }
+    }
+    flush_directory(IMAGES)?
+    erase_record(NAME_JOURNAL)?
+}

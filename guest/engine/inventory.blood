@@ -24,7 +24,7 @@ fn Engine.tidy(mut e: Engine) needs { std.sys.Host, linux.Sys } {
     // Someone may be about to use layers that no image has yet.
     let pulling = e.is_busy_with_images()
     for p in e.pulls { pulling = pulling || p.busy }
-    if e.unused && !pulling {
+    if e.unused && !pulling && !journal_pending() {
         e.unused = false
         let layers: Map<str, bool> = Map.new()
         let documents: Map<str, bool> = Map.new()
