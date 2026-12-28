@@ -6,9 +6,9 @@ The first target is a developer running a local Compose project on an Apple Sili
 
 [GitHub Actions](../.github/workflows/check.yml) runs on pushes and pull requests. The Linux job checks script and patch syntax, validates the Compose project and builds the guest C library and headers. The Mac job checks and lints the Blood workspace, runs the unit tests and compiles the Mac and Linux programs.
 
-The hosted checks do not boot Vial. Run `make verify` on an Apple Silicon Mac with the [build prerequisites](../README.md#build-it). It builds the app and runs all the checks below, including the unit tests. It downloads images, creates temporary VMs and RAM disks, and puts the Mac under load. Run one copy at a time. The Docker suite needs working Compose and Buildx plugins and reports a failure if either is unavailable.
+The hosted checks do not boot Vial. Run `make verify` on an Apple Silicon Mac with the [build prerequisites](../README.md#build-it). It builds the app and runs the core checks in the first table, including the unit tests. It downloads images, creates temporary VMs and RAM disks, and puts the Mac under load. Run one copy at a time. The Docker suite needs working Compose and Buildx plugins and reports a failure if either is unavailable.
 
-## What to verify
+## Core checks
 
 | Command | What must happen |
 |---|---|
@@ -31,6 +31,31 @@ PREVIOUS_VIAL=/path/to/previous/app/bin/vial make project-test
 
 The [project test](../tests/project.sh) starts the previous build with a temporary home, writes a row and stops it. The current build reopens that disk and verifies the row before continuing. Without `PREVIOUS_VIAL`, the entire test uses the current build.
 
+## Development projects and tools
+
+Use `REFERENCE_CONTEXT=orbstack make daily-test` to run the following suites in order. Substitute another local Docker context with a Unix socket and support for `docker image save --platform` if needed. The comparison runs temporary containers on that engine and may download Alpine. Each script uses a separate Vial home and disk under `build`. The crash tests select the test VM by its disk path. The Mac disk test fills a private RAM disk.
+
+Install Docker with Compose and Buildx, Node.js 22.12 or later with npm, Python 3 and OpenSSL. Allow several gigabytes for images and builds. The larger projects request 8 GiB of VM memory. Registry limits, package downloads and upstream changes can affect a run. To preload images into the temporary VM, set `LAB_IMAGES` to the absolute path of a trusted `docker image save` archive. Builds and explicit pulls can still need the network.
+
+| Command | What the test checks |
+|---|---|
+| `make compat-test` | Compare users, groups, mounts, capabilities, cgroups and network isolation with Docker. Import its image export. Round-trip GNU PAX sparse files through image layers and `docker cp`. |
+| `make tools-test` | Run Testcontainers in Node, Python, Java and Go, the Python Docker SDK and the Dev Containers CLI. Check Compose Watch, SSH and cache mounts, a private registry with a temporary credential helper, and a cached image offline. |
+| `make files-test` | Switch Git branches under Vite, replace source files, check symlinks, filename case and executable bits, compare concurrent writes, read 200,000 files and verify 10,000 watched renames. |
+| `make network-test` | Check localhost conflicts, dual-stack service discovery, static addresses across restarts, overlapping service names in two projects, DNS after replacement, 300 ordered WebSocket messages, reconnection and HTTPS through a CONNECT proxy with a private CA. |
+| `make storage-test` | Crash during a PostgreSQL migration and verify PostgreSQL, MySQL and Redis records. Recreate empty volumes. Interrupt an image pull, retry and check the contents. Fill the Mac backing volume, free space and verify writes across restarts. |
+| `make resource-test` | Check VM resource settings, a container memory limit, survival of a second container, build cache cleanup, disk reuse and read-only diagnostics. |
+| `make apps-test` | Edit a Next.js page backed by PostgreSQL and Redis, run a Django task with Celery, load WordPress with MySQL and probe Elasticsearch, MinIO and n8n. |
+| `make upstream-test` | Fetch pinned upstream revisions. Check Prometheus and Grafana, Django, WordPress and Supabase before and after Compose restarts. Build the Laravel Sail PHP 8.4 runtime, create a Laravel app, migrate it and run its tests. |
+
+To repeat just one project after `make all`, run `bash tests/daily/upstream.sh supabase` or `bash tests/daily/apps.sh next`. The tool and project tests execute third-party code. Testcontainers and Dev Containers control the temporary Docker engine. Review the fixtures before using them with sensitive data.
+
+### Overnight run
+
+Run `make soak-test` separately. Its default duration is eight hours with a 20-second pause between cycles. For a short exercise use `SOAK_SECONDS=1200 SOAK_PAUSE=5 make soak-test`. Each cycle edits the web service, writes a database row, builds and runs a worker, sleeps and wakes the project and checks the response and container count. The final checks count committed rows and look for leftover containers after teardown.
+
+The script prints a CSV path under `build` with elapsed seconds, cycle, VM resident memory, CPU usage, allocated disk space and open file count. After five warmup cycles, it compares the first ten samples with the last two ten-sample windows. It flags successive increases exceeding 512 MiB of memory, 30 CPU percentage points, 1 GiB of allocated disk or 32 open files relative to the baseline. Inspect a failure for growing caches and logs as well as leaked resources.
+
 ## Access to Mac files
 
 - A container can use Mac paths supplied as bind mounts. A writable mount lets the container change the originals. Use `:ro` for files it only needs to read. The [Compose fixture](../tests/project/compose.yaml) runs its web process as a non-root user with a read-only filesystem, no effective capabilities and no new privileges. The test checks the process settings and attempts writes to both mounts and the root filesystem.
@@ -40,3 +65,5 @@ The [project test](../tests/project.sh) starts the previous build with a tempora
 ## Checks that need a physical Mac
 
 Before removing the readiness warning, repeat the project on the oldest and newest supported macOS versions. With the project running, sleep and wake the Mac, then reboot it and start Vial again. Check the database rows, file watching, service names and published ports after each interruption. Verify the previously selected Docker context still works. A guest restart or simulated power cut does not exercise macOS sleep or a host reboot.
+
+For a Wi-Fi or VPN handover, run `ROAM_MODE=manual bash tests/daily/reconnect.sh` after building Vial. Switch the Mac's connection when prompted. Set `ROAM_HOST` to an optional hostname that should resolve and accept trusted TLS on port 443 after the change. The default test disconnects and reconnects a container only. Check real Mac sleep, battery use, idle CPU and memory pressure separately from VM and container limits.

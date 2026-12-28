@@ -20,6 +20,8 @@ SYSROOT       := build/sysroot/VERSIONS
 
 .PHONY: help all programs setup check test verify project-test pressure-test boot-test vm-test container-test docker-test stress-test power-test kernel fex graphics sysroot
 
+.PHONY: daily-test compat-test tools-test files-test network-test storage-test resource-test apps-test upstream-test soak-test
+
 help: ## List the targets
 	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
 
@@ -40,7 +42,7 @@ check: ## Typecheck and lint
 test: ## Run the unit tests
 	$(BLOOD) test
 
-verify: check test all boot-test vm-test container-test docker-test project-test pressure-test stress-test power-test ## Run all checks on an Apple Silicon Mac
+verify: check test all boot-test vm-test container-test docker-test project-test pressure-test stress-test power-test ## Run the core checks on an Apple Silicon Mac
 
 project-test: all ## Verify hot reload, worker builds, database recovery and optional upgrades
 	tests/project.sh
@@ -65,6 +67,46 @@ stress-test: all ## Use memory, disk, folders and network all at once and check 
 
 power-test: all ## See what's left on the VM's disk after a power cut, at hundreds of moments
 	tests/power.sh
+
+# Larger downloads and longer runs are opt-in. Each script owns its VM.
+daily-test: compat-test tools-test files-test network-test storage-test resource-test apps-test upstream-test ## Run the development suites with REFERENCE_CONTEXT set
+
+compat-test: all ## Compare with a local Docker engine and check sparse files
+	bash tests/daily/compare.sh
+	bash tests/daily/sparse.sh
+
+tools-test: all ## Exercise Testcontainers, Dev Containers, Compose Watch and BuildKit
+	bash tests/daily/tools.sh
+	bash tests/daily/development.sh
+
+files-test: all ## Check Git, Vite, concurrent writes and watched renames on Mac shares
+	bash tests/daily/files.sh
+	bash tests/daily/rename.sh
+
+network-test: all ## Check port conflicts, dual stack, DNS, WebSockets, proxies and TLS
+	bash tests/daily/ports.sh
+	bash tests/daily/dual.sh
+	bash tests/daily/network.sh
+	bash tests/daily/reconnect.sh
+	bash tests/daily/proxy.sh
+
+storage-test: all ## Interrupt pulls and transactions and fill a disposable Mac volume
+	bash tests/daily/integrity.sh
+	bash tests/daily/interrupt.sh
+	bash tests/daily/host-pressure.sh
+
+resource-test: all ## Verify VM limits, container OOM handling, cleanup and diagnostics
+	bash tests/daily/resources.sh
+	bash tests/daily/doctor.sh
+
+apps-test: all ## Check development apps and services in local Compose fixtures
+	bash tests/daily/apps.sh
+
+upstream-test: all ## Run pinned upstream Compose projects and Laravel Sail
+	bash tests/daily/upstream.sh
+
+soak-test: all ## Exercise a project for eight hours and save resource samples
+	bash tests/daily/soak.sh
 
 build/viald: $(BLOOD_SOURCES) apps/viald/viald.entitlements
 	$(BLOOD) build viald.main -o $@

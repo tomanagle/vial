@@ -2,7 +2,7 @@
 
 Vial will run Linux containers on a Mac, as an open source replacement for OrbStack and Docker Desktop. It's written in [Blood](https://github.com/anomalyco/blood).
 
-**Vial isn't ready for real projects yet.** The [plan](docs/plan.md) lists what's left to check.
+**Vial isn't ready for real projects yet.** The [test plan](docs/plan.md) covers the projects we exercise and the checks that still need a physical Mac.
 
 Use the standard `docker` command to build, pull and push images and run containers. Vial supports `docker build`, Docker Compose and commands such as `ps`, `logs`, `exec`, `cp`, `stats` and `commit`. It runs both ARM and Intel images.
 
@@ -27,9 +27,13 @@ build/app/bin/vial stop
 
 `vial start` adds a Docker context called `vial` and doesn't change which one you use, so OrbStack or Docker Desktop keep working next to it. To switch, use `docker context use vial`. If you don't have `docker`, Compose or Buildx, it downloads the official ones and makes `vial` the context.
 
-Everything that Vial keeps is in `~/.vial`: images, containers and its log. The disk there, `data.img`, looks like 1 TB but only takes up what's on it. When you delete an image or a volume, the Mac gets the space back a few seconds later.
+Vial keeps its images, containers and log in `~/.vial`. The VM disk, `data.img`, grows as you use it, up to 1 TiB by default. To limit a new VM to four CPUs, 4096 MiB of memory and a 32 GiB disk, use `vial start --cpus 4 --memory 4096 --disk 32`. Choose 8, 32, 128, 512 or 1024 GiB when creating the disk. Omit `--disk` on later starts to reuse it. Vial refuses to resize an existing disk.
 
-Containers can use any folder that you can: `docker run -v ~/code/shop:/app …`. macOS asks once before Vial may look into some of them, such as Documents, Desktop and Downloads.
+`vial status` shows the VM and disk settings. If Docker can't connect, run `vial doctor` to check the VM, Docker context, Compose, Buildx and free Mac storage. It leaves your settings alone.
+
+On a user-defined bridge, `docker network create --ipv6 dev` adds local IPv6 addresses alongside IPv4. You can specify one IPv4 subnet and one IPv6 `/64`. Containers can use each other's names over either protocol. Published ports and internet access still use IPv4.
+
+Containers can use any folder that you can: `docker run -v ~/code/shop:/app …`. A writable mount can change your original files. Add `:ro` to the mount for read-only access. macOS asks once before Vial may look into some of them, such as Documents, Desktop and Downloads.
 
 Projects made for Linux often use folders that you can't make on a Mac, such as `/etc/pihole` or `/srv/app`. Vial keeps those in its VM.
 
@@ -118,7 +122,7 @@ This prevents accidents, but it doesn't lock an agent in: one that can run comma
 
 | Command | What it does |
 |---|---|
-| `make verify` | Builds Vial and runs the [full test suite](docs/plan.md), including stress and power-loss tests |
+| `make verify` | Builds Vial and runs the [core test suite](docs/plan.md), including stress and power-loss tests |
 | `make test` | Runs the unit tests |
 | `make check` | Typechecks and lints |
 | `make kernel` | Builds the Linux kernel, which takes a few minutes the first time |
@@ -126,6 +130,8 @@ This prevents accidents, but it doesn't lock an agent in: one that can run comma
 | `make graphics` | Builds virglrenderer and downloads MoltenVK, which let containers use the GPU. It takes about a minute the first time |
 | `make vm-test` | Boots Linux in Vial's own virtual machine and tests its CPUs, disks and sockets |
 | `make docker-test` | Installs Vial into a new home folder and uses it with the `docker` command. It downloads a few small images and BuildKit |
+| `make daily-test` | Exercises [development tools and projects](docs/plan.md#development-projects-and-tools). Set `REFERENCE_CONTEXT` to a local Docker context for comparison |
+| `make soak-test` | Repeats edits, builds, database writes and project sleep and wake for eight hours |
 | `make project-test` | Checks live code edits, worker rebuilds and PostgreSQL recovery in a Compose project |
 | `make pressure-test` | Fills a disposable guest disk and checks files after a restart |
 | `make stress-test` | Uses the VM's memory, disk, shared folders and network all at once for about two minutes, and checks every byte. Its files are on a disk in memory, to spare the Mac's SSD |
