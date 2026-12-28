@@ -1,0 +1,43 @@
+namespace engine
+
+layer FaultyRecord(stop: str): RecordIO needs { std.sys.Fs } {
+    fn create(path: str) -> i32 fails { std.os.Errno } {
+        if stop == "create" { fail std.os.Errno { code: linux.EIO } }
+        std.sys.write_text(path, "") ?? fail std.os.Errno { code: linux.EIO }
+        1
+    }
+    fn write(fd: i32, bytes: [u8]) fails { std.os.Errno } {
+        std.sys.write_text("/next", std.bytes.to_str(bytes) ?? "") ?? fail std.os.Errno { code: linux.EIO }
+        if stop == "write" { fail std.os.Errno { code: linux.EIO } }
+    }
+    fn flush(fd: i32) fails { std.os.Errno } {
+        if stop == "flush" { fail std.os.Errno { code: linux.EIO } }
+    }
+    fn close(fd: i32) fails { std.os.Errno } {
+        if stop == "close" { fail std.os.Errno { code: linux.EIO } }
+    }
+    fn rename(from: str, to: str) fails { std.os.Errno } {
+        if stop == "rename" { fail std.os.Errno { code: linux.EIO } }
+        std.sys.Fs.rename(from, to) ?? fail std.os.Errno { code: linux.EIO }
+    }
+    fn discard(path: str) { let _ = (try std.sys.Fs.remove(path)).ok() }
+    fn sync_parent(path: str) fails { std.os.Errno } {
+        if stop == "directory" { fail std.os.Errno { code: linux.EIO } }
+    }
+}
+
+test "record replacement reports each failure and can be retried" {
+    for cut in ["create", "write", "flush", "close", "rename", "directory"] {
+        provide { std.sys.MemFs } {
+            std.sys.write_text("/record", "old")?
+            provide { FaultyRecord(cut) } {
+                assert (try replace_record("/record", "/next", b"new")) is .Err(_)
+            }
+            assert !std.sys.Fs.exists("/next")?
+            let expected = if cut == "directory" { "new" } else { "old" }
+            assert std.sys.Fs.read_text("/record")? == expected
+            provide { FaultyRecord("") } { replace_record("/record", "/next", b"retry")? }
+            assert std.sys.Fs.read_text("/record")? == "retry"
+        }
+    }
+}

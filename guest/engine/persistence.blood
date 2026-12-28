@@ -10,14 +10,51 @@ fn flush_directory(path: str) needs { linux.Sys } fails { std.os.Errno } {
     let _ = linux.Sys.flush(fd)?
 }
 
-fn save(path: str, bytes: [u8]) needs { linux.Sys } fails { std.os.Errno } {
-    let next = write_next(path, bytes)?
-    let got = try linux.rename(next, path)
-    if got is .Err(e) {
-        let _ = (try linux.remove_file(linux.HERE, next)).ok()
-        fail e
+// Keep the failure boundary at a single record. Image tags coordinate
+// several of these records through the journal.
+service RecordIO {
+    fn create(path: str) -> i32 fails { std.os.Errno }
+    fn write(fd: i32, bytes: [u8]) fails { std.os.Errno }
+    fn flush(fd: i32) fails { std.os.Errno }
+    fn close(fd: i32) fails { std.os.Errno }
+    fn rename(from: str, to: str) fails { std.os.Errno }
+    fn discard(path: str)
+    fn sync_parent(path: str) fails { std.os.Errno }
+}
+
+layer RecordIO.Disk: RecordIO needs { linux.Sys } {
+    fn create(path: str) -> i32 fails { std.os.Errno } {
+        let _ = (try linux.remove_file(linux.HERE, path)).ok()
+        linux.create_file(linux.HERE, path, 0o600)?
     }
-    flush_directory(std.path.parent(path) ?? "/")?
+    fn write(fd: i32, bytes: [u8]) fails { std.os.Errno } { linux.write_all(fd, bytes)? }
+    fn flush(fd: i32) fails { std.os.Errno } { let _ = linux.Sys.flush(fd)? }
+    fn close(fd: i32) fails { std.os.Errno } {
+        if linux.Sys.close(fd) != 0 { fail std.os.Errno { code: linux.EIO } }
+    }
+    fn rename(from: str, to: str) fails { std.os.Errno } { linux.rename(from, to)? }
+    fn discard(path: str) { let _ = (try linux.remove_file(linux.HERE, path)).ok() }
+    fn sync_parent(path: str) fails { std.os.Errno } { flush_directory(std.path.parent(path) ?? "/")? }
+}
+
+fn save(path: str, bytes: [u8]) needs { linux.Sys } fails { std.os.Errno } {
+    provide { RecordIO.Disk } { replace_record(path, "$path.${linux.Sys.getpid()}.new", bytes)? }
+}
+
+fn replace_record(path: str, next: str, bytes: [u8]) needs { RecordIO } fails { std.os.Errno } {
+    let fd = RecordIO.create(next)?
+    let wrote = try {
+        RecordIO.write(fd, bytes)?
+        RecordIO.flush(fd)?
+    }
+    let closed = try RecordIO.close(fd)
+    if wrote is .Err(e) { RecordIO.discard(next); fail e }
+    if closed is .Err(e) { RecordIO.discard(next); fail e }
+    let moved = try RecordIO.rename(next, path)
+    if moved is .Err(e) { RecordIO.discard(next); fail e }
+    // The new file is visible here. A failed directory sync means the
+    // result is uncertain. Never try to undo it by deleting the record.
+    RecordIO.sync_parent(path)?
 }
 
 fn erase_record(path: str) needs { linux.Sys } fails { std.os.Errno } {
@@ -32,24 +69,4 @@ fn retire(path: str) -> str needs { linux.Sys, std.sys.Random } fails { std.os.E
     flush_directory(TRASH)?
     flush_directory(std.path.parent(path) ?? "/")?
     trash
-}
-
-/// Writes what will take the place of a file, and returns its name for now.
-fn write_next(path: str, bytes: [u8]) -> str needs { linux.Sys } fails { std.os.Errno } {
-    let next = "$path.${linux.Sys.getpid()}.new"
-    let at = linux.open(std.path.parent(next) ?? "/", linux.O_PATH | linux.O_DIRECTORY)?
-    defer { let _ = linux.Sys.close(at) }
-    let name = std.path.file_name(next) ?? ""
-    let _ = (try linux.remove_file(at, name)).ok()
-    let fd = linux.create_file(at, name, 0o600)?
-    let got = try {
-        linux.write_all(fd, bytes)?
-        let _ = linux.Sys.flush(fd)?
-    }
-    let _ = linux.Sys.close(fd)
-    if got is .Err(e) {
-        let _ = (try linux.remove_file(at, name)).ok()
-        fail e
-    }
-    next
 }
