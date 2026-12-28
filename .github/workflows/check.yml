@@ -18,6 +18,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Validate scripts, patch syntax and the development project
+        run: |
+          git ls-files -z '*.sh' | xargs -0 -n 1 bash -n
+          git ls-files -z '*.patch' | xargs -0 -n 1 git apply --stat
+          docker compose -f tests/project/compose.yaml config --quiet
+          node --check tests/project/src/server.js
       - name: Build the guest C library and headers
         run: |
           make sysroot
@@ -30,7 +36,7 @@ jobs:
 
   check:
     needs: sysroot
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
