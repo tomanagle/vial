@@ -72,7 +72,11 @@ fn Engine.measured(mut e: Engine, n: u64, what: Sizing, sizes: Vec<u64>, failure
                     // Someone may have started it meanwhile.
                     let c = e.find_container(ids[i]) ?? continue
                     if !e.containers[c].is_idle() { continue }
-                    e.remove_container(c)
+                    let result = try e.remove_container(c)
+                    if result is .Err(p) {
+                        if n != NOBODY { e.refuse(n, p) }
+                        return
+                    }
                     out.containers_deleted.push(ids[i].clone())
                     out.space_reclaimed += sizes[i]
                 }

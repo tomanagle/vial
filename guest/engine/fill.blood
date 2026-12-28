@@ -58,12 +58,15 @@ fn Engine.volumes_filled(mut e: Engine, c: u64, client: u64, why: str) needs { s
         e.unused = true
     }
     if failure.is_empty() {
-        e.container_made(c)
+        let result = try e.container_made(c)
+        if result is .Err(p) { failure = p.why.clone() }
+    }
+    if failure.is_empty() {
         if client != NOBODY { e.tell_made(client, c) }
         return
     }
     e.containers[c].takes_volumes = true
-    e.remove_container(c)
+    e.clean_container(c)
     if client != NOBODY { e.refuse(client, problem(500, failure)) }
 }
 

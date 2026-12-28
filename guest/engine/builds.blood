@@ -104,7 +104,8 @@ priv fn Engine.make_builder(mut e: Engine, image: Image) needs { std.sys.Host, l
     // The first addresses are for people's own containers, which may expect them.
     let n = e.find_network(DEFAULT)?
     e.containers[c].saved.endpoints[0].wanted_ip = linux.show_ip(e.networks[n].block.last() - 1)
-    e.container_made(c)
+    let made = try e.container_made(c)
+    if made is .Err(p) { e.clean_container(c); fail p }
     e.builder.container = c
 }
 

@@ -84,7 +84,7 @@ fn Network.new(move saved: SavedNetwork) -> Network {
 }
 
 /// Reads the networks that were made before, and makes the ones that are always there.
-fn Engine.load_networks(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+fn Engine.load_networks(mut e: Engine) needs { std.sys.Host, linux.Sys } fails { Problem } {
     for file in e.inventory.names(NETWORKS) {
         if !file.ends_with(".json") { continue }
         let path = "$NETWORKS/$file"
@@ -108,10 +108,10 @@ fn Engine.load_networks(mut e: Engine) needs { std.sys.Host, linux.Sys } {
                 (BRIDGE_NAME, "docker0"), (MTU, "1500")
             ] { options.insert(option.clone(), value.clone()) }
         }
-        let _ = e.keep_network(SavedNetwork {
+        let _ = register_network(mut e.networks, SavedNetwork {
             id: random_hex(32), name: name.clone(), created: std.sys.Clock.wall().ns, driver: driver.clone(), internal: false, attachable: false
             prefix6: "", subnet: subnet.clone(), gateway: gateway.clone(), range: "", reserved: Map.new(), options, labels: Map.new()
-        })
+        })?
     }
 }
 
@@ -121,18 +121,17 @@ const MTU: str = "com.docker.network.driver.mtu"
 const BINDING: str = "com.docker.network.bridge.host_binding_ipv4"
 
 /// Adds a network, and returns where it is in `networks`.
-priv fn Engine.keep_network(mut e: Engine, move saved: SavedNetwork) -> u64 needs { linux.Sys, std.sys.Stdio } {
-    let got = try save("$NETWORKS/${saved.id}.json", std.json.encode(saved))
-    if got is .Err(why) { std.sys.Stdio.eprintln("engine: could not save network ${saved.name}: ${std.sys.io_of(why.code, "").kind.message()}") }
+priv fn register_network(mut networks: Vec<Network>, move saved: SavedNetwork) -> u64 needs { linux.Sys } fails { Problem } {
+    save("$NETWORKS/${saved.id}.json", std.json.encode(saved)) ?? fail problem(500, DISK_FAILED)
     let n = Network.new(saved)
-    for i in 0..e.networks.len() {
-        if e.networks[i].gone {
-            e.networks[i] = n
+    for i in 0..networks.len() {
+        if networks[i].gone {
+            networks[i] = n
             return i
         }
     }
-    e.networks.push(n)
-    e.networks.len() - 1
+    networks.push(n)
+    networks.len() - 1
 }
 
 /// Finds a network by its number, its name, or how the number starts.
@@ -197,11 +196,11 @@ fn Engine.create_network(mut e: Engine, body: [u8]) -> u64 needs { std.sys.Host,
         }
     }
     let prefix6 = e.dual_prefix(wanted, block)?
-    e.keep_network(SavedNetwork {
+    register_network(mut e.networks, SavedNetwork {
         prefix6, id: random_hex(32), name, created: std.sys.Clock.wall().ns, driver: "bridge", internal: wanted.internal, attachable: wanted.attachable
         subnet: block.text(), gateway: linux.show_ip(gateway), range: config.ip_range.clone(), reserved: config.auxiliary_addresses.clone()
         options: wanted.options.clone(), labels: wanted.labels.clone()
-    })
+    })?
 }
 
 /// The smallest network that people can ask for has room for the gateway and one container.

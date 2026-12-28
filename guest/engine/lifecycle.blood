@@ -1,0 +1,54 @@
+namespace engine
+
+// An API change publishes its new state only after the record is durable.
+// A runtime notification describes something that already happened.
+fn Saved.persist(s: Saved) needs { linux.Sys } fails { Problem } {
+    save("${container_folder(s.id)}/container.json", std.json.encode(s)) ?? fail problem(500, DISK_FAILED)
+}
+
+fn Container.checkpoint(c: Container) needs { linux.Sys, std.sys.Stdio } {
+    let got = try c.saved.persist()
+    if got is .Err(p) { std.sys.Stdio.eprintln("engine: could not save container ${c.saved.id}: ${p.why}") }
+}
+
+fn Container.rename(mut c: Container, name: str) needs { linux.Sys } fails { Problem } {
+    let next = c.saved.clone()
+    next.name = name.clone()
+    next.persist()?
+    c.saved = next
+}
+
+fn Engine.container_made(mut e: Engine, c: u64) needs { linux.Sys, std.sys.Clock } fails { Problem } {
+    e.containers[c].saved.persist()?
+    flush_directory(CONTAINERS) ?? fail problem(500, DISK_FAILED)
+    e.containers[c].state = .Created
+    e.container_event(c, "create", [])
+}
+
+fn Engine.clean_container(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    let result = try e.remove_container(c)
+    if result is .Err(p) {
+        e.containers[c].doomed = false
+        std.sys.Stdio.eprintln("engine: could not remove ${e.containers[c].saved.id}: ${p.why}")
+        for n in e.waiting_for(c, .Remove) { e.refuse(n, problem(p.status, p.why)) }
+    }
+}
+
+/// Forgets a container that doesn't run, with everything it wrote.
+fn Engine.remove_container(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let _ = retire(container_folder(e.containers[c].saved.id)) ?? fail problem(500, DISK_FAILED)
+    if e.containers[c].state != .Making { e.container_event(c, "destroy", []) }
+    e.containers[c].gone = true
+    e.containers[c].run += 1
+    e.containers[c].state = .Exited
+    e.untidy = true
+    if e.containers[c].takes_volumes || e.containers[c].terms.auto_remove { e.drop_nameless(e.containers[c].saved.mounts) }
+    e.tell_waiting(c, true)
+    for n in e.waiting_for(c, .Remove) { e.respond(n, 204, "") }
+    for n in e.waiting_for(c, .Stats) { e.finish_response(n) }
+    for n in e.waiting_for(c, .Start) { e.refuse(n, problem(404, "No such container: ${e.containers[c].saved.id}")) }
+    // They can still read what's left of the log, because they have it open.
+    for x in 0..e.execs.len() {
+        if e.execs[x].container == c { e.execs[x].container = NOWHERE }
+    }
+}

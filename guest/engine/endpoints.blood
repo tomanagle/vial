@@ -403,17 +403,18 @@ fn Engine.connect_container(mut e: Engine, n: u64, c: u64, s: EndpointSettings) 
     }
     let i = e.containers[c].saved.endpoints.len()
     e.containers[c].saved.endpoints.push(e.new_endpoint(network.id, s)?)
-    if e.containers[c].state.is_live() {
-        let before = e.way_out(c)
-        let got = try e.plug_one(c, i)
-        if got is .Err(p) {
-            if e.containers[c].saved.endpoints[i].is_live() { e.pull_out(c, i) }
-            let _ = (try e.containers[c].saved.endpoints.pop()).ok()
-            fail p
-        }
-        e.moved(c, before != e.way_out(c))
+    let live = e.containers[c].state.is_live()
+    let before = e.way_out(c)
+    let got = try {
+        if live { e.plug_one(c, i)? }
+        e.containers[c].saved.persist()?
     }
-    e.keep(c)
+    if got is .Err(p) {
+        if e.containers[c].saved.endpoints[i].is_live() { e.pull_out(c, i) }
+        let _ = (try e.containers[c].saved.endpoints.pop()).ok()
+        fail p
+    }
+    if live { e.moved(c, before != e.way_out(c)) }
 }
 
 priv fn Engine.plug_one(mut e: Engine, c: u64, i: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
@@ -445,12 +446,17 @@ fn Engine.disconnect_container(mut e: Engine, n: u64, c: u64) needs { std.sys.Ho
     let i = found ?? fail problem(500, "container ${e.containers[c].saved.id} is not connected to network ${network.name}")
     let live = e.containers[c].state.is_live() && e.containers[c].net >= 0
     let was_out = e.way_out(c) == .Some(i)
+    let next = e.containers[c].saved.clone()
+    let _ = next.endpoints.try_remove(i)
+    next.persist()?
     if live {
         let taken = try linux.take_link(e.containers[c].net, e.containers[c].saved.endpoints[i].link)
-        if taken is .Err(why) { fail problem(500, "could not disconnect the container: ${std.sys.io_of(why.code, "").kind.message()}") }
+        if taken is .Err(why) {
+            e.containers[c].saved.persist()?
+            fail problem(500, "could not disconnect the container: ${std.sys.io_of(why.code, "").kind.message()}") }
         e.pull_out(c, i)
     }
-    let _ = e.containers[c].saved.endpoints.try_remove(i)
+    e.containers[c].saved = next
     if live {
         if was_out && (try linux.enter_network(e.containers[c].net)) is .Ok(here) {
             let _ = (try e.set_routes(c)).ok()
@@ -458,7 +464,6 @@ fn Engine.disconnect_container(mut e: Engine, n: u64, c: u64) needs { std.sys.Ho
         }
         e.moved(c, was_out)
     }
-    e.keep(c)
 }
 
 /// Lets everyone know that a running container's addresses are different now.

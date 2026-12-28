@@ -122,7 +122,7 @@ priv fn prepare() -> Engine needs { std.sys.Host, linux.Sys } fails { Problem } 
     let _ = (try linux.remove_file(linux.HERE, STORE)).ok()
     e.start_agent()
     e.load_images()
-    e.load_networks()
+    e.load_networks()?
     e.load_volumes()
     e.load_containers()
     e

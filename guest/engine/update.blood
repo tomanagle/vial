@@ -48,7 +48,7 @@ fn Engine.update_container(mut e: Engine, n: u64, c: u64, body: [u8]) needs { st
     let news = limits(only(terms, changed), [])?
     if changed.contains("PidsLimit") && all.pids.limit is .None { news.pids.limit = .Some(-1) }
     if e.containers[c].state != .Running {
-        e.container_updated(c, text)
+        e.container_updated(c, text)?
         e.respond(n, 200, UPDATED)
         return
     }
@@ -98,9 +98,12 @@ priv fn only(t: Terms, names: Vec<str>) -> Terms {
 }
 
 /// Remembers a container's new terms.
-fn Engine.container_updated(mut e: Engine, c: u64, terms: str) needs { linux.Sys, std.sys.Stdio, std.sys.Clock } {
-    e.containers[c].terms = oci.read_json<Terms>(terms) ?? return
-    e.containers[c].saved.terms = terms.clone()
-    e.keep(c)
+fn Engine.container_updated(mut e: Engine, c: u64, terms: str) needs { linux.Sys, std.sys.Clock } fails { Problem } {
+    let parsed = oci.read_json<Terms>(terms) ?? fail problem(400, "invalid update config")
+    let next = e.containers[c].saved.clone()
+    next.terms = terms.clone()
+    next.persist()?
+    e.containers[c].saved = next
+    e.containers[c].terms = parsed
     e.container_event(c, "update", [])
 }

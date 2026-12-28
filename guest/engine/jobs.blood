@@ -102,7 +102,15 @@ fn Engine.job_ended(mut e: Engine, pid: i32, status: i32) -> bool needs { std.sy
                 e.visit_over(container, id, file)
             }
             .Update { container, id, terms } => {
-                if status == 0 && !e.containers[container].gone && e.containers[container].saved.id == id { e.container_updated(container, terms) }
+                if status == 0 && !e.containers[container].gone && e.containers[container].saved.id == id {
+                    let updated = try e.container_updated(container, terms)
+                    if updated is .Err(p) {
+                        let why = "Limits changed at runtime but could not be saved. ${p.why}"
+                        if job.client != NOBODY { e.refuse(job.client, problem(500, why)) }
+                        std.sys.Stdio.eprintln("engine: $why")
+                        return true
+                    }
+                }
                 if job.client == NOBODY { return true }
                 if status == 0 { e.respond(job.client, 200, UPDATED) } else { e.refuse(job.client, problem(500, "Cannot update container $id: $said")) }
             }

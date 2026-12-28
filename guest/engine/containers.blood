@@ -105,13 +105,6 @@ fn Engine.find_container(e: Engine, wanted: str) -> u64 fails { Problem } {
     found ?? fail problem(404, "No such ${if e.for_machines { "machine" } else { "container" }}: $name")
 }
 
-/// Writes down what we know about a container.
-fn Engine.keep(e: Engine, c: u64) needs { linux.Sys, std.sys.Stdio } {
-    let saved = e.containers[c].saved
-    let got = try save("${container_folder(saved.id)}/container.json", std.json.encode(saved))
-    if got is .Err(why) { std.sys.Stdio.eprintln("engine: could not save container ${saved.id}: ${std.sys.io_of(why.code, "").kind.message()}") }
-}
-
 /// Reads what the last run of the VM left behind, and starts what should be running.
 fn Engine.load_containers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
     for entry in std.sys.Fs.list(CGROUPS) ?? [] {
@@ -151,7 +144,7 @@ fn Engine.load_containers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
         let ours = saved.ours
         e.containers.push(Container.new(saved, terms, state))
         let c = e.containers.len() - 1
-        if ours && !e.adopt_builder(c) { e.remove_container(c) } else { e.keep(c) }
+        if ours && !e.adopt_builder(c) { e.clean_container(c) } else { e.containers[c].checkpoint() }
     }
     e.drop_nameless(left)
     for c in 0..e.containers.len() {
@@ -270,13 +263,6 @@ fn Engine.create_container(mut e: Engine, name: str, body: [u8], platform: Optio
     at
 }
 
-/// A new container has everything it needs, so people can use it.
-fn Engine.container_made(mut e: Engine, c: u64) needs { linux.Sys, std.sys.Stdio, std.sys.Clock } {
-    e.containers[c].state = .Created
-    e.keep(c)
-    e.container_event(c, "create", [])
-}
-
 fn RestartPolicy.check(p: RestartPolicy) fails { Problem } {
     match p.name {
         "" | "no" | "always" | "unless-stopped" | "on-failure" => {}
@@ -344,7 +330,7 @@ priv fn Engine.never_started(mut e: Engine, c: u64, why: str) needs { std.sys.Ho
         if e.clients[n].watches(c, -1) { e.clients[n].closing = true }
     }
     e.tell_waiting(c, false)
-    if e.containers[c].terms.auto_remove { e.remove_container(c) } else { e.keep(c) }
+    if e.containers[c].terms.auto_remove { e.clean_container(c) } else { e.containers[c].checkpoint() }
 }
 
 priv fn Engine.run_container(mut e: Engine, c: u64, network: str) needs { std.sys.Host, linux.Sys } fails { Problem } {
@@ -406,7 +392,7 @@ fn Engine.program_started(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys
     e.containers[c].saved.out_of_memory = false
     e.containers[c].saved.running = true
     e.containers[c].saved.stopped = false
-    e.keep(c)
+    e.containers[c].checkpoint()
     e.container_event(c, "start", [])
     if e.containers[c].starts_over {
         e.containers[c].starts_over = false
@@ -447,7 +433,7 @@ fn Engine.end_container(mut e: Engine, c: u64, signal: i32, seconds: i64) needs 
     if e.containers[c].state == .Restarting {
         e.containers[c].run += 1
         e.containers[c].state = .Exited
-        e.keep(c)
+        e.containers[c].checkpoint()
         return
     }
     if e.containers[c].paused { e.set_paused(c, false) }
@@ -534,11 +520,11 @@ fn Engine.container_over(mut e: Engine, p: Program) needs { std.sys.Host, linux.
         return
     }
     if e.containers[c].doomed || e.containers[c].terms.auto_remove {
-        e.remove_container(c)
+        e.clean_container(c)
         return
     }
     if c == e.builder.container {
-        e.keep(c)
+        e.containers[c].checkpoint()
         e.builder_over(if p.failure is .Some((_, why)) { why.clone() } else { "" })
         return
     }
@@ -548,11 +534,11 @@ fn Engine.container_over(mut e: Engine, p: Program) needs { std.sys.Host, linux.
         e.later(e.containers[c].pause_ms, .Restart, c)
         e.containers[c].pause_ms = std.num.min(e.containers[c].pause_ms * 2, RESTART_LAST)
     }
-    e.keep(c)
+    e.containers[c].checkpoint()
 }
 
 /// Tells clients of `docker wait` how the container ended.
-priv fn Engine.tell_waiting(mut e: Engine, c: u64, removed: bool) {
+fn Engine.tell_waiting(mut e: Engine, c: u64, removed: bool) {
     let answer = "{\"StatusCode\":${e.containers[c].saved.exit_code}}\n"
     for n in e.waiting_for(c, .Wait) {
         if e.clients[n].removed && !removed { continue }
@@ -568,25 +554,6 @@ priv fn ran_out_of_memory(group: str) -> bool needs { linux.Sys } {
         if (try line.strip_prefix("oom_kill ")) is .Ok(count) { return count != "0" }
     }
     false
-}
-
-/// Forgets a container that doesn't run, with everything it wrote.
-fn Engine.remove_container(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
-    e.container_event(c, "destroy", [])
-    e.containers[c].gone = true
-    e.containers[c].run += 1
-    e.containers[c].state = .Exited
-    discard(container_folder(e.containers[c].saved.id))
-    e.untidy = true
-    if e.containers[c].takes_volumes || e.containers[c].terms.auto_remove { e.drop_nameless(e.containers[c].saved.mounts) }
-    e.tell_waiting(c, true)
-    for n in e.waiting_for(c, .Remove) { e.respond(n, 204, "") }
-    for n in e.waiting_for(c, .Stats) { e.finish_response(n) }
-    for n in e.waiting_for(c, .Start) { e.refuse(n, problem(404, "No such container: ${e.containers[c].saved.id}")) }
-    // They can still read what's left of the log, because they have it open.
-    for x in 0..e.execs.len() {
-        if e.execs[x].container == c { e.execs[x].container = NOWHERE }
-    }
 }
 
 /// A container that's no longer there.
@@ -609,7 +576,7 @@ fn Engine.time_is_up(mut e: Engine, t: Timer) needs { std.sys.Host, linux.Sys } 
             if got is .Err(p) {
                 e.containers[c].state = .Exited
                 e.containers[c].saved.error = p.why.clone()
-                e.keep(c)
+                e.containers[c].checkpoint()
             }
         }
     }

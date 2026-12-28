@@ -200,8 +200,8 @@ fn Engine.answer_about_containers(mut e: Engine, n: u64, r: http1.Request, t: ht
             let wanted = t.value("name")
             if wanted.is_empty() { fail problem(400, "Neither old nor new names may be empty") }
             let old = e.containers[c].saved.name.clone()
-            e.containers[c].saved.name = e.pick_name(wanted)?
-            e.keep(c)
+            let name = e.pick_name(wanted)?
+            e.containers[c].rename(name)?
             e.container_event(c, "rename", [("oldName", "/$old")])
             e.tell_agent()
             e.respond(n, 204, "")
@@ -249,7 +249,7 @@ fn Engine.answer_about_containers(mut e: Engine, n: u64, r: http1.Request, t: ht
                 e.clients[n].doing = .Remove
                 return
             }
-            e.remove_container(c)
+            e.remove_container(c)?
             e.respond(n, 204, "")
         }
         _ => fail unknown(r.method, t)
