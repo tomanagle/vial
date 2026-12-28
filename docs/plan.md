@@ -12,7 +12,7 @@ The hosted checks do not boot Vial. Run `make verify` on an Apple Silicon Mac wi
 
 | Command | What must happen |
 |---|---|
-| `make check test` | Typechecking and linting succeed. All selected tests pass. The OCI reader preserves data and holes when explicitly enabled. Image loading and unpacking reject unsupported sparse archives. |
+| `make check test` | Typechecking and linting succeed. All selected tests pass. GNU PAX 1.0 sparse files keep their holes when unpacked. Unsupported sparse formats are rejected. |
 | `make boot-test vm-test` | Linux boots under QEMU and Vial. CPUs, disk persistence, sockets and shutdown work. |
 | `make container-test` | The runtime matches the reference behavior for supported settings, including mounts, capabilities and system call filters. |
 | `make docker-test` | The Docker CLI, Compose and Buildx work against a new Vial home. Tests cover shared folders, image transfers, networking, Linux machines and VM recovery. |

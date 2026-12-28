@@ -136,7 +136,7 @@ fn Rebuilder.new(diff_id: str) -> Option<Rebuilder> needs { linux.Sys, std.sys.F
     }
     .Some(Rebuilder {
         folder, root, bones, unpacker: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: ZSTD_WINDOW })
-        part: [], at: 0, tar: oci.Layer.new(), archive, replaced, file: -1, left: 0
+        part: [], at: 0, tar: oci.Layer.with_holes(), archive, replaced, file: -1, left: 0
     })
 }
 
@@ -157,7 +157,8 @@ fn Rebuilder.next(mut r: Rebuilder, mut out: Vec<u8>) -> bool needs { linux.Sys 
             if entry.kind == .Folder || !is_there(path) { continue }
             // Every entry had its turn at this path, and the last one is still there.
             let old = r.next_replaced(path)
-            if entry.kind == .File && entry.size > 0 {
+            // Sparse ranges stay in the compressed skeleton alongside their map.
+            if entry.kind == .File && entry.size > 0 && !r.tar.is_sparse() {
                 r.tar.leave_out()
                 r.open_file(path, old)?
                 r.left = entry.size

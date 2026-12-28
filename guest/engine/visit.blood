@@ -89,7 +89,7 @@ priv fn put(errand: Errand, root: i32, mut input: Unwrapped) needs { linux.Sys }
             .Err(e) => fail problem(400, e.why)
         }
     }
-    let tar = oci.Layer.new()
+    let tar = oci.Layer.with_holes()
     while input.next()? { files.take(mut tar, input.bytes())? }
     if !tar.may_end() { fail problem(500, "unexpected EOF") }
     files.finish()

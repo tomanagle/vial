@@ -45,7 +45,15 @@ fn Unpacker.take(mut u: Unpacker, mut layer: oci.Layer, chunk: [u8]) needs { lin
         let step = try layer.next(chunk, mut at)
         match move step {
             .Err(e) => fail problem(500, "could not read ${u.thing()}: ${e.why}")
-            .Ok(.Hole { .. }) => fail problem(500, "could not read ${u.thing()}: sparse files are not supported")
+            .Ok(.Hole { size }) => {
+                if u.file < 0 { continue }
+                // A seek alone would lose a trailing hole at EOF.
+                let got = try {
+                    let end = linux.Sys.seek(u.file, size.cast_signed(), 1)?
+                    let _ = linux.Sys.resize_file(u.file, end)?
+                }
+                if got is .Err(e) { fail u.failed(e) }
+            }
             .Ok(.More) => {
                 u.skeleton.add(chunk[bare..])?
                 return
@@ -62,9 +70,11 @@ fn Unpacker.take(mut u: Unpacker, mut layer: oci.Layer, chunk: [u8]) needs { lin
             }
             .Ok(.Data { from, to }) => {
                 if u.file < 0 { continue }
-                u.skeleton.add(chunk[bare..from])?
-                u.skeleton.archive.size += to - from
-                bare = to
+                if !layer.is_sparse() {
+                    u.skeleton.add(chunk[bare..from])?
+                    u.skeleton.archive.size += to - from
+                    bare = to
+                }
                 let got = try linux.write_all(u.file, chunk[from..to])
                 if got is .Err(e) { fail u.failed(e) }
                 u.size += to - from

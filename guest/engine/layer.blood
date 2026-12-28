@@ -112,7 +112,7 @@ fn Arrival.new(folder: str) -> Arrival needs { linux.Sys } fails { Problem } {
         linux.create_directory(linux.HERE, path) ?? fail problem(500, "could not make $path")
     }
     let a = Arrival {
-        folder: folder.clone(), opener: Opener.new(), unpacked: [], files: Unpacker.new(files)?, tar: oci.Layer.new()
+        folder: folder.clone(), opener: Opener.new(), unpacked: [], files: Unpacker.new(files)?, tar: oci.Layer.with_holes()
         outside: std.crypto.Sha256.new(), inside: std.crypto.Sha256.new()
     }
     a.files.skeleton = Skeleton.new(folder)?

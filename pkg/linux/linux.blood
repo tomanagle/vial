@@ -31,6 +31,8 @@ pub shareable extern service Sys {
     fn socket_pair(family: i32, kind: i32, protocol: i32, mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "socketpair"
     fn pipe(mut ends: std.sys.PipePair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
     fn read(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn seek(fd: i32, offset: i64, origin: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn resize_file(fd: i32, length: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn read_at(fd: i32, mut to: [u8], at: i64) -> i64 fails { std.os.Errno } = "pread"
     fn write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn ioctl(fd: i32, request: i32, @ptr data: [u8]) -> i32 fails { std.os.Errno } = "ioctl"

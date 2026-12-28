@@ -224,6 +224,9 @@ priv fn Layer.read_map(mut l: Layer, left: u64, length: u64) -> bool fails { Bad
     true
 }
 
+/// The map immediately follows a sparse header. Then only its data ranges are stored.
+pub fn Layer.is_sparse(l: Layer) -> bool { l.phase is .Map { .. } | .Parts { .. } }
+
 /// Goes on as if the content of the entry that `next` just gave had been read. What comes next is the
 /// padding after it.
 pub fn Layer.leave_out(mut l: Layer) {
@@ -289,6 +292,7 @@ priv fn Layer.header(mut l: Layer, b: [u8]) -> Option<Entry> fails { BadLayer } 
     if sparse {
         if kind != .File { fail BadLayer { why: BAD_MAP } }
         let length = more.sparse_size ?? fail BadLayer { why: BAD_MAP }
+        if length > 0x7fffffffffffffff { fail BadLayer { why: BAD_MAP } }
         l.phase = .Map { size: 0, stored: size, whole: length }
         size = length
     }
