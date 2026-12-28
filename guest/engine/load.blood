@@ -74,6 +74,7 @@ priv fn Loader.load(mut l: Loader, mut input: Unwrapped) needs { linux.Sys, std.
             let step = try tar.next(chunk, mut at)
             match move step {
                 .Err(e) => fail problem(500, "could not read the archive: ${e.why}")
+                .Ok(.Hole { .. }) => fail problem(500, "could not read the archive: sparse files are not supported")
                 .Ok(.More) => break
                 .Ok(.Entry { entry }) => l.begin(entry)
                 .Ok(.Data { from, to }) => l.take(chunk[from..to])?

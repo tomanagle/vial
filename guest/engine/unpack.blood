@@ -45,6 +45,7 @@ fn Unpacker.take(mut u: Unpacker, mut layer: oci.Layer, chunk: [u8]) needs { lin
         let step = try layer.next(chunk, mut at)
         match move step {
             .Err(e) => fail problem(500, "could not read ${u.thing()}: ${e.why}")
+            .Ok(.Hole { .. }) => fail problem(500, "could not read ${u.thing()}: sparse files are not supported")
             .Ok(.More) => {
                 u.skeleton.add(chunk[bare..])?
                 return

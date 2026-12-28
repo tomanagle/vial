@@ -52,7 +52,10 @@ fn record(key: str, value: str) -> str {
 
 /// Each entry in a line, reading `step` bytes at a time.
 fn list(archive: std.bytes.Bytes, step: u64) -> str fails { BadLayer } {
-    let l = Layer.new()
+    describe_entries(Layer.new(), archive, step)?
+}
+
+fn describe_entries(move l: Layer, archive: std.bytes.Bytes, step: u64) -> str fails { BadLayer } {
     let out = ""
     let from: u64 = 0
     while from < archive.len() {
@@ -70,6 +73,7 @@ fn list(archive: std.bytes.Bytes, step: u64) -> str fails { BadLayer } {
                     out.push("[")
                 }
                 .Data { from: a, to: b } => out.push(std.bytes.to_str(chunk[a..b]) ?? "?")
+                .Hole { size } => out.push("<$size zeros>")
                 .EntryEnd => out.push("]\n")
             }
         }

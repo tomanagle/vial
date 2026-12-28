@@ -74,3 +74,30 @@ test "a record counts its own length" {
         assert text.starts_with("${text.len()} k=v")
     }
 }
+
+test "only readers that accept sparse files get holes, including at the end" {
+    let file = entry(.File, "sparse")
+    file.size = 20
+    let archive = std.bytes.Bytes.new()
+    push_sparse_entry(mut archive, file, [Part { from: 3, size: 2 }, Part { from: 10, size: 1 }])
+    archive.push_str("abc")
+    push_padding(mut archive, 3)
+    push_entry(mut archive, entry(.File, "after"))
+    push_archive_end(mut archive)
+    assert (try list(archive, 512)) is .Err(e) && e.why.contains("sparse file")
+    for step in [1u64, 511, 512, 513, 8192] {
+        let text = describe_entries(Layer.with_holes(), archive, step)?
+        assert text.starts_with("20 ") && text.contains(" sparse[<3 zeros>ab<5 zeros>c<9 zeros>]\n") && text.ends_with(" after[]\n")
+    }
+}
+
+test "sparse files with overlapping parts are refused" {
+    let file = entry(.File, "broken")
+    file.size = 10
+    let archive = std.bytes.Bytes.new()
+    push_sparse_entry(mut archive, file, [Part { from: 2, size: 3 }, Part { from: 4, size: 1 }])
+    archive.push_str("abcd")
+    push_padding(mut archive, 4)
+    push_archive_end(mut archive)
+    assert (try describe_entries(Layer.with_holes(), archive, 512)) is .Err(e) && e.why == BAD_MAP
+}
