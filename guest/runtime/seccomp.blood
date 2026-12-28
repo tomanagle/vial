@@ -1,0 +1,205 @@
+namespace runtime
+
+/// Turns a list of allowed system calls into the program that Linux runs on each one.
+///
+/// Linux remembers which calls the program always allows and skips it for those. The rest go
+/// through a search tree, so that a denied call or one with conditions costs about ten steps.
+/// Fails with what's wrong in the list.
+pub fn compile_seccomp(list: oci.Seccomp) -> std.bytes.Bytes fails { Failure } {
+    let otherwise = action(list.default_action, list.default_errno_ret)?
+    let calls: Vec<Vec<Step>> = []
+    // What to run for each number so far. It's finished once it can't fall through.
+    let open: Vec<bool> = []
+    for group in list.syscalls {
+        let then = action(group.action, group.errno_ret)?
+        let steps = check_arguments(group.args, then)?
+        for name in group.names {
+            let number = call_number(name) ?? continue
+            while calls.len() <= number.to_u64() {
+                calls.push([])
+                open.push(true)
+            }
+            if open[number.to_u64()] {
+                calls[number.to_u64()].append_copy(steps)
+                open[number.to_u64()] = !group.args.is_empty()
+            }
+        }
+    }
+    let ranges: Vec<Range> = []
+    for number in 0..calls.len() {
+        let all = calls[number].clone()
+        if open[number] { all.push(finish(otherwise)) }
+        add_range(mut ranges, number.to_u32(), move all)
+    }
+    // A program that finds a call missing falls back to an older one, but gives up when it's
+    // forbidden. Calls newer than the list are missing, as far as its author knew.
+    let newer = if otherwise & ACTION_MASK == RET_ERRNO { RET_ERRNO | ENOSYS } else { otherwise }
+    add_range(mut ranges, calls.len().to_u32(), [finish(newer)])
+
+    let all: Vec<Step> = [
+        load(AT_ARCH)
+        Step { code: JUMP_EQUAL, yes: 1, no: 0, value: ARCH_ARM64 }
+        finish(RET_KILL_PROCESS)
+        load(AT_NUMBER)
+    ]
+    all.append_copy(search(ranges, 0, ranges.len()))
+    if all.len() > MOST_STEPS { fail failure("it needs ${all.len()} steps and Linux takes $MOST_STEPS") }
+    let out = std.bytes.Bytes.with_capacity(all.len() * 8)
+    for s in all {
+        out.push_u16_le(s.code)
+        out.push_byte(s.yes)
+        out.push_byte(s.no)
+        out.push_u32_le(s.value)
+    }
+    out
+}
+
+/// The flags to load the program with.
+pub fn seccomp_flags(list: oci.Seccomp) -> u64 fails { Failure } {
+    let out: u64 = 0
+    for name in list.flags {
+        out |= match name {
+            // For programs with several threads. The runtime has one.
+            "SECCOMP_FILTER_FLAG_TSYNC" => 0
+            "SECCOMP_FILTER_FLAG_LOG" => 2
+            "SECCOMP_FILTER_FLAG_SPEC_ALLOW" => 4
+            _ => fail failure("it has an unknown flag, $name")
+        }
+    }
+    out
+}
+
+/// A `sock_filter`: one instruction. Jumps skip that many of the steps that follow.
+@derive(Copy, Eq)
+struct Step { code: u16, yes: u8, no: u8, value: u32 }
+
+/// Calls from `first` up to the next range all run the same steps.
+struct Range { first: u32, steps: Vec<Step> }
+
+const LOAD: u16 = 0x20
+const JUMP: u16 = 0x05
+const JUMP_EQUAL: u16 = 0x15
+const JUMP_ABOVE: u16 = 0x25
+const JUMP_AT_LEAST: u16 = 0x35
+const AND: u16 = 0x54
+const RETURN: u16 = 0x06
+
+/// Offsets in `seccomp_data`, which describes the call.
+const AT_NUMBER: u32 = 0
+const AT_ARCH: u32 = 4
+const AT_ARGUMENTS: u32 = 16
+
+const ARCH_ARM64: u32 = 0xc00000b7
+/// `BPF_MAXINSNS`
+const MOST_STEPS: u64 = 4096
+const MOST_ARGUMENTS: u32 = 6
+
+const RET_KILL_PROCESS: u32 = 0x80000000
+const RET_ERRNO: u32 = 0x00050000
+const ACTION_MASK: u32 = 0xffff0000
+const EPERM: u32 = 1
+const ENOSYS: u32 = 38
+
+priv fn load(offset: u32) -> Step { Step { code: LOAD, yes: 0, no: 0, value: offset } }
+priv fn finish(action: u32) -> Step { Step { code: RETURN, yes: 0, no: 0, value: action } }
+
+priv fn action(name: str, code: Option<u32>) -> u32 fails { Failure } {
+    match name {
+        "SCMP_ACT_KILL" | "SCMP_ACT_KILL_THREAD" => 0
+        "SCMP_ACT_KILL_PROCESS" => RET_KILL_PROCESS
+        "SCMP_ACT_TRAP" => 0x00030000
+        "SCMP_ACT_ERRNO" => RET_ERRNO | (code ?? EPERM) & 0xffff
+        "SCMP_ACT_TRACE" => 0x7ff00000 | (code ?? EPERM) & 0xffff
+        "SCMP_ACT_LOG" => 0x7ffc0000
+        "SCMP_ACT_ALLOW" => 0x7fff0000
+        _ => fail failure("it has an unsupported action, $name")
+    }
+}
+
+/// Steps that end with `then` if every condition holds, and otherwise fall off the end.
+priv fn check_arguments(conditions: [oci.Argument], then: u32) -> Vec<Step> fails { Failure } {
+    let out = [finish(then)]
+    for at in 0..conditions.len {
+        let one = check_argument(conditions[conditions.len - 1 - at], out.len())?
+        one.append_copy(out)
+        out = one
+    }
+    out
+}
+
+/// Skips `rest` steps more if the condition doesn't hold. Arguments have 64 bits and the steps
+/// work on 32, so the high half comes first.
+priv fn check_argument(c: oci.Argument, rest: u64) -> Vec<Step> fails { Failure } {
+    if c.index >= MOST_ARGUMENTS { fail failure("it checks argument ${c.index}, and calls have 6") }
+    let low = load(AT_ARGUMENTS + c.index * 8)
+    let high = load(AT_ARGUMENTS + c.index * 8 + 4)
+    let out = rest.to_u8()
+    let top = (c.value >> 32).to_u32()
+    let bottom = (c.value & 0xffffffff).to_u32()
+    match c.op {
+        "SCMP_CMP_EQ" => [
+            high
+            Step { code: JUMP_EQUAL, yes: 0, no: out + 2, value: top }
+            low
+            Step { code: JUMP_EQUAL, yes: 0, no: out, value: bottom }
+        ]
+        "SCMP_CMP_NE" => [
+            high
+            Step { code: JUMP_EQUAL, yes: 0, no: 2, value: top }
+            low
+            Step { code: JUMP_EQUAL, yes: out, no: 0, value: bottom }
+        ]
+        "SCMP_CMP_GT" => compare(c, 3, out + 2, Step { code: JUMP_ABOVE, yes: 0, no: out, value: bottom })
+        "SCMP_CMP_GE" => compare(c, 3, out + 2, Step { code: JUMP_AT_LEAST, yes: 0, no: out, value: bottom })
+        "SCMP_CMP_LT" => compare(c, out + 3, 2, Step { code: JUMP_AT_LEAST, yes: out, no: 0, value: bottom })
+        "SCMP_CMP_LE" => compare(c, out + 3, 2, Step { code: JUMP_ABOVE, yes: out, no: 0, value: bottom })
+        "SCMP_CMP_MASKED_EQ" => [
+            high
+            Step { code: AND, yes: 0, no: 0, value: top }
+            Step { code: JUMP_EQUAL, yes: 0, no: out + 3, value: (c.value_two >> 32).to_u32() }
+            low
+            Step { code: AND, yes: 0, no: 0, value: bottom }
+            Step { code: JUMP_EQUAL, yes: 0, no: out, value: (c.value_two & 0xffffffff).to_u32() }
+        ]
+        _ => fail failure("it has an unknown comparison, ${c.op}")
+    }
+}
+
+/// Goes by the high halves unless they're equal: `above` and `below` say how far to skip. The low
+/// halves go through `last`.
+priv fn compare(c: oci.Argument, above: u8, below: u8, last: Step) -> Vec<Step> {
+    let top = (c.value >> 32).to_u32()
+    [
+        load(AT_ARGUMENTS + c.index * 8 + 4)
+        Step { code: JUMP_ABOVE, yes: above, no: 0, value: top }
+        Step { code: JUMP_EQUAL, yes: 0, no: below, value: top }
+        load(AT_ARGUMENTS + c.index * 8)
+        last
+    ]
+}
+
+/// Neighbours that do the same become one range.
+priv fn add_range(mut ranges: Vec<Range>, first: u32, move steps: Vec<Step>) {
+    if !ranges.is_empty() && ranges[ranges.len() - 1].steps == steps { return }
+    ranges.push(Range { first, steps })
+}
+
+/// Steps that find the range for the loaded number, among those from `from` up to `to`.
+priv fn search(ranges: [Range], from: u64, to: u64) -> Vec<Step> {
+    if to - from == 1 { return ranges[from].steps.clone() }
+    let middle = (from + to) / 2
+    let below = search(ranges, from, middle)
+    let first = ranges[middle].first
+    // A conditional jump reaches 255 steps. A plain one has no such limit.
+    let out = if below.len() <= 255 {
+        [Step { code: JUMP_AT_LEAST, yes: below.len().to_u8(), no: 0, value: first }]
+    } else {
+        [
+            Step { code: JUMP_AT_LEAST, yes: 0, no: 1, value: first }
+            Step { code: JUMP, yes: 0, no: 0, value: below.len().to_u32() }
+        ]
+    }
+    out.append_copy(below)
+    out.append_copy(search(ranges, middle, to))
+    out
+}

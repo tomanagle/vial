@@ -1,0 +1,64 @@
+namespace runtime
+
+/// Checks the smallest config with one part replaced.
+fn plan(process: str, linux: str, more: str) -> Plan fails { Failure } {
+    let text = "{\"process\":{\"args\":[\"sh\"],\"cwd\":\"/\"$process},\"root\":{\"path\":\"r\"},\"linux\":{\"namespaces\":[{\"type\":\"mount\"}]$linux}$more}"
+    let spec: oci.Spec = std.json.decode(text) ?? fail failure("bad JSON")
+    Plan.new(move spec, "box")?
+}
+
+fn why(move got: Result<Plan, Failure>) -> str {
+    match got {
+        .Ok(_) => "accepted"
+        .Err(e) => e.why
+    }
+}
+
+test "accepts the smallest config" {
+    let p = plan("", "", "")?
+    assert p.cgroup == "vial/box"
+    assert p.new_namespaces() == linux.NEW_MOUNTS
+    assert p.filter is .None
+}
+
+test "joins a network that's there and makes the rest" {
+    let p = plan("", "", "")?
+    p.spec.linux.namespaces.push(oci.Namespace { kind: "network", path: "/proc/self/fd/4" })
+    p.spec.linux.namespaces.push(oci.Namespace { kind: "ipc", path: "" })
+    assert p.new_namespaces() == linux.NEW_MOUNTS | linux.NEW_IPC
+    assert p.namespaces() == linux.NEW_MOUNTS | linux.NEW_IPC | linux.NEW_NETWORK
+    assert p.prepared_namespaces() == [("/proc/self/fd/4", linux.NEW_NETWORK)]
+    let spec = p.spec.clone()
+    spec.linux.namespaces[0].path = "/proc/1/ns/mnt"
+    assert why(try Plan.new(spec, "box")).starts_with("joining the mount namespace")
+}
+
+test "a control group can't be outside the one for all" {
+    assert plan("", ",\"cgroupsPath\":\"/a/../../b\"", "")?.cgroup == "b"
+    assert why(try plan("", ",\"cgroupsPath\":\"/..\"", "")).starts_with("the container can't use the root")
+}
+
+test "what would reach outside the container is refused" {
+    assert why(try plan("", ",\"sysctl\":{\"net.core.somaxconn\":\"1\"}", "")).ends_with("would change the whole VM")
+    assert why(try plan("", ",\"sysctl\":{\"kernel.shmmax\":\"1\"}", "")).ends_with("would change the whole VM")
+    assert why(try plan("", "", ",\"hostname\":\"x\"")).starts_with("setting the host name")
+    assert why(try plan("", "", ",\"mounts\":[{\"destination\":\"/x/..\",\"type\":\"tmpfs\"}]")).starts_with("a mount can't go at")
+}
+
+test "limits have Linux's numbers" {
+    let p = plan(",\"rlimits\":[{\"type\":\"RLIMIT_NOFILE\",\"soft\":1,\"hard\":2}]", "", "")?
+    assert p.limits[0].0 == 7
+    assert why(try plan(",\"rlimits\":[{\"type\":\"RLIMIT_X\",\"soft\":1,\"hard\":2}]", "", "")) == "there is no limit called RLIMIT_X"
+}
+
+test "names can't be paths" {
+    assert is_name("web_1.a+b-C")
+    for bad in ["", ".", "..", "a/b", "a b", "é"] { assert !is_name(bad) }
+}
+
+test "says how a program ended like a shell does" {
+    assert linux.exit_status(0) == 0
+    assert linux.exit_status(7 << 8) == 7
+    assert linux.exit_status(9) == 137
+    assert linux.exit_status(0x80 | 11) == 139
+}

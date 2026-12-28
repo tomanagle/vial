@@ -1,0 +1,33 @@
+namespace runtime
+
+fn options(kind: str, all: Vec<str>) -> Options fails { Failure } {
+    let plain: oci.Mount = std.json.decode("{\"destination\":\"/x\"}") ?? fail failure("bad JSON")
+    read_options(oci.Mount { kind: kind.clone(), options: all.clone(), ..plain })?
+}
+
+test "sorts options into attributes and settings of the file system" {
+    let o = options("tmpfs", ["nosuid", "strictatime", "mode=755", "size=65536k", "newinstance"])?
+    assert !o.bind
+    assert o.attributes.set == linux.NO_SUID | linux.STRICT_ACCESS_TIME
+    assert o.attributes.clear == linux.ACCESS_TIME
+    assert o.data == [("mode", .Some("755")), ("size", .Some("65536k")), ("newinstance", .None)]
+}
+
+test "a later option wins" {
+    let o = options("bind", ["ro", "noexec", "rw", "noatime", "relatime"])?
+    assert o.bind && !o.deep
+    assert o.attributes.set == linux.NO_PROGRAMS
+    assert o.attributes.clear == linux.READ_ONLY | linux.ACCESS_TIME
+}
+
+test "options with an r apply to the mounts inside too" {
+    let o = options("", ["rbind", "rro", "nosuid"])?
+    assert o.bind && o.deep
+    assert o.attributes.set == linux.NO_SUID
+    assert o.inside.set == linux.READ_ONLY
+}
+
+test "refuses options that would be ignored" {
+    assert (try options("bind", ["rbind", "size=1"])) is .Err(_)
+    assert (try options("bind", ["rshared"])) is .Err(_)
+}

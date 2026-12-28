@@ -1,0 +1,56 @@
+/// The first program in containers that were started with `--init`. Linux leaves two jobs to the first
+/// process that most programs don't do: waiting for processes that nobody else waits for, and acting on
+/// signals that end other programs by themselves. This does both, for the program it starts.
+///
+/// Docker has tini for this. We answer to the same path and write the same words.
+namespace minder
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, linux.Sys } {
+        let words = std.os.args()
+        if words.len() > 0 && words[0] == "--" { let _ = words.try_remove(0) }
+        if words.is_empty() {
+            std.sys.Stdio.eprintln("usage: docker-init -- PROGRAM [ARGUMENT…]")
+            return 1
+        }
+        // From here on, signals wait until `mind` looks for them.
+        let _ = (try linux.Sys.signal_mask(linux.REPLACE_MASK, linux.ALL_SIGNALS, 0)).ok()
+        let child = linux.Sys.fork() ?? {
+            std.sys.Stdio.eprintln("[FATAL tini (${linux.Sys.getpid()})] fork failed")
+            return 1
+        }
+        if child == 0 { linux.Sys.exit(become(words)) }
+        mind(child)
+    }
+}
+
+/// Turns this process into the program. It returns only if that fails.
+priv fn become(words: Vec<str>) -> i32 needs { linux.Sys, std.sys.Env, std.sys.Stdio } {
+    // A terminal sends control-C to a whole group of processes, which this makes the program's own.
+    let _ = (try linux.lead_group()).ok()
+    let _ = (try linux.Sys.signal_mask(linux.REPLACE_MASK, linux.NO_SIGNALS, 0)).ok()
+    let environment: Vec<str> = []
+    for e in std.os.environ_bytes() { environment.push(e.to_str() ?? continue) }
+    let why = linux.run_by_name(words, environment)
+    let missing = why.code == linux.ENOENT
+    let words_for_it = if missing { "No such file or directory" } else if why.code == linux.EACCES { "Permission denied" } else { std.sys.io_of(why.code, "").kind.message() }
+    std.sys.Stdio.eprintln("[FATAL tini (${linux.Sys.getpid()})] exec ${words[0]} failed: $words_for_it")
+    if missing { 127 } else { 126 }
+}
+
+/// Passes signals on to the program until it ends, and returns its exit status. Whatever else ends
+/// meanwhile is forgotten, and what still runs after that ends with this process.
+priv fn mind(child: i32) -> u8 needs { linux.Sys } {
+    loop {
+        let signal = linux.Sys.next_signal(linux.ALL_SIGNALS, 0) ?? continue
+        if signal != linux.SIGCHLD {
+            let _ = linux.Sys.kill(child, signal)
+            continue
+        }
+        // One signal can stand for many processes.
+        loop {
+            let (pid, status) = linux.next_ended() ?? break
+            if pid == child { return linux.exit_status(status) }
+        }
+    }
+}

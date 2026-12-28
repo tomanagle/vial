@@ -1,0 +1,137 @@
+namespace runtime
+
+/// Turns device rules into the program that Linux asks each time the container opens or creates a
+/// device. The last matching rule decides, and without one the answer is no. The usual devices are
+/// always allowed.
+pub fn compile_devices(rules: [oci.DeviceRule]) -> std.bytes.Bytes fails { Failure } {
+    let all: Vec<Rule> = []
+    for r in rules { all.push(read_rule(r)?) }
+    for (kind, major, minor) in USUAL { all.push(Rule { allow: true, kind, major, minor, access: ANY_ACCESS }) }
+    for kind in [BLOCK, CHARACTER] { all.push(Rule { allow: true, kind, major: ANY, minor: ANY, access: CREATE }) }
+
+    let out = std.bytes.Bytes.new()
+    // Register 1 points at the question: access << 16 | type, then major, then minor.
+    emit(mut out, LOAD_WORD, TYPE | 1 << 4, 0, 0)
+    emit(mut out, COPY, ACCESS | TYPE << 4, 0, 0)
+    emit(mut out, AND_VALUE, TYPE, 0, 0xffff)
+    emit(mut out, SHIFT_RIGHT, ACCESS, 0, 16)
+    emit(mut out, LOAD_WORD, MAJOR | 1 << 4, 4, 0)
+    emit(mut out, LOAD_WORD, MINOR | 1 << 4, 8, 0)
+    for n in 0..all.len() {
+        let rule = all[all.len() - 1 - n]
+        emit_rule(mut out, rule)
+        // Linux refuses a program with steps that can't be reached.
+        if rule.kind == ANY && rule.major == ANY && rule.minor == ANY && rule.access == ANY_ACCESS { return out }
+    }
+    answer(mut out, false)
+    out
+}
+
+@derive(Copy)
+struct Rule { allow: bool, kind: i32, major: i32, minor: i32, access: i32 }
+
+const ANY: i32 = -1
+const BLOCK: i32 = 1
+const CHARACTER: i32 = 2
+const CREATE: i32 = 1
+const READ: i32 = 2
+const WRITE: i32 = 4
+const ANY_ACCESS: i32 = 7
+
+/// null, zero, full, random, urandom, tty, console, ptmx and every pseudoterminal.
+const USUAL: [(i32, i32, i32); 9] = [
+    (CHARACTER, 1, 3), (CHARACTER, 1, 5), (CHARACTER, 1, 7), (CHARACTER, 1, 8), (CHARACTER, 1, 9)
+    (CHARACTER, 5, 0), (CHARACTER, 5, 1), (CHARACTER, 5, 2), (CHARACTER, 136, ANY)
+]
+
+priv fn read_rule(r: oci.DeviceRule) -> Rule fails { Failure } {
+    let kind = match r.kind {
+        "" | "a" => ANY
+        "b" => BLOCK
+        "c" | "u" => CHARACTER
+        _ => fail failure("a device rule has an unknown type, ${r.kind}")
+    }
+    let access: i32 = 0
+    for letter in r.access.chars() {
+        access |= match letter {
+            'r' => READ
+            'w' => WRITE
+            'm' => CREATE
+            _ => fail failure("a device rule has unknown access, ${r.access}")
+        }
+    }
+    Rule {
+        allow: r.allow
+        kind
+        major: device_number(r.major)?
+        minor: device_number(r.minor)?
+        access: if access == 0 { ANY_ACCESS } else { access }
+    }
+}
+
+priv fn device_number(n: Option<i64>) -> i32 fails { Failure } {
+    match n {
+        .None => ANY
+        .Some(v) => {
+            if v < -1 || v > 0xfffff { fail failure("a device rule has a number out of range, $v") }
+            v.to_i32()
+        }
+    }
+}
+
+// Registers.
+const SCRATCH: u8 = 1
+const TYPE: u8 = 2
+const ACCESS: u8 = 3
+const MAJOR: u8 = 4
+const MINOR: u8 = 5
+
+// Operations on 32 bits, except `EXIT`.
+const LOAD_WORD: u8 = 0x61
+const COPY: u8 = 0xbc
+const SET: u8 = 0xb4
+const AND_VALUE: u8 = 0x54
+const SHIFT_RIGHT: u8 = 0x74
+const JUMP_IF_EQUAL: u8 = 0x16
+const JUMP_UNLESS_EQUAL: u8 = 0x56
+const EXIT: u8 = 0x95
+
+/// Answers if the rule matches, and otherwise goes on to the next one.
+priv fn emit_rule(mut out: std.bytes.Bytes, r: Rule) {
+    let checks: Vec<(u8, u8, i32)> = []
+    if r.kind != ANY { checks.push((JUMP_UNLESS_EQUAL, TYPE, r.kind)) }
+    if r.major != ANY { checks.push((JUMP_UNLESS_EQUAL, MAJOR, r.major)) }
+    if r.minor != ANY { checks.push((JUMP_UNLESS_EQUAL, MINOR, r.minor)) }
+    let partial = r.access != ANY_ACCESS
+    // A jump skips the checks that are left and the answer, which takes two steps.
+    let left: u16 = checks.len().to_u16() + if partial { 5 } else { 2 }
+    for (jump, register, value) in checks {
+        left -= 1
+        emit(mut out, jump, register, left, value)
+    }
+    if partial {
+        emit(mut out, COPY, SCRATCH | ACCESS << 4, 0, 0)
+        if r.allow {
+            // Everything that was asked for must be allowed.
+            emit(mut out, AND_VALUE, SCRATCH, 0, ANY_ACCESS & ~r.access)
+            emit(mut out, JUMP_UNLESS_EQUAL, SCRATCH, 2, 0)
+        } else {
+            emit(mut out, AND_VALUE, SCRATCH, 0, r.access)
+            emit(mut out, JUMP_IF_EQUAL, SCRATCH, 2, 0)
+        }
+    }
+    answer(mut out, r.allow)
+}
+
+priv fn answer(mut out: std.bytes.Bytes, yes: bool) {
+    emit(mut out, SET, 0, 0, if yes { 1 } else { 0 })
+    emit(mut out, EXIT, 0, 0, 0)
+}
+
+/// One `bpf_insn`. `registers` has the target in its low half and the source in its high half.
+priv fn emit(mut out: std.bytes.Bytes, code: u8, registers: u8, offset: u16, value: i32) {
+    out.push_byte(code)
+    out.push_byte(registers)
+    out.push_u16_le(offset)
+    out.push_u32_le(value.cast_unsigned())
+}

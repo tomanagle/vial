@@ -1,0 +1,47 @@
+namespace runtime
+
+test "limits become files" {
+    let got = limits(oci.Resources {
+        memory: oci.Memory { limit: .Some(1000), reservation: .Some(500), swap: .Some(1500) }
+        cpu: oci.Cpu { shares: .Some(1024), quota: .Some(50000), period: .None, cpus: "0-1", mems: "" }
+        pids: oci.Pids { limit: .Some(64) }
+        ..std.Default.default()
+    })?
+    assert got == [
+        ("memory.swap.max", "500"), ("memory.max", "1000"), ("memory.low", "500"), ("cpu.weight", "100")
+        ("cpu.max", "50000 100000"), ("cpuset.cpus", "0-1"), ("pids.max", "64")
+    ]
+}
+
+test "-1 lifts a limit, and nothing changes nothing" {
+    let none: oci.Resources = std.Default.default()
+    assert limits(none)?.is_empty()
+    let got = limits(oci.Resources {
+        memory: oci.Memory { limit: .Some(-1), reservation: .None, swap: .Some(-1) }
+        pids: oci.Pids { limit: .Some(-1) }
+        ..std.Default.default()
+    })?
+    assert got == [("memory.swap.max", "max"), ("memory.max", "max"), ("pids.max", "max")]
+}
+
+test "no swap is not the same as no limit" {
+    let got = limits(oci.Resources {
+        memory: oci.Memory { limit: .Some(1000), reservation: .None, swap: .Some(1000) }
+        ..std.Default.default()
+    })?
+    assert got == [("memory.swap.max", "0"), ("memory.max", "1000")]
+}
+
+test "swap needs a memory limit that it doesn't undercut" {
+    assert (try swap_limit(oci.Memory { limit: .None, reservation: .None, swap: .Some(5) })) is .Err(_)
+    assert (try swap_limit(oci.Memory { limit: .Some(9), reservation: .None, swap: .Some(5) })) is .Err(_)
+    assert swap_limit(oci.Memory { limit: .Some(9), reservation: .None, swap: .Some(9) })? == .Some(0)
+}
+
+test "CPU weights match runc's" {
+    assert cpu_weight(2) == 1
+    assert cpu_weight(512) == 59
+    assert cpu_weight(1024) == 100
+    assert cpu_weight(2048) == 174
+    assert cpu_weight(262144) == 10000
+}

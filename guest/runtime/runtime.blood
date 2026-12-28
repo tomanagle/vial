@@ -1,0 +1,100 @@
+/// Runs containers. It's a program of its own because Linux only lets a process with a single thread
+/// move between namespaces, and because the VM's engine shouldn't end when a container does.
+namespace runtime
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Run a container until its first program ends")
+    Run {
+        @cli.Command(default: ".", value_name: "DIR", help: "Folder with a config.json, in the OCI format")
+        bundle: str
+        @cli.Command(positional: true, value_name: "NAME", help: "A name that no running container has")
+        id: str
+    }
+    @cli.Command(help: "Start a container and leave it to the program that asked, which has to listen on file 3")
+    Start {
+        @cli.Command(default: ".", value_name: "DIR", help: "Folder with a config.json, in the OCI format")
+        bundle: str
+        @cli.Command(positional: true, value_name: "NAME", help: "A name that no running container has")
+        id: str
+    }
+    @cli.Command(help: "Start another program in a container, the same way")
+    Exec {
+        @cli.Command(value_name: "PID", help: "A process of the container")
+        pid: i32
+        @cli.Command(positional: true, value_name: "FILE", help: "The container's config.json, with the program to start as its process")
+        config: str
+    }
+    @cli.Command(help: "Show a container's files to a program outside of it, which this one turns into")
+    Look {
+        @cli.Command(positional: true, value_name: "FILE", help: "A config.json, with the program as its process")
+        config: str
+    }
+    @cli.Command(help: "Change a container's limits. The new ones come from the input, as the config has them")
+    Update {
+        @cli.Command(positional: true, value_name: "GROUP", help: "The container's control group")
+        group: str
+    }
+    @cli.Command(help: "End what is left of a container")
+    Clean {
+        @cli.Command(positional: true, value_name: "GROUP", help: "The container's control group")
+        group: str
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, linux.Sys } {
+        let command = try { cli.parse<Command>(std.os.args())? } catch { usage => return cli.report(usage) }
+        match command {
+            .Run { bundle, id } => {
+                let got = try {
+                    tried("open $bundle", try linux.enter_directory(bundle))?
+                    run_container(id)?
+                }
+                match got {
+                    .Ok(status) => status
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("runtime: ${e.why}")
+                        e.status
+                    }
+                }
+            }
+            .Start { bundle, id } => {
+                let got = try {
+                    tried("open $bundle", try linux.enter_directory(bundle))?
+                    start_container(id)?
+                }
+                told(got)
+            }
+            .Exec { pid, config } => told(try start_inside(pid, config))
+            .Look { config } => {
+                let got = try look_inside(config)
+                if got is .Err(e) { let _ = (try linux.write_all(1, "${e.why}\n")).ok() }
+                FAILED
+            }
+            .Update { group } => {
+                let got = try {
+                    let bytes = linux.read_all(0) ?? fail failure("could not read the new limits")
+                    change_cgroup(group, oci.read_json<oci.Resources>(bytes.view_of()) ?? fail failure("the new limits aren't valid"))?
+                }
+                // Whoever asked reads this.
+                if got is .Err(e) { let _ = (try linux.write_all(1, "${e.why}\n")).ok() }
+                if got is .Ok(_) { 0 } else { FAILED }
+            }
+            .Clean { group } => {
+                let got = try remove_cgroup(group)
+                if got is .Err(e) { std.sys.Stdio.eprintln("runtime: ${e.why}") }
+                if got is .Ok(_) { 0 } else { FAILED }
+            }
+        }
+    }
+}
+
+/// Tells whoever listens on `REPORT` what went wrong, if something did.
+priv fn told(got: Result<(), Failure>) -> u8 needs { linux.Sys } {
+    if got is .Err(e) {
+        report(e)
+        return e.status
+    }
+    0
+}

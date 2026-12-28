@@ -1,0 +1,94 @@
+namespace runtime
+
+/// What the options of a mount come down to.
+struct Options {
+    /// Show an existing file or folder, instead of making a file system.
+    bind: bool
+    /// Include what's mounted inside that folder.
+    deep: bool
+    /// Only show this part of it. Empty means all.
+    part: str
+    attributes: Attributes
+    /// For the mounts inside as well.
+    inside: Attributes
+    /// For the file system itself. A switch has no value.
+    data: Vec<(str, Option<str>)>
+}
+
+/// Bits to turn on and off.
+@derive(Copy, Eq)
+struct Attributes { set: u64, clear: u64 }
+
+priv fn Attributes.change(mut a: Attributes, c: Change) {
+    a.clear = a.clear & ~c.bits | c.replaces | if c.on { 0 } else { c.bits }
+    a.set = a.set & ~c.bits & ~c.replaces | if c.on { c.bits } else { 0 }
+}
+
+/// What one option does. Only one of the bits in `replaces` can be on at a time.
+@derive(Copy)
+struct Change { bits: u64, on: bool, replaces: u64 }
+
+priv fn read_options(m: oci.Mount) -> Options fails { Failure } {
+    let out = Options {
+        bind: m.kind == "bind", deep: false, part: ""
+        attributes: Attributes { set: 0, clear: 0 }, inside: Attributes { set: 0, clear: 0 }
+        data: []
+    }
+    for option in m.options {
+        match option {
+            "bind" => out.bind = true
+            "rbind" => {
+                out.bind = true
+                out.deep = true
+            }
+            // Every mount in a container is private to it already.
+            "defaults" | "private" | "rprivate" => {}
+            "shared" | "rshared" | "slave" | "rslave" | "unbindable" | "runbindable" => {
+                fail failure("the mount at ${m.destination} wants to be $option, which isn't supported yet")
+            }
+            _ => {
+                if change(option) is .Some(c) {
+                    out.attributes.change(c)
+                } else if option.starts_with("r") && change(option[1..option.len()]) is .Some(c) {
+                    out.inside.change(c)
+                } else if (try option.strip_prefix(oci.PART)) is .Ok(part) {
+                    out.part = part.clone()
+                } else {
+                    let parts = try option.split_once("=")
+                    out.data.push(match parts {
+                        .Ok(p) => (p.before.clone(), .Some(p.after.clone()))
+                        .Err(_) => (option.clone(), .None)
+                    })
+                }
+            }
+        }
+    }
+    if out.bind && !out.data.is_empty() {
+        fail failure("the mount at ${m.destination} has an unknown option, ${out.data[0].0}")
+    }
+    // Tools such as `df` show it as the name.
+    if !out.bind && !m.source.is_empty() { out.data.push(("source", .Some(m.source.clone()))) }
+    out
+}
+
+priv fn change(option: str) -> Option<Change> {
+    match option {
+        "ro" => .Some(Change { bits: linux.READ_ONLY, on: true, replaces: 0 })
+        "rw" => .Some(Change { bits: linux.READ_ONLY, on: false, replaces: 0 })
+        "nosuid" => .Some(Change { bits: linux.NO_SUID, on: true, replaces: 0 })
+        "suid" => .Some(Change { bits: linux.NO_SUID, on: false, replaces: 0 })
+        "nodev" => .Some(Change { bits: linux.NO_DEVICES, on: true, replaces: 0 })
+        "dev" => .Some(Change { bits: linux.NO_DEVICES, on: false, replaces: 0 })
+        "noexec" => .Some(Change { bits: linux.NO_PROGRAMS, on: true, replaces: 0 })
+        "exec" => .Some(Change { bits: linux.NO_PROGRAMS, on: false, replaces: 0 })
+        "nosymfollow" => .Some(Change { bits: linux.NO_LINKS, on: true, replaces: 0 })
+        "symfollow" => .Some(Change { bits: linux.NO_LINKS, on: false, replaces: 0 })
+        "nodiratime" => .Some(Change { bits: linux.NO_DIRECTORY_ACCESS_TIME, on: true, replaces: 0 })
+        "diratime" => .Some(Change { bits: linux.NO_DIRECTORY_ACCESS_TIME, on: false, replaces: 0 })
+        "noatime" => .Some(Change { bits: linux.NO_ACCESS_TIME, on: true, replaces: linux.ACCESS_TIME })
+        "strictatime" => .Some(Change { bits: linux.STRICT_ACCESS_TIME, on: true, replaces: linux.ACCESS_TIME })
+        // Linux's normal way, which has no bit of its own.
+        "relatime" | "atime" | "norelatime" | "nostrictatime" => .Some(Change { bits: 0, on: true, replaces: linux.ACCESS_TIME })
+        _ => .None
+    }
+}

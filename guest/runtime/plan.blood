@@ -1,0 +1,137 @@
+namespace runtime
+
+/// Everything the container's first process needs, checked and prepared before it exists.
+struct Plan {
+    spec: oci.Spec
+    /// Where the control group goes, below the root of all groups.
+    cgroup: str
+    mounts: Vec<Options>
+    powers: Powers
+    limits: Vec<(i32, oci.Rlimit)>
+    /// The seccomp program and its flags.
+    filter: Option<(std.bytes.Bytes, u64)>
+}
+
+/// Checks a config. Nothing has happened yet when it fails.
+pub fn Plan.new(move spec: oci.Spec, id: str) -> Plan fails { Failure } {
+    let unsupported = spec.unsupported()
+    if !unsupported.is_empty() { fail failure("the config uses ${unsupported[0]}, which isn't supported yet") }
+    if spec.process.args.is_empty() { fail failure("the config names no program") }
+    if !spec.process.cwd.starts_with("/") { fail failure("the working directory must start with a slash") }
+    if spec.linux.rootfs_propagation != "" && !spec.linux.rootfs_propagation.ends_with("private") {
+        fail failure("the config asks for ${spec.linux.rootfs_propagation} mounts, which aren't supported yet")
+    }
+    if !spec.root.layers.is_empty() && (spec.root.upper.is_empty() || spec.root.work.is_empty()) {
+        fail failure("an image in layers needs a folder for changes and one to work in")
+    }
+    check_namespaces(spec)?
+    for key in spec.linux.sysctl.keys() { check_sysctl(spec, key)? }
+
+    let mounts: Vec<Options> = []
+    for m in spec.mounts {
+        let clean = std.path.normalize(m.destination)
+        if !clean.starts_with("/") || clean == "/" { fail failure("a mount can't go at ${m.destination}") }
+        mounts.push(read_options(m)?)
+    }
+    let limits: Vec<(i32, oci.Rlimit)> = []
+    for l in spec.process.rlimits { limits.push((limit_number(l.kind)?, l.clone())) }
+    let filter: Option<(std.bytes.Bytes, u64)> = match spec.linux.seccomp {
+        .Some(list) => .Some((compile_seccomp(list)?, seccomp_flags(list)?))
+        .None => .None
+    }
+    let cgroup = if spec.linux.cgroups_path.is_empty() { "vial/$id" } else { std.path.normalize("/${spec.linux.cgroups_path}")[1..].clone() }
+    if cgroup.is_empty() { fail failure("the container can't use the root of all control groups") }
+    Plan {
+        cgroup
+        mounts
+        powers: Powers.read(spec.process.capabilities)?
+        limits
+        filter
+        spec
+    }
+}
+
+/// The namespaces that the container has. The one for control groups isn't among them, because it comes
+/// later: made at the start, it would begin at the runtime's own group.
+fn Plan.namespaces(p: Plan) -> u64 {
+    let out: u64 = 0
+    for n in p.spec.linux.namespaces { out |= namespace_flag(n.kind) ?? 0 }
+    out & ~linux.NEW_CGROUPS
+}
+
+/// The ones that someone else prepared, as files.
+fn Plan.prepared_namespaces(p: Plan) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for n in p.spec.linux.namespaces {
+        if !n.path.is_empty() { out.push((n.path.clone(), namespace_flag(n.kind) ?? 0)) }
+    }
+    out
+}
+
+/// The ones to make.
+fn Plan.new_namespaces(p: Plan) -> u64 {
+    let out = p.namespaces()
+    for (_, flag) in p.prepared_namespaces() { out &= ~flag }
+    out
+}
+
+/// Names end up in paths.
+fn is_name(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." { return false }
+    for c in id.chars() {
+        let known = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '+' || c == '-' || c == '.'
+        if !known { return false }
+    }
+    true
+}
+
+priv fn check_namespaces(spec: oci.Spec) fails { Failure } {
+    for n in spec.linux.namespaces {
+        if namespace_flag(n.kind) is .None { fail failure("${n.kind} namespaces aren't supported yet") }
+        // The runtime changes what's in these two, so they can't be someone else's.
+        if !n.path.is_empty() && n.kind is "mount" | "cgroup" { fail failure("joining the ${n.kind} namespace at ${n.path} isn't supported") }
+    }
+    if !has_own(spec, "mount") { fail failure("a container needs its own mount namespace") }
+    if !has_own(spec, "uts") && (spec.hostname != "" || spec.domainname != "") {
+        fail failure("setting the host name would change the VM's; the container needs its own uts namespace")
+    }
+}
+
+/// `.None` for a kind that isn't supported.
+priv fn namespace_flag(kind: str) -> Option<u64> {
+    match kind {
+        "mount" => .Some(linux.NEW_MOUNTS)
+        "pid" => .Some(linux.NEW_PIDS)
+        "network" => .Some(linux.NEW_NETWORK)
+        "ipc" => .Some(linux.NEW_IPC)
+        "uts" => .Some(linux.NEW_NAMES)
+        "cgroup" => .Some(linux.NEW_CGROUPS)
+        _ => .None
+    }
+}
+
+/// Only settings that a namespace keeps apart are safe. The others would change the whole VM.
+priv fn check_sysctl(spec: oci.Spec, key: str) fails { Failure } {
+    let apart = if key.contains("/") { false } else if key.starts_with("net.") { has_own(spec, "network") } else {
+        has_own(spec, "ipc") && (key.starts_with("fs.mqueue.") || match key {
+            "kernel.msgmax" | "kernel.msgmnb" | "kernel.msgmni" | "kernel.sem" | "kernel.shmall" => true
+            "kernel.shmmax" | "kernel.shmmni" | "kernel.shm_rmid_forced" => true
+            _ => false
+        })
+    }
+    if !apart { fail failure("setting $key would change the whole VM") }
+}
+
+priv fn limit_number(kind: str) -> i32 fails { Failure } {
+    for at in 0..LIMITS.len {
+        if LIMITS[at] == kind { return at.to_i32() }
+    }
+    fail failure("there is no limit called $kind")
+}
+
+/// In Linux's order, from 0.
+const LIMITS: [str; 16] = [
+    "RLIMIT_CPU", "RLIMIT_FSIZE", "RLIMIT_DATA", "RLIMIT_STACK", "RLIMIT_CORE", "RLIMIT_RSS", "RLIMIT_NPROC"
+    "RLIMIT_NOFILE", "RLIMIT_MEMLOCK", "RLIMIT_AS", "RLIMIT_LOCKS", "RLIMIT_SIGPENDING", "RLIMIT_MSGQUEUE"
+    "RLIMIT_NICE", "RLIMIT_RTPRIO", "RLIMIT_RTTIME"
+]

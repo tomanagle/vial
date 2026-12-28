@@ -1,0 +1,33 @@
+namespace runtime
+
+/// Why a container didn't start.
+pub struct Failure {
+    /// What `docker run` would exit with: 127 for a missing program, 126 for one that can't run, and
+    /// 125 for everything else.
+    pub status: u8
+    pub why: str
+}
+
+pub const FAILED: u8 = 125
+pub const CANNOT_RUN: u8 = 126
+pub const NOT_FOUND: u8 = 127
+
+pub fn failure(why: str) -> Failure { Failure { status: FAILED, why: why.clone() } }
+
+/// The value of a system call, or a failure that says what it was for.
+pub fn tried<T>(what: str, move got: Result<T, std.os.Errno>) -> T fails { Failure } {
+    match move got {
+        .Ok(value) => value
+        .Err(e) => fail failure("could not $what: ${reason(e)}")
+    }
+}
+
+pub fn reason(e: std.os.Errno) -> str { std.sys.io_of(e.code, "").kind.message() }
+
+/// Reads the last line of a report. `.None` if it isn't about a failure.
+pub fn Failure.read(report: str) -> Option<Failure> {
+    let start = std.text.find(report, "failed ") ?? return .None
+    let parts = report[start + 7..report.len()].split_once(" ") ?? return .None
+    let status = std.num.parse_u64(parts.before) ?? return .None
+    .Some(Failure { status: std.num.min(status, 255).to_u8(), why: parts.after.trim() })
+}

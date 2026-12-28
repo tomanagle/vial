@@ -1,0 +1,5 @@
+Package {
+    name: "minder"
+    entry: "minder.main"
+    deps: [Dep { name: "linux", allow_ffi: true }]
+}

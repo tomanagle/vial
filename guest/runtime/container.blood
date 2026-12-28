@@ -1,0 +1,158 @@
+namespace runtime
+
+/// Runs the container described by `config.json` in the working directory, until its first program
+/// ends. Returns how that ended, the way a shell would: 128 and more is a signal.
+pub fn run_container(id: str) -> u8 needs { linux.Sys, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let plan = prepare(id, "config.json")?
+    if plan.spec.process.terminal { fail failure("a terminal needs `runtime start`") }
+    let group = make_cgroup(plan.cgroup, plan.spec.linux.resources)?
+    let ended = try run_in(plan, group)
+    let _ = linux.Sys.close(group)
+    remove_cgroup(plan.cgroup)?
+    match move ended {
+        .Ok(status) => status
+        .Err(e) => fail e
+    }
+}
+
+/// Starts the container described by `config.json` in the working directory as a child of the program
+/// that started this one, and returns. That program gets these lines on `REPORT`, and has to remove
+/// the control group when the container ends:
+///
+/// - `pid 123`: the container's first process.
+/// - `terminal 7`: if it has a terminal, which of that process's files controls it. The container
+///   starts once it gets a byte back. The process says this itself, so it can come before its `pid`.
+/// - `failed 127 …`: why it didn't start, with an exit status.
+///
+/// It has started when everyone closed `REPORT` without a failure.
+pub fn start_container(id: str) needs { linux.Sys, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let plan = prepare(id, "config.json")?
+    let group = make_cgroup(plan.cgroup, plan.spec.linux.resources)?
+    let split = try enter_and_split(plan, group, true)
+    if split is .Ok(0) { give_up(try become(plan)) }
+    if split is .Err(e) {
+        let _ = linux.Sys.close(group)
+        remove_cgroup(plan.cgroup)?
+    }
+    match move split {
+        .Ok(pid) => say("pid $pid")
+        .Err(e) => fail e
+    }
+}
+
+/// Starts the container's first process, in its namespaces. It returns twice, with 0 in the new
+/// process.
+priv fn enter_and_split(plan: Plan, group: i32, for_parent: bool) -> i32 needs { linux.Sys } fails { Failure } {
+    for (path, flag) in plan.prepared_namespaces() {
+        let fd = tried("open $path", try linux.open(path, linux.O_RDONLY))?
+        tried("join the namespace at $path", try linux.Sys.join_namespaces(fd, flag.to_i32()))?
+        let _ = linux.Sys.close(fd)
+    }
+    tried("start a process", try linux.split(plan.new_namespaces(), group, for_parent))?
+}
+
+/// Starts a program in a running container, and reports about it like `start_container`.
+pub fn start_inside(pid: i32, config: str) needs { linux.Sys, std.sys.Fs } fails { Failure } {
+    let plan = prepare("exec", config)?
+    let group = tried("open the control group ${plan.cgroup}", try linux.open("$CGROUPS/${plan.cgroup}", linux.O_DIRECTORY))?
+    let first = group_of(pid)
+    let container = tried("find the container", try linux.open_process(pid))?
+    // The container can see the new process from its first moment.
+    tried("hide the runtime", try linux.hide_process())?
+    tried("enter the container", try linux.Sys.join_namespaces(container, plan.namespaces().to_i32()))?
+    let split = try linux.split(0, group, true)
+    // Programs like systemd and BuildKit divide the container's group into others, and then Linux doesn't
+    // want any processes in the group itself.
+    if split is .Err(e) && e.code == linux.EBUSY && first >= 0 { split = try linux.split(0, first, true) }
+    if split is .Ok(0) { give_up(try visit(plan, container)) }
+    say("pid ${tried("start a process", move split)?}")
+}
+
+/// The control group that a process is in, or -1.
+priv fn group_of(pid: i32) -> i32 needs { linux.Sys } {
+    let line = linux.read_setting(linux.HERE, "/proc/$pid/cgroup") ?? return -1
+    let path = line.trim().strip_prefix("0::") ?? return -1
+    linux.open("$CGROUPS$path", linux.O_DIRECTORY) ?? -1
+}
+
+/// Puts together the files of a container that doesn't run, at the path that `config` has for its root
+/// directory. Only this process sees them there, and the program that it turns into. It returns only if
+/// that fails.
+pub fn look_inside(config: str) needs { linux.Sys, std.sys.Fs } fails { Failure } {
+    let plan = prepare("look", config)?
+    tried("separate mounts", try linux.Sys.unshare(linux.NEW_MOUNTS.to_i32()))?
+    show_files(plan)?
+}
+
+priv fn prepare(id: str, config: str) -> Plan needs { linux.Sys, std.sys.Fs } fails { Failure } {
+    if !is_name(id) { fail failure("$id isn't a name for a container: use letters, digits and _+-.") }
+    // Containers can open the file of a program that runs in them, and at first that's this one.
+    if !linux.is_protected() { fail failure("a container could change this program; it must be on a read-only file system") }
+    Plan.new(read_config(config)?, id)?
+}
+
+priv fn run_in(plan: Plan, group: i32) -> u8 needs { linux.Sys } fails { Failure } {
+    let (reports, report) = tried("make a pipe", try linux.pipe())?
+    defer { let _ = linux.Sys.close(reports) }
+    // From here on, signals wait until `supervise` looks for them.
+    tried("hold back signals", try linux.Sys.signal_mask(linux.REPLACE_MASK, linux.ALL_SIGNALS, 0))?
+    let split = try enter_and_split(plan, group, false)
+    if split is .Ok(0) {
+        give_up(try {
+            if report != REPORT { tried("keep the report open", try linux.Sys.move_fd(report, REPORT, linux.O_CLOEXEC.to_i32()))? }
+            become(plan)?
+        })
+    }
+    let _ = linux.Sys.close(report)
+    let child = (move split)?
+
+    let problem = tried("wait for the container to start", try linux.read_all(reports))?
+    let status = supervise(child)
+    if Failure.read(problem.to_str() ?? "") is .Some(e) { fail e }
+    status
+}
+
+priv fn read_config(path: str) -> oci.Spec needs { std.sys.Fs } fails { Failure } {
+    let read = try std.sys.Fs.read(path)
+    let bytes = match move read {
+        .Ok(bytes) => bytes
+        .Err(e) => fail failure("could not read $path: ${e.kind.message()}")
+    }
+    let parsed = try std.json.decode_bytes<oci.Spec>(bytes)
+    match move parsed {
+        .Ok(spec) => spec
+        .Err(e) => fail failure("$path is wrong: ${e.format_in(bytes)}")
+    }
+}
+
+/// Where to report what happens. It closes by itself once the program starts.
+const REPORT: i32 = 3
+
+priv fn say(line: str) needs { linux.Sys } {
+    // If nobody listens any more, nobody misses it.
+    let _ = (try linux.write_all(REPORT, "$line\n")).ok()
+}
+
+fn report(e: Failure) needs { linux.Sys } { say("failed ${e.status} ${e.why}") }
+
+/// Ends a process that should have become a program by now.
+priv fn give_up(got: Result<(), Failure>) needs { linux.Sys } {
+    if got is .Err(e) { report(e) }
+    linux.Sys.exit(1)
+}
+
+/// Passes signals on to the container until it ends, and returns its exit status.
+priv fn supervise(child: i32) -> u8 needs { linux.Sys } {
+    loop {
+        let signal = linux.Sys.next_signal(linux.ALL_SIGNALS, 0) ?? continue
+        if signal != linux.SIGCHLD {
+            // It fails when the container has just ended, and then the next signal says so.
+            let _ = linux.Sys.kill(child, signal)
+            continue
+        }
+        let status: i32 = 0
+        let without_waiting: i32 = 1
+        let ended = linux.Sys.wait(child, mut status, without_waiting) ?? continue
+        if ended == child { return linux.exit_status(status) }
+    }
+}

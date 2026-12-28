@@ -1,0 +1,128 @@
+namespace runtime
+
+/// The files to write in a container's control group, and what to write there.
+pub fn limits(r: oci.Resources) -> Vec<(str, str)> fails { Failure } {
+    let out: Vec<(str, str)> = []
+    // Swap goes first: once memory is limited, Linux may start to swap.
+    if swap_limit(r.memory)? is .Some(bytes) { out.push(("memory.swap.max", amount(bytes))) }
+    if r.memory.limit is .Some(bytes) { out.push(("memory.max", amount(bytes))) }
+    if r.memory.reservation is .Some(bytes) { out.push(("memory.low", amount(bytes))) }
+    if r.cpu.shares is .Some(shares) && shares != 0 { out.push(("cpu.weight", "${cpu_weight(shares)}")) }
+    if r.cpu.quota is .Some(_) || r.cpu.period is .Some(_) {
+        out.push(("cpu.max", "${amount(r.cpu.quota ?? -1)} ${r.cpu.period ?? USUAL_PERIOD}"))
+    }
+    if !r.cpu.cpus.is_empty() { out.push(("cpuset.cpus", r.cpu.cpus.clone())) }
+    if !r.cpu.mems.is_empty() { out.push(("cpuset.mems", r.cpu.mems.clone())) }
+    if r.pids.limit is .Some(count) { out.push(("pids.max", amount(count))) }
+    out
+}
+
+/// Microseconds.
+const USUAL_PERIOD: u64 = 100000
+
+priv fn amount(n: i64) -> str { if n < 0 { "max" } else { "$n" } }
+
+/// The config counts memory and swap together. Linux wants swap alone, where 0 means none.
+priv fn swap_limit(m: oci.Memory) -> Option<i64> fails { Failure } {
+    let total = m.swap ?? 0
+    if total == 0 { return .None }
+    if total < 0 { return .Some(-1) }
+    let memory = m.limit ?? 0
+    if memory <= 0 { fail failure("a swap limit needs a memory limit") }
+    if total < memory { fail failure("the limit for memory and swap together is below the one for memory") }
+    .Some(total - memory)
+}
+
+/// Shares go from 2 to 262144 with 1024 as normal, weights from 1 to 10000 with 100 as normal. This
+/// is the curve through those points that runc and crun use.
+pub fn cpu_weight(shares: u64) -> u64 {
+    if shares <= 2 { return 1 }
+    if shares >= 262144 { return 10000 }
+    let l = std.f64.log2(shares.to_f64())
+    std.f64.pow(10.0, (l * l + 125.0 * l) / 612.0 - 7.0 / 34.0).ceil().to_u64()
+}
+
+/// Makes a control group with the container's limits, and returns a handle to it. `path` is below
+/// the root of all groups. Processes start in it, so there's never one without limits.
+pub fn make_cgroup(path: str, r: oci.Resources) -> i32 needs { linux.Sys, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let settings = limits(r)?
+    let guard = compile_devices(r.devices)?
+    let at = tried("open $CGROUPS", try linux.open(CGROUPS, linux.O_DIRECTORY))?
+    let names = path.split("/")
+    for n in 0..names.len() - 1 {
+        tried("share out resources", try share_controllers(at))?
+        at = tried("make the control group $path", try next_group(at, names[n]))?
+    }
+    tried("share out resources", try share_controllers(at))?
+    // An empty group is left when a runtime is killed. One in use can't be removed.
+    let left = try linux.remove_directory("$CGROUPS/$path")
+    if left is .Err(e) && e.code == linux.EBUSY { fail failure("a container is already running in the control group $path") }
+    let group = tried("make the control group $path", try next_group(at, names[names.len() - 1]))?
+    let _ = linux.Sys.close(at)
+    let got = try {
+        // Unless the config asks for it, nothing of a container's memory goes to a disk.
+        tried("turn swap off", try linux.write_setting(group, "memory.swap.max", "0"))?
+        for (file, value) in settings { tried("set $file to $value", try linux.write_setting(group, file, value))? }
+        tried("guard devices", try linux.answer_with(guard, .Devices, group))?
+    }
+    if got is .Err(e) {
+        let _ = linux.Sys.close(group)
+        remove_cgroup(path)?
+        fail e
+    }
+    group
+}
+
+/// Gives a container that runs other limits. What the config doesn't mention stays as it is.
+pub fn change_cgroup(path: str, r: oci.Resources) needs { linux.Sys } fails { Failure } {
+    let group = tried("open the control group $path", try linux.open("$CGROUPS/$path", linux.O_DIRECTORY))?
+    let settings = limits(r)?
+    // The kernel has no rule about which of the two is larger, so the order doesn't matter.
+    for (file, value) in settings { tried("set $file to $value", try linux.write_setting(group, file, value))? }
+}
+
+const CGROUPS: str = "/sys/fs/cgroup"
+
+/// Has Linux keep count, in the groups below this one, of what containers can be limited on.
+priv fn share_controllers(at: i32) needs { linux.Sys } fails { std.os.Errno } {
+    let shared = linux.read_setting(at, "cgroup.subtree_control")?
+    let missing = ""
+    for name in ["cpuset", "cpu", "io", "memory", "pids"] {
+        if !shared.trim().split(" ").contains(name) { missing = "$missing +$name" }
+    }
+    if !missing.is_empty() { linux.write_setting(at, "cgroup.subtree_control", missing)? }
+}
+
+/// Opens the group `name` in the one at `at`, which it closes. Makes it if it's missing.
+priv fn next_group(at: i32, name: str) -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    defer { let _ = linux.Sys.close(at) }
+    let made = try linux.create_directory(at, name)
+    if made is .Err(e) && e.code != linux.EEXIST { fail e }
+    linux.open_in(at, name, linux.O_DIRECTORY)?
+}
+
+/// Ends whatever still runs in the group, and removes it with the groups that the container made
+/// inside.
+pub fn remove_cgroup(path: str) needs { linux.Sys, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let place = "$CGROUPS/$path"
+    let first = try linux.remove_directory(place)
+    if first is .Ok(_) { return }
+    let group = tried("open the control group $path", try linux.open(place, linux.O_DIRECTORY))?
+    let killed = try linux.write_setting(group, "cgroup.kill", "1")
+    let _ = linux.Sys.close(group)
+    tried("end what is left in the control group $path", move killed)?
+    // Killed processes take a moment to leave.
+    for _ in 0..1000 {
+        if (try remove_groups(place)) is .Ok(_) { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    tried("remove the control group $path", try remove_groups(place))?
+}
+
+/// Removes a group and the ones inside it.
+priv fn remove_groups(place: str) needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    for e in std.sys.Fs.list(place) ?? [] {
+        if e.kind == .Dir { remove_groups("$place/${e.name}")? }
+    }
+    linux.remove_directory(place)?
+}

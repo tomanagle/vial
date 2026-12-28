@@ -1,0 +1,8 @@
+Package {
+    name: "runtime"
+    entry: "runtime.main"
+    deps: [
+        Dep { name: "linux", allow_ffi: true }
+        Dep { name: "oci" }
+    ]
+}

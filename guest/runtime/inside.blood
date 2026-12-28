@@ -1,0 +1,402 @@
+namespace runtime
+
+/// Turns this process, which must already have its own namespaces, into the container's first
+/// program. It returns only if that fails.
+///
+/// From `enter_root` on, everything happens inside the container's root directory. A link in the
+/// image that points at `/etc` then means the container's `/etc`, whatever the runtime does with it.
+fn become(plan: Plan) needs { linux.Sys } fails { Failure } {
+    let spec = plan.spec
+    let process = spec.process
+    tried("reset signals", try reset_signals())?
+    tried("hide the runtime", try linux.hide_process())?
+    tried("start a session", try linux.Sys.setsid())?
+    tried("make a keyring", try linux.new_keyring())?
+    // Only now, since a new one starts at the group that its maker is in.
+    if has_own(spec, "cgroup") { tried("separate control groups", try linux.Sys.unshare(linux.NEW_CGROUPS.to_i32()))? }
+    let _ = linux.Sys.umask(0)
+
+    let sources = open_files(plan)?
+    tried("enter ${spec.root.path}", try linux.enter_root(spec.root.path))?
+    let root = tried("open the root directory", try linux.open("/", linux.O_PATH | linux.O_DIRECTORY))?
+    // Our own view of `/proc`, because an image can put something else at that path.
+    let proc = tried("make a proc file system", try linux.new_filesystem("proc", [], 0))?
+
+    for at in 0..spec.mounts.len() { mount(root, spec.mounts[at], plan.mounts[at], sources[at])? }
+    make_devices(root, spec)?
+    if !spec.root.layers.is_empty() { link_mounts(root) }
+    for key in spec.linux.sysctl.keys() {
+        let value = spec.linux.sysctl.get(key) ?? continue
+        tried("set $key", try linux.write_setting(proc, "sys/${key.replace(".", "/")}", value))?
+    }
+    protect_paths(root, spec.linux)?
+    make_target(root, process.cwd, true)?
+    let terminal: Option<i32> = if process.terminal { .Some(make_terminal(root, true)?) } else { .None }
+    if spec.root.readonly { tried("protect the root directory", try linux.change_mount(root, linux.READ_ONLY, 0, false))? }
+
+    if !spec.hostname.is_empty() { tried("set the host name", try linux.Sys.set_host_name(spec.hostname))? }
+    if !spec.domainname.is_empty() { tried("set the domain name", try linux.Sys.set_domain_name(spec.domainname))? }
+    if has_own(spec, "network") { tried("start the loopback interface", try linux.start_loopback())? }
+    run_process(plan, root, proc, terminal)?
+}
+
+/// Shows the container's files at their place in the VM, and turns this process into the program. It
+/// returns only if that fails.
+fn show_files(plan: Plan) needs { linux.Sys } fails { Failure } {
+    let spec = plan.spec
+    let sources = open_files(plan)?
+    let root = tried("open the root directory", try linux.open(spec.root.path, linux.O_PATH | linux.O_DIRECTORY))?
+    for at in 0..spec.mounts.len() { mount(root, spec.mounts[at], plan.mounts[at], sources[at])? }
+    // The container only gets it when it starts, but people expect it from when it's created.
+    let _ = (try make_target(root, spec.process.cwd, true)).ok()
+    run(spec.process, spec.process.env)?
+}
+
+/// Mounts the root directory, and opens what goes on it while the paths outside still work.
+priv fn open_files(plan: Plan) -> Vec<i32> needs { linux.Sys } fails { Failure } {
+    let spec = plan.spec
+    tried("separate mounts", try linux.separate_mounts())?
+    // Linux lists mounts in the order that they're made in, and programs expect this one to be first.
+    let whole = tried("mount ${spec.root.path}", try make_root(spec.root))?
+    let sources: Vec<i32> = []
+    for at in 0..spec.mounts.len() { sources.push(open_source(spec.mounts[at], plan.mounts[at])?) }
+    tried("mount ${spec.root.path}", try attach_root(whole, spec.root.path))?
+    sources
+}
+
+/// Turns this process, which must already be in the container's namespaces, into another program
+/// there. It returns only if that fails.
+fn visit(plan: Plan, container: i32) needs { linux.Sys } fails { Failure } {
+    tried("reset signals", try reset_signals())?
+    tried("start a session", try linux.Sys.setsid())?
+    tried("make a keyring", try linux.new_keyring())?
+    // Not before the split: from inside, Linux doesn't let processes in from other groups.
+    if has_own(plan.spec, "cgroup") {
+        tried("enter the control groups", try linux.Sys.join_namespaces(container, linux.NEW_CGROUPS.to_i32()))?
+    }
+    let root = tried("open the root directory", try linux.open("/", linux.O_PATH | linux.O_DIRECTORY))?
+    let proc = tried("make a proc file system", try linux.new_filesystem("proc", [], 0))?
+    let terminal: Option<i32> = if plan.spec.process.terminal { .Some(make_terminal(root, false)?) } else { .None }
+    run_process(plan, root, proc, terminal)?
+}
+
+/// The last steps, for every program.
+priv fn run_process(plan: Plan, root: i32, proc: i32, terminal: Option<i32>) needs { linux.Sys } fails { Failure } {
+    let process = plan.spec.process
+    let person = find_person(root, process.user)?
+    if terminal is .Some(fd) {
+        tried("use the terminal", try linux.use_terminal(fd))?
+        for n in 0i32..3 { tried("use the terminal", try linux.Sys.move_fd(fd, n, 0))? }
+    }
+    tried("give away the input and output", try give_streams(person.uid))?
+    for (which, l) in plan.limits { tried("set ${l.kind}", try linux.Sys.set_limit(which, [l.soft, l.hard]))? }
+    if process.oom_score_adj is .Some(score) {
+        tried("set the out-of-memory score", try linux.write_setting(proc, "self/oom_score_adj", "$score"))?
+    }
+
+    // Files that lead out of the container are still open. Close them before its program runs.
+    let cwd = tried("open ${process.cwd} in the container", try linux.open_in(root, process.cwd, linux.O_PATH | linux.O_DIRECTORY))?
+    tried("enter ${process.cwd}", try linux.Sys.fchdir(cwd))?
+    tried("close files", try linux.close_from(REPORT.cast_unsigned() + 1))?
+    // The program mustn't have it, and whoever listens learns from its end that the program runs.
+    tried("close the report", try linux.close_later(REPORT))?
+    let _ = linux.Sys.umask(process.user.umask ?? 0o022)
+    limit_rights(plan, person)?
+    let environment = process.env.clone()
+    if linux.value_of(environment, "HOME") is .None { environment.push("HOME=${person.home}") }
+    run(process, environment)?
+}
+
+/// Makes the container's own terminal, and returns the end that programs use.
+priv fn make_terminal(root: i32, console: bool) -> i32 needs { linux.Sys } fails { Failure } {
+    let master = tried("make a terminal", try linux.open_exact(root, "/dev/pts/ptmx", linux.O_RDWR | NOT_OURS))?
+    let terminal = tried("open the terminal", try linux.open_terminal(master))?
+    if console {
+        let at = make_target(root, "/dev/console", false)?
+        let copy = tried("copy the terminal", try linux.copy_mount(terminal, "", false))?
+        tried("make /dev/console", try linux.attach(copy, at))?
+    }
+    say("terminal $master")
+    // Whoever controls the terminal takes it now. After that, this process mustn't have it.
+    let taken: [u8; 1] = [0]
+    let got = tried("wait for someone to take the terminal", try linux.Sys.read(REPORT, mut taken))?
+    if got == 0 { fail failure("nobody took the terminal") }
+    let _ = linux.Sys.close(master)
+    terminal
+}
+
+/// `O_NOCTTY`
+const NOT_OURS: u64 = 0x100
+
+/// Lets a user who isn't root open `/dev/stdout` and the like, which stand for these files.
+priv fn give_streams(uid: u32) needs { linux.Sys } fails { std.os.Errno } {
+    if uid == 0 { return }
+    for fd in 0i32..3 {
+        let facts = linux.look_at(fd, "")?
+        let is_null = facts.mode & linux.S_IFMT == linux.S_IFCHR && facts.device == NULL_DEVICE
+        if !is_null { linux.Sys.chown_open(fd, uid, 0xffffffff)? }
+    }
+}
+
+/// Device 1:3
+const NULL_DEVICE: u64 = 0x103
+
+/// Makes what the root directory will be: the image's layers on top of each other, or a folder.
+priv fn make_root(r: oci.Root) -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    if r.layers.is_empty() { return linux.copy_mount(linux.HERE, r.path, true)? }
+    let options: Vec<(str, Option<str>)> = [("source", .Some("overlay"))]
+    for l in r.layers { options.push(("lowerdir+", .Some(l.clone()))) }
+    options.push(("upperdir", .Some(r.upper.clone())))
+    options.push(("workdir", .Some(r.work.clone())))
+    if r.passing {
+        // After a restart, Linux doesn't want it any more, because it can't know that there was no crash in between.
+        // We do: what a crash leaves behind is deleted.
+        let mark = "${r.work}/${oci.PASSING}"
+        let _ = (try linux.Sys.unlink(linux.HERE, linux.text("$mark/dirty")?.view_of(), 0)).ok()
+        let _ = (try linux.remove_directory(mark)).ok()
+        options.push(("volatile", .None))
+    }
+    linux.new_filesystem("overlay", options, 0)?
+}
+
+priv fn attach_root(root: i32, path: str) needs { linux.Sys } fails { std.os.Errno } {
+    let at = linux.open(path, linux.O_PATH | linux.O_DIRECTORY)?
+    linux.attach(root, at)?
+}
+
+/// Older programs look for the list of mounts in `/etc/mtab`. If the image has one, that stays.
+priv fn link_mounts(root: i32) needs { linux.Sys } {
+    let etc = linux.open_in(root, "/etc", linux.O_PATH | linux.O_DIRECTORY) ?? return
+    let _ = (try linux.create_link(etc, "mtab", "/proc/mounts")).ok()
+    let _ = linux.Sys.close(etc)
+}
+
+priv fn reset_signals() needs { linux.Sys } fails { std.os.Errno } {
+    let _ = linux.Sys.signal(linux.SIGPIPE, 0)
+    let _ = linux.Sys.signal_mask(linux.REPLACE_MASK, linux.NO_SIGNALS, 0)?
+}
+
+fn has_own(spec: oci.Spec, kind: str) -> bool {
+    for n in spec.linux.namespaces {
+        if n.kind == kind { return true }
+    }
+    false
+}
+
+/// Makes a file system for the container, or takes hold of a file or folder to show in it, while the
+/// paths outside still work.
+priv fn open_source(m: oci.Mount, o: Options) -> i32 needs { linux.Sys } fails { Failure } {
+    if !o.bind {
+        // The old kind is gone, but configs still name it.
+        let kind = if m.kind == "cgroup" { "cgroup2" } else { m.kind }
+        let whole = tried("make a $kind file system for ${m.destination}", try linux.new_filesystem(kind, o.data, o.attributes.set))?
+        return if o.part.is_empty() { whole } else { open_part(whole, m, o)? }
+    }
+    let copy = if o.part.is_empty() {
+        tried("open ${m.source}", try linux.copy_mount(linux.HERE, m.source, o.deep))?
+    } else {
+        let whole = tried("open ${m.source}", try linux.open(m.source, linux.O_PATH))?
+        open_part(whole, m, o)?
+    }
+    tried("set options for ${m.destination}", try set_options(copy, o))?
+    copy
+}
+
+/// Takes hold of a part of `whole`, which links can't lead out of.
+priv fn open_part(whole: i32, m: oci.Mount, o: Options) -> i32 needs { linux.Sys } fails { Failure } {
+    let part = tried("open ${o.part} in ${m.source}", try linux.open_in(whole, o.part, linux.O_PATH))?
+    let copy = tried("open ${o.part} in ${m.source}", try linux.copy_mount(part, "", o.deep))?
+    for fd in [whole, part] { let _ = linux.Sys.close(fd) }
+    copy
+}
+
+priv fn set_options(mount: i32, o: Options) needs { linux.Sys } fails { std.os.Errno } {
+    if o.attributes != UNCHANGED { linux.change_mount(mount, o.attributes.set, o.attributes.clear, false)? }
+    if o.inside != UNCHANGED { linux.change_mount(mount, o.inside.set, o.inside.clear, true)? }
+}
+
+const UNCHANGED: Attributes = Attributes { set: 0, clear: 0 }
+
+priv fn mount(root: i32, m: oci.Mount, o: Options, source: i32) needs { linux.Sys } fails { Failure } {
+    let folder = !o.bind || is_folder(source)
+    // The paths to protect are in these two. Through a link, they could be somewhere else by then.
+    if m.kind == "proc" || m.kind == "sysfs" {
+        tried("open ${m.destination} in the container, which can't be a link", try no_links(root, m.destination))?
+    }
+    let target = make_target(root, std.path.normalize(m.destination), folder)?
+    tried("mount ${m.destination}", try linux.attach(source, target))?
+}
+
+priv fn is_folder(fd: i32) -> bool needs { linux.Sys } {
+    let got = try linux.open_in(fd, ".", linux.O_PATH | linux.O_DIRECTORY)
+    match got {
+        .Ok(again) => {
+            let _ = linux.Sys.close(again)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Fails if any part of the path is a link.
+priv fn no_links(root: i32, path: str) needs { linux.Sys } fails { std.os.Errno } {
+    let got = try linux.open_exact(root, path, linux.O_PATH)
+    match got {
+        .Ok(fd) => { let _ = linux.Sys.close(fd) }
+        .Err(e) => if e.code != linux.ENOENT { fail e }
+    }
+}
+
+/// Opens a file or folder in the container, and makes it first if it's missing.
+priv fn make_target(root: i32, path: str, folder: bool) -> i32 needs { linux.Sys } fails { Failure } {
+    let how = linux.O_PATH | if folder { linux.O_DIRECTORY } else { 0 }
+    let first = try linux.open_in(root, path, how)
+    match first {
+        .Ok(fd) => return fd
+        .Err(e) => {
+            if e.code != linux.ENOENT { fail failure("could not open $path in the container: ${reason(e)}") }
+        }
+    }
+    let above = std.path.parent(path) ?? "/"
+    let name = std.path.file_name(path) ?? ""
+    let parent = make_target(root, above, true)?
+    let made = if folder { try linux.create_directory(parent, name) } else { try linux.create_node(parent, name, linux.S_IFREG | 0o644, 0, 0) }
+    if made is .Err(e) && e.code == linux.EEXIST {
+        // A link to something that's missing. Make that instead, still inside the container.
+        let to = tried("open $path in the container", try linux.read_link(parent, name))?
+        return make_target(root, if to.starts_with("/") { to } else { "$above/$to" }, folder)?
+    }
+    tried("make $path in the container", move made)?
+    tried("open $path in the container", try linux.open_in(root, path, how))?
+}
+
+priv fn make_devices(root: i32, spec: oci.Spec) needs { linux.Sys } fails { Failure } {
+    // Someone who brings their own `/dev` has what they need in it.
+    for m in spec.mounts {
+        if std.path.normalize(m.destination) == "/dev" && m.kind != "tmpfs" { return }
+    }
+    let dev = make_target(root, "/dev", true)?
+    for (name, major, minor) in DEVICES {
+        tried("make /dev/$name", existing_is_fine(try linux.create_node(dev, name, linux.S_IFCHR | 0o666, major, minor)))?
+    }
+    for (name, to) in DEVICE_LINKS {
+        tried("make /dev/$name", existing_is_fine(try linux.create_link(dev, name, to)))?
+    }
+    for d in spec.linux.devices {
+        let folder = make_target(root, std.path.parent(d.path) ?? "/", true)?
+        let name = std.path.file_name(d.path) ?? ""
+        let kind = match d.kind {
+            "c" | "u" => linux.S_IFCHR
+            "b" => linux.S_IFBLK
+            "p" => linux.S_IFIFO
+            _ => fail failure("${d.path} has an unknown type, ${d.kind}")
+        }
+        let mode = kind | (d.file_mode ?? 0o666) & 0o7777
+        // The usual ones are among them when a container gets all of the VM's.
+        let made = try linux.create_node(folder, name, mode, d.major, d.minor)
+        if made is .Err(e) && e.code == linux.EEXIST { continue }
+        tried("make ${d.path}", move made)?
+        tried("give ${d.path} to its owner", try linux.give(folder, name, d.uid, d.gid))?
+    }
+}
+
+const DEVICES: [(str, u32, u32); 6] = [("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0)]
+const DEVICE_LINKS: [(str, str); 5] = [
+    ("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1")
+    ("stderr", "/proc/self/fd/2"), ("ptmx", "pts/ptmx")
+]
+
+/// An image may bring its own `/dev`, and running from the same folder twice finds the first run's.
+priv fn existing_is_fine(move got: Result<(), std.os.Errno>) -> Result<(), std.os.Errno> {
+    if got is .Err(e) && e.code == linux.EEXIST { .Ok(()) } else { got }
+}
+
+/// Hides some paths and makes others read-only. These are places in `/proc` and `/sys` that show or
+/// change something about the whole VM. Ones that this kernel doesn't have are skipped.
+priv fn protect_paths(root: i32, l: oci.Linux) needs { linux.Sys } fails { Failure } {
+    for path in l.readonly_paths {
+        let at = existing(root, path, 0)? ?? continue
+        let copy = tried("copy $path", try linux.copy_mount(at, "", true))?
+        tried("protect $path", try linux.change_mount(copy, linux.READ_ONLY, 0, true))?
+        tried("protect $path", try linux.attach(copy, at))?
+    }
+    if l.masked_paths.is_empty() { return }
+    // An empty folder and an empty file, to put over the real ones.
+    let cover = tried("make a cover", try linux.new_filesystem("tmpfs", [("mode", .Some("755"))], linux.NO_SUID | linux.NO_PROGRAMS))?
+    tried("make a cover", try linux.create_directory(cover, "folder"))?
+    tried("make a cover", try linux.create_node(cover, "file", linux.S_IFCHR | 0o666, 1, 3))?
+    tried("protect the cover", try linux.change_mount(cover, linux.READ_ONLY, 0, false))?
+    for path in l.masked_paths {
+        let folder = existing(root, path, linux.O_DIRECTORY)?
+        let (at, with) = match folder {
+            .Some(fd) => (fd, "folder")
+            .None => (existing(root, path, 0)? ?? continue, "file")
+        }
+        let copy = tried("copy a cover", try linux.copy_mount(cover, with, false))?
+        tried("hide $path", try linux.attach(copy, at))?
+    }
+}
+
+/// `.None` when there's no such path, or when it isn't a folder and `how` asks for one.
+priv fn existing(root: i32, path: str, how: u64) -> Option<i32> needs { linux.Sys } fails { Failure } {
+    let got = try linux.open_exact(root, path, linux.O_PATH | how)
+    match got {
+        .Ok(fd) => .Some(fd)
+        .Err(e) => {
+            if e.code != linux.ENOENT && e.code != linux.ENOTDIR { fail failure("could not open $path: ${reason(e)}") }
+            .None
+        }
+    }
+}
+
+/// Gives up the rights the container shouldn't have, and becomes its user.
+priv fn limit_rights(plan: Plan, person: Person) needs { linux.Sys } fails { Failure } {
+    let process = plan.spec.process
+    let powers = plan.powers
+    tried("drop capabilities", try linux.drop_capabilities(powers.bounding))?
+    tried("keep capabilities", try linux.keep_capabilities())?
+    let (uid, gid) = (person.uid, person.gid)
+    tried("set groups", try linux.Sys.set_groups(person.groups.len(), person.groups))?
+    tried("become group $gid", try linux.Sys.set_group(gid, gid, gid))?
+    tried("become user $uid", try linux.Sys.set_user(uid, uid, uid))?
+    if process.no_new_privileges { tried("forbid new rights", try linux.forbid_new_rights())? }
+    // Linux takes a filter from an administrator, or from someone who can't gain rights any more.
+    // The filter comes last where it can, so that it needn't allow the steps before it.
+    if process.no_new_privileges {
+        tried("set capabilities", try set_powers(powers))?
+        filter(plan)?
+    } else {
+        tried("set capabilities", try linux.set_capabilities(EVERYTHING, EVERYTHING, powers.inheritable))?
+        filter(plan)?
+        tried("set capabilities", try set_powers(powers))?
+    }
+}
+
+priv fn set_powers(p: Powers) needs { linux.Sys } fails { std.os.Errno } {
+    linux.set_capabilities(p.effective, p.permitted, p.inheritable)?
+    linux.set_ambient_capabilities(p.ambient)?
+}
+
+priv fn filter(plan: Plan) needs { linux.Sys } fails { Failure } {
+    if plan.filter is .Some((program, flags)) { tried("limit system calls", try linux.filter_calls(program, flags))? }
+}
+
+/// Looks the program up in the container's `PATH`, and runs it.
+priv fn run(process: oci.Process, environment: Vec<str>) needs { linux.Sys } fails { Failure } {
+    let name = process.args[0]
+    let e = linux.run_by_name(process.args, environment)
+    let status = if e.code == linux.ENOENT { NOT_FOUND } else { CANNOT_RUN }
+    let why = if e.code == linux.ENOENT && !name.contains("/") { "executable file not found in $$PATH" } else { why_not_run(e) }
+    fail Failure { status, why: "\"$name\": $why" }
+}
+
+/// The `docker` command looks for these words to find out what to exit with.
+priv fn why_not_run(e: std.os.Errno) -> str {
+    match e.code {
+        linux.ENOENT => "no such file or directory"
+        linux.EACCES => "permission denied"
+        // It's for another kind of computer, or a script that doesn't say what runs it.
+        linux.ENOEXEC => "exec format error"
+        _ => reason(e)
+    }
+}

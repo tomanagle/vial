@@ -1,0 +1,88 @@
+namespace runtime
+
+/// Who a program runs as.
+@derive(Eq)
+struct Person {
+    uid: u32
+    gid: u32
+    groups: Vec<u32>
+    home: str
+}
+
+/// Finds a user in the container's own lists.
+fn find_person(root: i32, user: oci.User) -> Person needs { linux.Sys } fails { Failure } {
+    let users = read_list(root, "/etc/passwd")
+    let groups = read_list(root, "/etc/group")
+    if user.username.is_empty() {
+        return Person { uid: user.uid, gid: user.gid, groups: user.additional_gids.clone(), home: home_of(users, user.uid) }
+    }
+    look_up(user, users, groups)?
+}
+
+/// An image may have no such list, or something else in its place that would keep us waiting.
+priv fn read_list(root: i32, path: str) -> str needs { linux.Sys } {
+    let fd = linux.open_in(root, path, linux.O_RDONLY | linux.O_NONBLOCK) ?? return ""
+    defer { let _ = linux.Sys.close(fd) }
+    let facts = linux.look_at(fd, "") ?? return ""
+    if facts.mode & linux.S_IFMT != linux.S_IFREG || facts.size > LIST_MAX { return "" }
+    let bytes = linux.read_all(fd) ?? return ""
+    bytes.into_str_lossy()
+}
+
+const LIST_MAX: u64 = 4194304
+
+/// Works out who `username` means: `name`, `name:group`, or either as a number. Numbers needn't be in
+/// the lists. Like Docker, a user is also in the other groups that list them, unless one was asked for.
+fn look_up(user: oci.User, users: str, groups: str) -> Person fails { Failure } {
+    let (name, group) = match (try user.username.split_once(":")) {
+        .Ok(parts) => (parts.before.clone(), parts.after.clone())
+        .Err(_) => (user.username.clone(), "")
+    }
+    let out = Person { uid: number(name) ?? 0, gid: 0, groups: user.additional_gids.clone(), home: "/" }
+    let found: Option<str> = .None
+    for line in users.lines() {
+        // name, password, uid, gid, comment, home, shell
+        let f = line.split(":")
+        if f.len() < 6 { continue }
+        let (uid, gid) = (number(f[2]) ?? continue, number(f[3]) ?? continue)
+        if f[0] != name && number(name) != .Some(uid) { continue }
+        out.uid = uid
+        out.gid = gid
+        out.home = f[5].clone()
+        found = .Some(f[0].clone())
+        break
+    }
+    if found is .None && number(name) is .None { fail failure("there is no user $name in the container") }
+
+    let chosen = number(group)
+    for line in groups.lines() {
+        // name, password, gid, members
+        let f = line.split(":")
+        if f.len() < 4 { continue }
+        let gid = number(f[2]) ?? continue
+        if group.is_empty() {
+            let member = found is .Some(n) && f[3].split(",").contains(n)
+            if member && !out.groups.contains(gid) { out.groups.push(gid) }
+        } else if f[0] == group {
+            chosen = .Some(gid)
+            break
+        }
+    }
+    if !group.is_empty() { out.gid = chosen ?? fail failure("there is no group $group in the container") }
+    // Otherwise a program could leave its main group, and get past files that shut that group out.
+    if !out.groups.contains(out.gid) { out.groups.push(out.gid) }
+    out
+}
+
+priv fn home_of(users: str, uid: u32) -> str {
+    for line in users.lines() {
+        let f = line.split(":")
+        if f.len() >= 6 && number(f[2]) == .Some(uid) { return f[5].clone() }
+    }
+    "/"
+}
+
+priv fn number(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n > 0x7fffffff { .None } else { .Some(n.to_u32()) }
+}
