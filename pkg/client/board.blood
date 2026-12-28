@@ -422,23 +422,25 @@ pub fn Board.rest(mut b: Board) {
     let (verb, name) = b.rest_action() ?? return
     let r = b.chosen_row() ?? return
     let key = b.seen.projects[r.project].key.clone()
-    b.change(key.clone(), name, "/vial/projects/$key/${if verb == "sleep" { "sleep" } else { "wake" }}", verb)
+    b.change(.Change { what: key.clone(), name, path: "/vial/projects/$key/${if verb == "sleep" { "sleep" } else { "wake" }}", verb })
 }
 
 pub fn Board.run_or_stop(mut b: Board) {
     let (verb, name) = b.run_action() ?? return
     if b.page == .Machines {
         let id = b.machines.all[b.machines.chosen].id.clone()
-        return b.change(id, name, "$MACHINES/$id/$verb", verb)
+        return b.change(.Change { what: id, name, path: "$MACHINES/$id/$verb", verb })
     }
     let c = b.chosen_container() ?? return
-    b.change(c.id.clone(), name, "/containers/${c.id}/${if verb == "stop" { "stop" } else { "start" }}", verb)
+    b.change(.Change { what: c.id.clone(), name, path: "/containers/${c.id}/${if verb == "stop" { "stop" } else { "start" }}", verb })
 }
 
-priv fn Board.change(mut b: Board, what: str, name: str, path: str, verb: str) {
-    if b.waiting.contains(what) { return }
-    b.waiting.push(what.clone())
-    b.wishes.push(.Change { what: what.clone(), name: name.clone(), path: path.clone(), verb: verb.clone() })
+priv fn Board.change(mut b: Board, move wish: Wish) {
+    if wish is .Change { what, .. } {
+        if b.waiting.contains(what) { return }
+        b.waiting.push(what.clone())
+    }
+    b.wishes.push(move wish)
 }
 
 pub fn Board.say(mut b: Board, text: str, failed: bool, now: u64) {

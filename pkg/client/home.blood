@@ -77,13 +77,15 @@ pub fn ask(socket: str, path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs
 
 /// The same for any request, with the answer's status. `patience` is for each part of the answer.
 pub fn request(socket: str, method: str, path: str, patience: u64) -> Option<(u16, std.bytes.Bytes)> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
-    send(socket, method, path, "", patience)
+    send(socket, Request { method: method.clone(), path: path.clone(), content: "" }, patience)
 }
 
-/// The same with something to say, which is JSON.
-pub fn send(socket: str, method: str, path: str, content: str, patience: u64) -> Option<(u16, std.bytes.Bytes)> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
+struct Request { method: str, path: str, content: str }
+
+/// Send a request with a JSON body.
+fn send(socket: str, request: Request, patience: u64) -> Option<(u16, std.bytes.Bytes)> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
     let fd = std.os.unix_connect(socket) ?? return .None
-    let got = try talk(fd, method, path, content, patience)
+    let got = try talk(fd, request.method, request.path, request.content, patience)
     std.sys.Fs.close_quiet(move fd)
     got.ok()
 }

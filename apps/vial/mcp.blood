@@ -227,7 +227,7 @@ fn Errand.wait_for(e: Errand, fd: i32, ns: u64) -> Woken needs { std.sys.Poll } 
 
 /// Waits until an image is here. It may take longer than the call can wait, and goes on after that.
 fn Desk.get_image(d: Desk, e: Errand, image: str, until: u64) needs { Threadable, std.os.Libc } fails { client.Problem } {
-    let known = client.send(e.agent.home.docker_socket(), "GET", "/images/${escaped(image)}/json", "", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${e.agent.home.log()}")
+    let known = client.request(e.agent.home.docker_socket(), "GET", "/images/${escaped(image)}/json", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${e.agent.home.log()}")
     if known.0 != 404 { return }
     let new = d.downloads.with { mut all =>
         let busy = false

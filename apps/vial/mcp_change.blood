@@ -81,7 +81,7 @@ struct VolumeOwner { name: str, labels: Option<Map<str, str>> }
 fn Errand.volume(e: Errand, name: str) -> Option<VolumeOwner> needs { Threadable, std.os.Libc } fails { client.Problem } {
     if !client.is_name(name) { fail problem("$name isn't the name of a volume") }
     let home = e.agent.home
-    let (status, answer) = client.send(home.docker_socket(), "GET", "/volumes/$name", "", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${home.log()}")
+    let (status, answer) = client.request(home.docker_socket(), "GET", "/volumes/$name", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${home.log()}")
     if status == 404 { return .None }
     .Some(oci.read_json<VolumeOwner>(answer) ?? fail problem("Vial's answer makes no sense. Its log is ${home.log()}"))
 }
@@ -145,7 +145,7 @@ fn read_published(text: str) -> Option<(str, str)> {
     if !(kind is "tcp" | "udp") { return .None }
     let parts = ports.split(":")
     if parts.len() > 2 { return .None }
-    for p in parts { if (std.num.parse_u16(p.clone()) ?? 0) == 0 { return .None } }
+    for p in parts { if (std.num.parse_u16(p) ?? 0) == 0 { return .None } }
     .Some((if parts.len() == 2 { parts[0].clone() } else { "" }, "${parts[parts.len() - 1]}/$kind"))
 }
 
@@ -217,7 +217,7 @@ fn Desk.run_container(d: Desk, e: Errand, w: RunWish) -> mcp.Outcome needs { Thr
     let started = try e.change("POST", "/containers/${made.id}/start", "")
     if started is .Err(p) {
         // Otherwise its name would be in the way next time.
-        let _ = client.send(home.docker_socket(), "DELETE", "/containers/${made.id}?force=1&v=1", "", client.CHANGES_WITHIN)
+        let _ = client.request(home.docker_socket(), "DELETE", "/containers/${made.id}?force=1&v=1", client.CHANGES_WITHIN)
         fail p
     }
     let t = e.agent.find(.Some(made.id.clone()), .None)?
@@ -267,7 +267,7 @@ fn Errand.run_command(e: Errand, w: ExecWish) -> mcp.Outcome needs { Threadable,
     let s = converse(home, "POST", "$exec/start", "{\"Tty\":false}", true)?
     let output = Excerpt.new()
     let ended = s.talk_with(e, words_in(w.input), until, mut output)
-    if !ended { let _ = client.send(home.docker_socket(), "POST", "$exec/kill", "", client.PATIENCE) }
+    if !ended { let _ = client.request(home.docker_socket(), "POST", "$exec/kill", client.PATIENCE) }
     s.close()
     let words = output.text()
     if !ended { return mcp.Outcome { text: "The command took too long, so it was ended. For more time, set seconds. It said:\n$words", data: "", failed: true } }
@@ -348,7 +348,7 @@ fn Desk.make_machine(d: Desk, e: Errand, w: MachineWish) -> mcp.Outcome needs { 
             data(std.json.encode(v))
         }
         .Err(p) => {
-            let _ = client.send(home.docker_socket(), "DELETE", "${client.MACHINES}/$name?force=1&v=1", "", client.CHANGES_WITHIN)
+            let _ = client.request(home.docker_socket(), "DELETE", "${client.MACHINES}/$name?force=1&v=1", client.CHANGES_WITHIN)
             fail p
         }
     }

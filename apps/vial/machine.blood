@@ -196,7 +196,7 @@ struct PullNews {
 fn create_machine(home: client.Home, image: str, name: str, mac_files: bool) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
     for m in home.machines()? { if m.name() == name { fail problem("There's a machine called $name already. Give this one another name: vial machine create $image NAME") } }
     let person = Person.find()?
-    let known = client.send(home.docker_socket(), "GET", "/images/${escaped(image)}/json", "", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${home.log()}")
+    let known = client.request(home.docker_socket(), "GET", "/images/${escaped(image)}/json", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${home.log()}")
     if known.0 == 404 {
         say("Downloading $image")
         let s = converse(home, "POST", "/images/create?fromImage=${escaped(image)}", "", false)?
@@ -216,10 +216,10 @@ fn create_machine(home: client.Home, image: str, name: str, mac_files: bool) nee
     }
     if known.0 == 404 {
         // The machine has all of it. Docker may be using it by now, and then it stays.
-        let _ = client.send(home.docker_socket(), "DELETE", "/images/${escaped(image)}", "", client.CHANGES_WITHIN)
+        let _ = client.request(home.docker_socket(), "DELETE", "/images/${escaped(image)}", client.CHANGES_WITHIN)
     }
     if got is .Err(p) {
-        if made { let _ = client.send(home.docker_socket(), "DELETE", "${client.MACHINES}/$name?force=1&v=1", "", client.CHANGES_WITHIN) }
+        if made { let _ = client.request(home.docker_socket(), "DELETE", "${client.MACHINES}/$name?force=1&v=1", client.CHANGES_WITHIN) }
         fail p
     }
     update_ssh(home, person)?

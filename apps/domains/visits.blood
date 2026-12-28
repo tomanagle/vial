@@ -122,9 +122,12 @@ const AGAIN: u64 = SECOND / 20
 /// How long the last bytes may take to someone who doesn't close the connection.
 const GOODBYE: u64 = 2 * SECOND
 
-fn Visit.new(round: u64, fd: i32, secure: bool, near: bool, move published: Option<Published>) -> Visit {
+@derive(Copy)
+struct Peer { secure: bool, near: bool }
+
+fn Visit.new(round: u64, fd: i32, peer: Peer, move published: Option<Published>) -> Visit {
     Visit {
-        round, stage: .Greeting, secure, chacha: false, near, published, caller: End.new(fd), inside: End.new(NO_FILE), lock: Lock.none()
+        round, stage: .Greeting, secure: peer.secure, chacha: false, near: peer.near, published, caller: End.new(fd), inside: End.new(NO_FILE), lock: Lock.none()
         got: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), body: .Sized { left: 0 }, host: "", name: "", container: "", since: 0, due: 0
         asked: false, answered: false, changing: false, answer: std.bytes.Bytes.new(), trouble: .None, parted: false, busy: false
     }
@@ -132,7 +135,7 @@ fn Visit.new(round: u64, fd: i32, secure: bool, near: bool, move published: Opti
 
 /// Fills an entry that nobody uses.
 fn Visit.none(round: u64) -> Visit {
-    let v = Visit.new(round, NO_FILE, false, false, .None)
+    let v = Visit.new(round, NO_FILE, Peer { secure: false, near: false }, .None)
     v.stage = .Free
     v
 }

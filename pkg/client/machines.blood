@@ -42,7 +42,7 @@ pub fn Home.machine(h: Home, name: str) -> str fails { Problem } {
 
 /// Asks the engine for something, and fails with its words if that didn't work.
 pub fn Home.demand(h: Home, method: str, path: str, content: str, patience: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Poll, std.os.Libc } fails { Problem } {
-    let (status, answer) = send(h.docker_socket(), method, path, content, patience) ?? fail problem("$NOBODY_ANSWERS ${h.log()}")
+    let (status, answer) = send(h.docker_socket(), Request { method: method.clone(), path: path.clone(), content: content.clone() }, patience) ?? fail problem("$NOBODY_ANSWERS ${h.log()}")
     if status >= 400 { fail problem((oci.read_json<Message>(answer) ?? fail problem("Vial's answer makes no sense. Its log is ${h.log()}")).message) }
     answer
 }

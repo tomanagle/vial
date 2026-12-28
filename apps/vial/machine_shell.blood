@@ -145,7 +145,7 @@ fn run_in(home: client.Home, m: client.Machine, shell: MachineShell) -> u8 needs
         let keys = fork { pass_on(fd) }
         if terminal { show_terminal(home, mut s, exec, size) } else { show_output(mut s) }
         if before is .Some(mode) { let _ = (try std.sys.Tty.restore(input, mode)).ok() }
-        let end: client.Ended = oci.read_json<client.Ended>((client.send(home.docker_socket(), "GET", "$exec/json", "", client.PATIENCE) ?? (0, std.bytes.Bytes.new())).1) ?? client.Ended { exit_code: .None }
+        let end: client.Ended = oci.read_json<client.Ended>((client.request(home.docker_socket(), "GET", "$exec/json", client.PATIENCE) ?? (0, std.bytes.Bytes.new())).1) ?? client.Ended { exit_code: .None }
         // It may still wait for a key, so nobody waits for it: the whole program ends here.
         std.os.exit((end.exit_code ?? 1).to_u8())
         keys.join_ok()
@@ -178,7 +178,7 @@ priv fn show_terminal(h: client.Home, mut s: Stream, exec: str, first: (u16, u16
         let ready = std.os.poll_batch(s.fd, std.os.POLLIN)
         if !waiting && (std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), LOOK_AT_WINDOW) ?? 0) == 0 {
             let now = window_size() ?? size
-            if now != size { let _ = client.send(h.docker_socket(), "POST", "$exec/resize?h=${now.0}&w=${now.1}", "", client.PATIENCE) }
+            if now != size { let _ = client.request(h.docker_socket(), "POST", "$exec/resize?h=${now.0}&w=${now.1}", client.PATIENCE) }
             size = now
             continue
         }

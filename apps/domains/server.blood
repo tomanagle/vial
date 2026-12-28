@@ -278,8 +278,8 @@ priv fn Server.open_up(mut s: Server, d: u64) needs { std.sys.Host, Mac } {
         send_at_once(fd)
         // Only this Mac knows our names, so nobody else can mean one.
         let named = near && !s.names.is_empty()
-        let i = s.add(fd, door.secure, near, published.clone())
-        if named { s.set_due(i, s.now + if published is .Some(_) { SILENCE } else { PATIENCE }) } else if published is .Some(p) { s.go_to(i, p.target.clone()) }
+        let i = s.add(fd, Peer { secure: door.secure, near }, published.clone())
+        if named { s.set_due(i, s.now + if published is .Some(_) { SILENCE } else { PATIENCE }) } else if published is .Some(p) { s.go_to(i, p.target) }
         s.advance(i)
     }
 }
@@ -300,10 +300,10 @@ priv fn Server.publisher(s: Server, port: u16, fd: i32, near: bool) -> Option<Pu
 
 // Visits
 
-priv fn Server.add(mut s: Server, fd: i32, secure: bool, near: bool, move published: Option<Published>) -> u64 needs { std.sys.Host } {
+priv fn Server.add(mut s: Server, fd: i32, peer: Peer, move published: Option<Published>) -> u64 needs { std.sys.Host } {
     let i = (try s.free.pop()).ok() ?? s.visits.len()
     let round = if i < s.visits.len() { (s.visits[i].round & 0x7fffffff) + 1 } else { 1 }
-    let new = Visit.new(round, fd, secure, near, move published)
+    let new = Visit.new(round, fd, peer, move published)
     if i < s.visits.len() { std.mem.replace(mut s.visits[i], move new).drop() } else { s.visits.push_linear(move new) }
     s.watch(fd, key_of(round, i, false))
     i
@@ -361,7 +361,7 @@ priv fn Server.look_at_clock(mut s: Server) needs { std.sys.Host, Mac } fails { 
         match s.visits[i].stage {
             .Greeting => match s.visits[i].published {
                 .Some(p) => {
-                    s.go_to(i, p.target.clone())
+                    s.go_to(i, p.target)
                     s.advance(i)
                 }
                 .None => s.end(i, false)
@@ -451,7 +451,7 @@ priv fn Server.greet(mut s: Server, i: u64) -> bool needs { std.sys.Host, Mac } 
         return true
     }
     if s.visits[i].published is .Some(p) {
-        s.go_to(i, p.target.clone())
+        s.go_to(i, p.target)
         return true
     }
     // There's no certificate for a name that isn't ours.
