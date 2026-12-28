@@ -17,6 +17,8 @@ pub enum Command {
     Stop
     @cli.Command(help: "Show whether Vial is running, and what it's doing")
     Status
+    @cli.Command(help: "Check the VM, Docker context, plugins and storage without changing anything")
+    Doctor
     @cli.Command(help: "Show containers, images, logs and a shell in this terminal, and control them")
     Ui
     @cli.Command(help: "Open Vial's window")
@@ -81,6 +83,7 @@ pub fn main() -> u8 {
                 .Start { cpus, memory, disk } => start(home, cpus, memory, disk)?
                 .Stop => stop(home)?
                 .Status => return status(home)
+                .Doctor => return doctor(home)
                 .Ui => return show_ui(home)?
                 .App => show_app(home)?
                 .Menubar { word } => change_item(home, word)?
@@ -109,7 +112,7 @@ fn say(line: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out
 
 /// Shows how Vial is doing. Like other programs that report a state, it fails when there's nothing to
 /// report about.
-priv fn status(home: client.Home) -> u8 needs { std.sys.Host, std.os.Libc } {
+fn status(home: client.Home) -> u8 needs { std.sys.Host, std.os.Libc } {
     if !home.is_running() {
         say("Vial isn't running. Start it with: vial start")
         return 3

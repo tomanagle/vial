@@ -381,7 +381,11 @@ fn Engine.drop_nameless(mut e: Engine, mounts: Vec<Mounted>) needs { std.sys.Hos
 /// Where the VM has a file of the Mac.
 fn place_in_vm(path: str) -> str needs { linux.Sys } fails { Problem } {
     if own_place(path) is .Some(own) { return own }
-    find_on_mac(path) ?? { fail problem(500, "Vial can't reach $path on the Mac") }
+    match (try find_on_mac(path)) {
+        .Ok(found) => found.clone()
+        .Err(e) if e.code == linux.EACCES || e.code == 1 => fail problem(403, "Cannot read $path on the Mac. Check the folder permissions and Files and Folders in System Settings > Privacy & Security.")
+        .Err(e) => fail problem(500, "Vial can't reach $path on the Mac. ${std.sys.io_of(e.code, "").kind.message()}")
+    }
 }
 
 /// A few paths stand for the VM's own, since nobody who asks for these means the ones on the Mac, if
@@ -428,7 +432,7 @@ priv fn make_source(source: str, path: str) -> str needs { std.sys.Fs, linux.Sys
     let own = "$ONLY_LINUX${std.path.normalize(source)}"
     if (try linux.look_at(linux.HERE, own)) is .Ok(_) { return own }
     if (try std.sys.Fs.make_dir_all(path)) is .Ok(_) { return path.clone() }
-    if is_place_of_mac(source) { fail problem(500, "error while creating mount source path '$source': macOS doesn't allow that") }
+    if is_place_of_mac(source) { fail problem(500, "error while creating mount source path '$source': macOS doesn't allow that. Choose a writable folder or use a named volume.") }
     std.sys.Fs.make_dir_all(own) ?? fail problem(500, "error while creating mount source path '$source'")
     own
 }

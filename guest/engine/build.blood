@@ -94,7 +94,7 @@ fn read_build(r: http1.Request, t: http1.Target) -> BuildJob needs { std.sys.Ran
             job.option("force-network-mode", "host")
             job.shares_network = true
         }
-        _ => fail problem(501, "Vial can't build in the network ${t.value("networkmode")} yet")
+        _ => fail problem(501, "Vial can't build in the network ${t.value("networkmode")} yet. Choose default, bridge, host or none")
     }
     let values = t.value("buildargs")
     if !values.is_empty() {

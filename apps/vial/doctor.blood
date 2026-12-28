@@ -1,0 +1,36 @@
+namespace vial
+
+/// Read-only checks. Do not print Docker configuration, environment values or logs.
+fn doctor(home: client.Home) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let code = status(home)
+    let socket = "unix://${home.docker_socket()}"
+    let docker = std.sys.which("docker", .BinaryOnly) ?? "${home.programs()}/docker"
+    if run([docker.clone(), "context", "inspect", CONTEXT, "--format", "{{.Endpoints.docker.Host}}"]) != .Some(socket.clone()) {
+        say("The vial context is missing or points elsewhere. Run vial start to set it up.")
+        code = 1
+    } else {
+        say("The vial context points to this VM.")
+    }
+    if std.sys.Env.var_non_empty("DOCKER_HOST") is .Some(other) && other != socket {
+        say("DOCKER_HOST points elsewhere. Use docker --context vial or unset DOCKER_HOST.")
+    } else if run([docker.clone(), "context", "show"]) != .Some(CONTEXT) {
+        say("Another context is selected. Use docker --context vial to reach Vial.")
+    }
+    for plugin in ["compose", "buildx"] {
+        if run([docker.clone(), "--context", CONTEXT, plugin.clone(), "version"]) is .Some(_) {
+            say("Docker $plugin is available.")
+        } else {
+            say("Docker $plugin is unavailable. Run vial start to install missing plugins, then try docker $plugin version.")
+            code = 1
+        }
+    }
+    if (try std.sys.Fs.stat(home.disk())) is .Ok(_) {
+        if run(["/bin/df", "-h", home.disk()]) is .Some(disk) {
+            say("Mac storage for Vial")
+            say(disk)
+        }
+        say("To check images, volumes and build cache, run docker --context vial system df.")
+        say("For the last VM startup and shutdown, check ${home.log()}.")
+    }
+    code
+}

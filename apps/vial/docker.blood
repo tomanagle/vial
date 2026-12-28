@@ -59,7 +59,7 @@ fn connect_docker(home: client.Home) needs { std.sys.Host, apple.Sys } fails { c
     if ours { say("Add ${home.programs()} to your PATH to use docker.") }
     // `DOCKER_HOST` wins over any context.
     if std.sys.Env.var_non_empty("DOCKER_HOST") is .Some(other) {
-        if other != address { say("DOCKER_HOST is set to $other, so docker won't use Vial.") }
+        if other != address { say("DOCKER_HOST points elsewhere. Use docker --context vial or unset DOCKER_HOST.") }
     } else if run([docker.clone(), "context", "show"]) != .Some(CONTEXT) {
         say("To use it: docker context use $CONTEXT")
     }
