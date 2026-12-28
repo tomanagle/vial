@@ -11,7 +11,7 @@ lab=$(mktemp -d "$root/build/lab.XXXXXX")
 export HOME=$lab
 d() { docker --context vial "$@"; }
 finish_lab() {
-  local result=$?
+  local result=${1:-$?}
   trap - EXIT
   cd "$root"
   if [ "$result" != 0 ]; then
@@ -31,3 +31,5 @@ start_lab() {
   test "$(d context inspect vial --format '{{.Endpoints.docker.Host}}')" = "unix://$lab/.vial/run/docker.sock"
 }
 start_lab
+# Optional tar produced by docker image save. Test disks stay independent.
+if [ -n "${LAB_IMAGES:-}" ]; then d load -i "$LAB_IMAGES"; fi
