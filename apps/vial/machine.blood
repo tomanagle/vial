@@ -64,9 +64,9 @@ pub enum MachineCommand {
 }
 
 /// Runs `vial machine` with the words after that.
-fn run_machines(home: client.Home, command: MachineCommand) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { client.Problem } {
+fn run_machines(home: client.Home, action: MachineCommand) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { client.Problem } {
     if !home.is_running() { fail problem("Vial isn't running. Start it with: vial start") }
-    match command {
+    match action {
         .Create { image, name, no_mac_files } => create_machine(home, image, name ?? name_after(image), !no_mac_files)?
         .List => list_machines(home)?
         .Shell { name, command } => {
@@ -153,9 +153,9 @@ fn delete_machine(home: client.Home, name: str, yes: bool) needs { std.sys.Host,
     let m = pick_machine(home, name)?
     if !yes {
         if !std.sys.Stdio.is_tty(0) { fail problem("that would delete every file in $name; add --yes if you mean it") }
-        let _ = try std.sys.Stdio.write_out("Delete $name with every file in it? [y/N] ")
+        let _ = std.sys.Stdio.write_out("Delete $name with every file in it? [y/N] ") ?? fail problem("could not display the deletion prompt")
         let typed = std.bytes.Bytes.with_capacity(256)
-        let _ = (try std.sys.Stdio.read_in(mut typed)).ok()
+        let _ = std.sys.Stdio.read_in(mut typed) ?? fail problem("could not read confirmation")
         let answer = http1.lower(std.text.from_utf8_lossy(typed.view_of())).trim()
         if !(answer is "y" | "yes") { return say("It's still there.") }
     }

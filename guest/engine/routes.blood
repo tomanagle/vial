@@ -402,7 +402,7 @@ priv fn Engine.answer_about_images(mut e: Engine, n: u64, r: http1.Request, t: h
             let wanted = try oci.Reference.parse(if tag.is_empty() { t.value("repo") } else { "${t.value("repo")}:$tag" })
             match wanted {
                 .Ok(full) => {
-                    let _ = e.name_image(i, full.full()) ?? fail problem(500, "could not write to the disk")
+                    let _ = e.name_image(i, full.full()) ?? fail problem(500, DISK_FAILED)
                     let id = e.images[i].id.clone()
                     e.event("image", "tag", id, [("name", full.short())])
                 }

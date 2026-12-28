@@ -106,7 +106,7 @@ priv fn Engine.end_pull(mut e: Engine, at: u64, line: str) needs { std.sys.Host,
     let got = try {
         let image = read_result(line)?
         let digest = image.id.clone()
-        let known = e.add_image(image) ?? fail problem(500, "could not write to the disk")
+        let known = e.add_image(image) ?? fail problem(500, DISK_FAILED)
         e.event("image", "pull", name, [("name", name[0..name.rfind(":") ?? name.len()].clone())])
         e.tell_puller(at, "{\"status\":\"Digest: $digest\"}")
         e.tell_puller(at, "{\"status\":\"Status: ${if known { "Image is up to date for" } else { "Downloaded newer image for" }} $name\"}")

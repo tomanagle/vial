@@ -55,8 +55,6 @@ fn Skeleton.is_wanted(s: Skeleton) -> bool { s.file >= 0 }
 /// Whether we have a layer and can make its archive again. We didn't always keep skeletons.
 fn is_whole(diff_id: str) -> bool needs { linux.Sys } { (try linux.look_at(linux.HERE, "${layer_folder(diff_id)}/$ARCHIVE")) is .Ok(_) }
 
-const DISK_FAILED: str = "could not write to the disk. Check free space on the Mac and run docker system df to check space used inside Vial"
-
 /// Adds the next bytes that aren't in a file.
 fn Skeleton.add(mut s: Skeleton, bytes: [u8]) needs { linux.Sys } fails { Problem } {
     if !s.is_wanted() { return }

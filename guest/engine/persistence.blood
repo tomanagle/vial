@@ -1,5 +1,7 @@
 namespace engine
 
+const DISK_FAILED: str = "could not write to the disk. Check free space on the Mac and run docker system df to check space used inside Vial"
+
 // A record is durable once both its contents and its directory entry
 // have reached the disk. Writeback alone can lose the name after a cut.
 fn flush_directory(path: str) needs { linux.Sys } fails { std.os.Errno } {

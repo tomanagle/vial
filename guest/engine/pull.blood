@@ -66,7 +66,7 @@ fn pull_image() needs { linux.Sys, std.sys.Fs } fails { Problem } {
     for l in parts.layers { image.download += l.size }
     // Later, nothing would notice that a layer is only half there.
     let disk = linux.open(DATA, linux.O_DIRECTORY) ?? fail problem(500, "could not open $DATA")
-    linux.Sys.sync_disk(disk) ?? fail problem(500, "could not write to the disk")
+    linux.Sys.sync_disk(disk) ?? fail problem(500, DISK_FAILED)
     tell("done ${std.json.encode(image)}")
 }
 
@@ -83,7 +83,7 @@ fn size_of(layers: Vec<str>) -> u64 needs { std.sys.Fs } {
 fn layer_size(diff_id: str) -> u64 needs { std.sys.Fs } { std.num.parse_u64(std.sys.Fs.read_text("${layer_folder(diff_id)}/size") ?? "") ?? 0 }
 
 fn save_document(digest: str, bytes: std.bytes.Bytes) needs { linux.Sys } fails { Problem } {
-    save("$DOCUMENTS/${hex_of(digest)}", bytes.view_of()) ?? fail problem(500, "could not write to the disk")
+    save("$DOCUMENTS/${hex_of(digest)}", bytes.view_of()) ?? fail problem(500, DISK_FAILED)
 }
 
 /// Whether an earlier one is the same. Images often have the empty layer several times.
