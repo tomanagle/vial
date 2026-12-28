@@ -370,13 +370,18 @@ struct PlatformName { name: str }
 @std.Json(rename_all: "PascalCase")
 struct Component { name: str, version: str, details: Map<str, str> }
 
+/// Docker clients compare this field numerically with old Docker versions.
+/// Use the API version for compatibility, keeping the product version in
+/// the suffix, Engine component and HTTP Server header.
+fn compatible_version() -> str { "${API_VERSION}.0-vial.${VERSION}" }
+
 fn version_facts() -> VersionFacts needs { std.sys.Fs } {
     let details: Map<str, str> = Map.new()
     for (name, value) in [("ApiVersion", API_VERSION), ("MinAPIVersion", OLDEST_VERSION), ("Os", "linux"), ("Arch", "arm64"), ("KernelVersion", kernel_version())] {
         let _ = details.put(name.clone(), value.clone())
     }
     VersionFacts {
-        platform: PlatformName { name: "Vial" }, version: VERSION, api_version: API_VERSION, min_api_version: OLDEST_VERSION, os: "linux", arch: "arm64", kernel_version: kernel_version()
+        platform: PlatformName { name: "Vial" }, version: compatible_version(), api_version: API_VERSION, min_api_version: OLDEST_VERSION, os: "linux", arch: "arm64", kernel_version: kernel_version()
         components: [Component { name: "Engine", version: VERSION, details }]
     }
 }
@@ -499,7 +504,7 @@ fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clo
         driver: "overlayfs", memory_limit: true, swap_limit: true, cpu_cfs_period: true, cpu_cfs_quota: true, cpu_shares: true, cpu_set: true, pids_limit: true
         system_time: time_words(std.sys.Clock.wall().ns), logging_driver: "json-file", cgroup_driver: "cgroupfs", cgroup_version: "2", kernel_version: kernel_version()
         operating_system: "Vial", os_type: "linux", architecture: "aarch64", index_server_address: "https://index.docker.io/v1/", cpus: count_cpus(), memory: memory_size()
-        docker_root_dir: DOCKER_ROOT, name: "vial", labels: [], server_version: VERSION, default_runtime: "runc", security_options: ["name=seccomp,profile=builtin", "name=cgroupns"]
+        docker_root_dir: DOCKER_ROOT, name: "vial", labels: [], server_version: compatible_version(), default_runtime: "runc", security_options: ["name=seccomp,profile=builtin", "name=cgroupns"]
         warnings: []
     }
 }
