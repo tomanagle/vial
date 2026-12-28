@@ -18,7 +18,7 @@ BLOOD_SOURCES := $(shell find pkg apps guest tests -name '*.blood' ! -name '*_te
 LINUX_PROGRAMS := init engine agent runtime minder
 SYSROOT       := build/sysroot/VERSIONS
 
-.PHONY: help all programs setup check test boot-test vm-test container-test docker-test stress-test power-test kernel fex graphics sysroot
+.PHONY: help all programs setup check test verify project-test pressure-test boot-test vm-test container-test docker-test stress-test power-test kernel fex graphics sysroot
 
 help: ## List the targets
 	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -39,6 +39,14 @@ check: ## Typecheck and lint
 
 test: ## Run the unit tests
 	$(BLOOD) test
+
+verify: check test all boot-test vm-test container-test docker-test project-test pressure-test stress-test power-test ## Run all checks on an Apple Silicon Mac
+
+project-test: all ## Verify hot reload, worker builds, database recovery and optional upgrades
+	tests/project.sh
+
+pressure-test: all build/empty.ext4 ## Fill a disposable guest disk and check it after a restart
+	tests/pressure.sh
 
 boot-test: build/probe build/kernel/Image ## Boot the kernel with our init under QEMU
 	tests/boot.sh

@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: local-test-only
+    volumes:
+      - records:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  worker:
+    build: ./worker
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: local-test-only
+    volumes:
+      - output:/output
+
+  web:
+    image: node:22-alpine
+    command: ["node", "--watch", "/src/server.js"]
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["127.0.0.1::8080"]
+    volumes:
+      - ./src:/src:ro
+      - output:/output:ro
+
+volumes:
+  records:
+  output:
