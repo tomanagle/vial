@@ -1,0 +1,1 @@
+let a=[]; for(let i=0;i<2e6;i++) a.push({k:(i*7919)%1000003,s:'x'+i}); a.sort((x,y)=>x.k-y.k); let m=new Map(); for(const x of a) m.set(x.s,x.k); let t=0; for(let i=0;i<3e8;i++) t=(t+i*3)|0; console.log(m.size,t,JSON.stringify(a).length)
