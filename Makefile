@@ -14,7 +14,12 @@ LINUX_TARGET   := aarch64-unknown-linux-musl
 # "-" signs for this Mac only. Releases will need a Developer ID.
 SIGN_ID        ?= -
 
-BLOOD_SOURCES := $(shell find pkg apps guest tests -name '*.blood' ! -name '*_tests.blood') workspace.blood package.lock
+# Regenerate the dependency graph only when a manifest changes.
+.DEFAULT_GOAL := help
+build/blood.mk: tools/blood_deps.py workspace.blood $(wildcard apps/*/package.blood pkg/*/package.blood guest/*/package.blood tests/*/package.blood)
+	@mkdir -p build
+	@python3 $< > $@.new && mv $@.new $@
+include build/blood.mk
 LINUX_PROGRAMS := init engine agent runtime minder
 SYSROOT       := build/sysroot/VERSIONS
 
@@ -108,11 +113,11 @@ upstream-test: all ## Run pinned upstream Compose projects and Laravel Sail
 soak-test: all ## Exercise a project for eight hours and save resource samples
 	bash tests/daily/soak.sh
 
-build/viald: $(BLOOD_SOURCES) apps/viald/viald.entitlements
+build/viald: apps/viald/viald.entitlements
 	$(BLOOD) build viald.main -o $@
 	codesign --force --sign "$(SIGN_ID)" --entitlements apps/viald/viald.entitlements $@
 
-build/fetch build/resolve build/domains build/vial build/desktop build/menubar: build/%: $(BLOOD_SOURCES)
+build/fetch build/resolve build/domains build/vial build/desktop build/menubar: build/%:
 	$(BLOOD) build $*.main -o $@
 
 # Vial as it's installed: programs people type in `bin`, and what those need in the other folders.
@@ -160,7 +165,7 @@ build/Vial.icns: apps/desktop/icon.svg
 	done
 	iconutil --convert icns --output $@ build/Vial.iconset
 
-$(LINUX_PROGRAMS:%=build/%) build/probe: build/%: $(BLOOD_SOURCES) $(SYSROOT)
+$(LINUX_PROGRAMS:%=build/%) build/probe: build/%: $(SYSROOT)
 	BLOOD_MUSL_SYSROOT="$(CURDIR)/build/sysroot" $(BLOOD) build $*.main --target $(LINUX_TARGET) -o $@
 
 # The kernel unpacks this as its first root filesystem.
