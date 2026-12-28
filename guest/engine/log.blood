@@ -75,7 +75,7 @@ priv fn Log.rotate(mut l: Log) needs { linux.Sys } fails { std.os.Errno } {
     if n == 0 { linux.remove_file(linux.HERE, l.path)? }
     while n > 0 {
         let moved = try linux.rename(log_file(l.path, n - 1), log_file(l.path, n))
-        if moved is .Err(e) && e.code != linux.ENOENT { fail e }
+        if moved is .Err(e) { if e.code != linux.ENOENT { fail e } }
         n -= 1
     }
     let _ = linux.Sys.close(l.fd)

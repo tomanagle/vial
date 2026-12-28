@@ -259,7 +259,7 @@ priv fn open_door(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoErro
 
 /// Lets everyone in who waits at a door, if they may.
 priv fn Server.open_up(mut s: Server, d: u64) needs { std.sys.Host, Mac } {
-    let door = s.doors[d].clone()
+    let door = s.doors[d]
     while door.fd != NO_FILE {
         let l = std.os.from_raw(door.fd)
         let got = try std.sys.Net.accept_nonblocking(l)
@@ -361,7 +361,7 @@ priv fn Server.look_at_clock(mut s: Server) needs { std.sys.Host, Mac } fails { 
         match s.visits[i].stage {
             .Greeting => match s.visits[i].published {
                 .Some(p) => {
-                    s.go_to(i, p.target)
+                    s.go_to(i, p.target.clone())
                     s.advance(i)
                 }
                 .None => s.end(i, false)
@@ -451,7 +451,7 @@ priv fn Server.greet(mut s: Server, i: u64) -> bool needs { std.sys.Host, Mac } 
         return true
     }
     if s.visits[i].published is .Some(p) {
-        s.go_to(i, p.target)
+        s.go_to(i, p.target.clone())
         return true
     }
     // There's no certificate for a name that isn't ours.
