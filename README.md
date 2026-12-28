@@ -118,6 +118,7 @@ This prevents accidents, but it doesn't lock an agent in: one that can run comma
 
 | Command | What it does |
 |---|---|
+| `make verify` | Builds Vial and runs the [full test suite](docs/plan.md), including stress and power-loss tests |
 | `make test` | Runs the unit tests |
 | `make check` | Typechecks and lints |
 | `make kernel` | Builds the Linux kernel, which takes a few minutes the first time |
@@ -125,6 +126,8 @@ This prevents accidents, but it doesn't lock an agent in: one that can run comma
 | `make graphics` | Builds virglrenderer and downloads MoltenVK, which let containers use the GPU. It takes about a minute the first time |
 | `make vm-test` | Boots Linux in Vial's own virtual machine and tests its CPUs, disks and sockets |
 | `make docker-test` | Installs Vial into a new home folder and uses it with the `docker` command. It downloads a few small images and BuildKit |
+| `make project-test` | Checks live code edits, worker rebuilds and PostgreSQL recovery in a Compose project |
+| `make pressure-test` | Fills a disposable guest disk and checks files after a restart |
 | `make stress-test` | Uses the VM's memory, disk, shared folders and network all at once for about two minutes, and checks every byte. Its files are on a disk in memory, to spare the Mac's SSD |
 | `make power-test` | Records what's written to the VM's disk while a database, other programs and Vial itself use it, and then checks what a power cut would have left, at 240 moments. It takes about three minutes, and its files are in memory, too |
 | `make container-test` | Runs containers in that machine, compares them with `runc`'s, and tries to break out of them |
