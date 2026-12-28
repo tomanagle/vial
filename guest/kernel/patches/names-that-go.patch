@@ -1,0 +1,129 @@
+Delete files and folders of the Mac without looking at them first.
+
+Someone on the Mac could have changed a folder, so Linux asks what's behind a
+name before it deletes it, unless it asked in the last second. That costs a
+second request, and the answer hardly matters: macOS deletes whatever has the
+name now, and refuses if that's a folder and we want to delete a file, or the
+other way round. With this patch Linux deletes a name that it knows right away
+and only asks if that fails, so the errors are the same as before.
+
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -2030,6 +2030,7 @@
+ 	virtio_fs_start_all_queues(fs);
+ 	/* There's no disk that would have to look for what isn't wanted. */
+ 	sb->s_bdi->ra_pages = SZ_1M / PAGE_SIZE;
++	sb->s_iflags |= SB_I_DELETES_NAMES;
+ 	fuse_send_init(fm);
+ 	mutex_unlock(&virtio_fs_mutex);
+ 	return 0;
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -1721,7 +1721,31 @@
+ 	return dentry;
+ }
+ EXPORT_SYMBOL(lookup_one_qstr_excl);
++
++/*
++ * Returns what we know under a name that's about to be deleted, without asking
++ * the file system whether it's still the same. That's enough if the file system
++ * goes by the name: deleting only works if there's something of the right kind.
++ * If it doesn't work, the caller has to look properly.
++ */
++static struct dentry *name_to_delete(const struct qstr *name,
++				     struct dentry *base, bool dir)
++{
++	struct dentry *dentry;
++
++	/* The owner matters in folders with a sticky bit. */
++	if (!(base->d_sb->s_iflags & SB_I_DELETES_NAMES) ||
++	    (base->d_inode->i_mode & S_ISVTX))
++		return NULL;
+ 
++	dentry = d_lookup(base, name);
++	if (dentry && (d_is_negative(dentry) || d_is_dir(dentry) != dir)) {
++		dput(dentry);
++		dentry = NULL;
++	}
++	return dentry;
++}
++
+ /**
+  * lookup_fast - do fast lockless (but racy) lookup of a dentry
+  * @nd: current nameidata
+@@ -4574,6 +4598,7 @@
+ 	struct qstr last;
+ 	int type;
+ 	unsigned int lookup_flags = 0;
++	bool known = true;
+ retry:
+ 	error = filename_parentat(dfd, name, lookup_flags, &path, &last, &type);
+ 	if (error)
+@@ -4595,8 +4620,13 @@
+ 	if (error)
+ 		goto exit2;
+ 
++again:
+ 	inode_lock_nested(path.dentry->d_inode, I_MUTEX_PARENT);
+-	dentry = lookup_one_qstr_excl(&last, path.dentry, lookup_flags);
++	dentry = known ? name_to_delete(&last, path.dentry, true) : NULL;
++	if (!dentry) {
++		known = false;
++		dentry = lookup_one_qstr_excl(&last, path.dentry, lookup_flags);
++	}
+ 	error = PTR_ERR(dentry);
+ 	if (IS_ERR(dentry))
+ 		goto exit3;
+@@ -4608,6 +4638,10 @@
+ 	dput(dentry);
+ exit3:
+ 	inode_unlock(path.dentry->d_inode);
++	if (error && known) {
++		known = false;
++		goto again;
++	}
+ 	mnt_drop_write(path.mnt);
+ exit2:
+ 	path_put(&path);
+@@ -4711,6 +4745,7 @@
+ 	struct inode *inode = NULL;
+ 	struct inode *delegated_inode = NULL;
+ 	unsigned int lookup_flags = 0;
++	bool known = true;
+ retry:
+ 	error = filename_parentat(dfd, name, lookup_flags, &path, &last, &type);
+ 	if (error)
+@@ -4725,7 +4760,11 @@
+ 		goto exit2;
+ retry_deleg:
+ 	inode_lock_nested(path.dentry->d_inode, I_MUTEX_PARENT);
+-	dentry = lookup_one_qstr_excl(&last, path.dentry, lookup_flags);
++	dentry = known ? name_to_delete(&last, path.dentry, false) : NULL;
++	if (!dentry) {
++		known = false;
++		dentry = lookup_one_qstr_excl(&last, path.dentry, lookup_flags);
++	}
+ 	error = PTR_ERR(dentry);
+ 	if (!IS_ERR(dentry)) {
+ 
+@@ -4751,6 +4790,10 @@
+ 		if (!error)
+ 			goto retry_deleg;
+ 	}
++	if (error && known) {
++		known = false;
++		goto retry_deleg;
++	}
+ 	mnt_drop_write(path.mnt);
+ exit2:
+ 	path_put(&path);
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -1497,6 +1497,7 @@
+ #define SB_I_ALLOW_HSM	0x00004000	/* Allow HSM events on this superblock */
+ #define SB_I_NO_DATA_INTEGRITY	0x00008000 /* fs cannot guarantee data persistence on sync */
+ #define SB_I_MULTIROOT	0x00010000	/* Multiple roots to the dentry tree */
++#define SB_I_DELETES_NAMES 0x00020000	/* Deletes a name, whatever it stands for */
+ 
+ /* Possible states of 'frozen' field */
+ enum {

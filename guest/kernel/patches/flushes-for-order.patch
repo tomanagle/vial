@@ -1,0 +1,59 @@
+Tell viald which flushes of a disk only have to keep the order.
+
+When ext4 saves its journal, the block layer flushes twice: before the last
+block, so that nothing of the journal can come after it, and once more to be
+sure that the block is there. Only the second one has to wait until the drive
+has everything for good, which takes it 3 ms.
+
+Each flush serves everybody who waits for one. It's only for the order if all
+of them go on to write something and then flush again.
+
+--- a/block/blk-flush.c
++++ b/block/blk-flush.c
+@@ -265,6 +265,22 @@
+ 	return rq->end_io == flush_end_io;
+ }
+ 
++/*
++ * Whether all that wait for this flush will wait for another one after their
++ * data. Then this one only has to keep what was written before in front of the
++ * data, and the next one makes sure that everything is there.
++ */
++static bool blk_flush_is_for_order(struct list_head *pending)
++{
++	struct request *rq;
++
++	list_for_each_entry(rq, pending, queuelist)
++		if (blk_flush_cur_seq(rq) != REQ_FSEQ_PREFLUSH ||
++		    (rq->flush.seq & REQ_FSEQ_POSTFLUSH))
++			return false;
++	return true;
++}
++
+ /**
+  * blk_kick_flush - consider issuing flush request
+  * @q: request_queue being kicked
+@@ -321,7 +337,10 @@
+ 		flush_rq->internal_tag = first_rq->internal_tag;
+ 
+ 	flush_rq->cmd_flags = REQ_OP_FLUSH | REQ_PREFLUSH;
+-	flush_rq->cmd_flags |= (flags & REQ_DRV) | (flags & REQ_FAILFAST_MASK);
++	flush_rq->cmd_flags |= flags & REQ_FAILFAST_MASK;
++	/* Only for virtio_blk. No other driver in this kernel looks at it. */
++	if (blk_flush_is_for_order(pending))
++		flush_rq->cmd_flags |= REQ_DRV;
+ 	flush_rq->rq_flags |= RQF_FLUSH_SEQ;
+ 	flush_rq->end_io = flush_end_io;
+ 	/*
+--- a/drivers/block/virtio_blk.c
++++ b/drivers/block/virtio_blk.c
+@@ -261,6 +261,9 @@
+ 		break;
+ 	case REQ_OP_FLUSH:
+ 		type = VIRTIO_BLK_T_FLUSH;
++		/* viald only has to keep the order. Others don't look here. */
++		if (req->cmd_flags & REQ_DRV)
++			sector = 1;
+ 		break;
+ 	case REQ_OP_DISCARD:
+ 		type = VIRTIO_BLK_T_DISCARD;

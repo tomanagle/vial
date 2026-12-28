@@ -1,0 +1,43 @@
+Tell the other side of a vsock connection sooner that there is room again.
+
+The reader only said so once less than 64 KB of its buffer were left from the
+view of the sender. With the 2 MB that agent asks for, viald sent all of them,
+ran out, and had nothing to do until the message arrived.
+
+--- a/net/vmw_vsock/virtio_transport_common.c
++++ b/net/vmw_vsock/virtio_transport_common.c
+@@ -766,6 +766,7 @@
+ 	int err = -EFAULT;
+ 	size_t total = 0;
+ 	u32 free_space;
++	u32 buf_alloc;
+ 
+ 	spin_lock_bh(&vvs->rx_lock);
+ 
+@@ -810,7 +811,8 @@
+ 	}
+ 
+ 	fwd_cnt_delta = vvs->fwd_cnt - vvs->last_fwd_cnt;
+-	free_space = vvs->buf_alloc - fwd_cnt_delta;
++	buf_alloc = vvs->buf_alloc;
++	free_space = buf_alloc - fwd_cnt_delta;
+ 	low_rx_bytes = (vvs->rx_bytes <
+ 			sock_rcvlowat(sk_vsock(vsk), 0, INT_MAX));
+ 
+@@ -824,9 +826,15 @@
+ 	 * messages, we set the limit to a high value. TODO: experiment
+ 	 * with different values. Also send credit update message when
+ 	 * number of bytes in rx queue is not enough to wake up reader.
++	 *
++	 * With a large buffer, waiting for the last 64 KB leaves the sender
++	 * without any space until the message gets there. So also send one
++	 * whenever a quarter of the buffer became free.
+ 	 */
+ 	if (fwd_cnt_delta &&
+-	    (free_space < VIRTIO_VSOCK_MAX_PKT_BUF_SIZE || low_rx_bytes))
++	    (free_space < VIRTIO_VSOCK_MAX_PKT_BUF_SIZE || low_rx_bytes ||
++	     fwd_cnt_delta >= max(buf_alloc / 4,
++				  VIRTIO_VSOCK_MAX_PKT_BUF_SIZE)))
+ 		virtio_transport_send_credit_update(vsk);
+ 
+ 	return total;

@@ -1,0 +1,68 @@
+Linux tells the host about free memory in passes, each with up to a sixteenth
+of it, so that no pass holds the lock of the free lists for long. It waits for
+two seconds before each, although it knows after a pass whether something is
+left. Then it takes 12 seconds until the Mac has 2 GB back.
+
+Once hardly anything was allocated between two passes, the next ones come after
+0.1 seconds each. As long as programs take and free much memory, it stays at two
+seconds: whatever they need again would have to come from the Mac again, which
+made some of them 12% slower.
+
+--- a/mm/page_reporting.c
++++ b/mm/page_reporting.c
+@@ -7,6 +7,8 @@
+ #include <linux/module.h>
+ #include <linux/delay.h>
+ #include <linux/scatterlist.h>
++#include <linux/sizes.h>
++#include <linux/vmstat.h>
+ 
+ #include "page_reporting.h"
+ #include "internal.h"
+@@ -48,6 +50,9 @@
+ EXPORT_SYMBOL_GPL(page_reporting_order);
+ 
+ #define PAGE_REPORTING_DELAY	(2 * HZ)
++#define PAGE_REPORTING_NEXT	(HZ / 10)
++/* Programs are busy with memory if they took more than this between two passes. */
++#define PAGE_REPORTING_BUSY	(SZ_64M >> PAGE_SHIFT)
+ static struct page_reporting_dev_info __rcu *pr_dev_info __read_mostly;
+ static DEFINE_MUTEX(page_reporting_mutex);
+ 
+@@ -334,12 +339,27 @@
+ 	return err;
+ }
+ 
++/* Whether hardly any memory was allocated since the last call. Only the work calls it. */
++static bool page_reporting_is_quiet(void)
++{
++	static unsigned long events[NR_VM_EVENT_ITEMS], last;
++	unsigned long now = 0, before = last;
++	int zone;
++
++	all_vm_events(events);
++	for (zone = 0; zone < MAX_NR_ZONES; zone++)
++		now += events[PGALLOC_NORMAL - ZONE_NORMAL + zone];
++	last = now;
++	return now - before < PAGE_REPORTING_BUSY;
++}
++
+ static void page_reporting_process(struct work_struct *work)
+ {
+ 	struct delayed_work *d_work = to_delayed_work(work);
+ 	struct page_reporting_dev_info *prdev =
+ 		container_of(d_work, struct page_reporting_dev_info, work);
+ 	int err = 0, state = PAGE_REPORTING_ACTIVE;
++	bool quiet = page_reporting_is_quiet();
+ 	struct scatterlist *sgl;
+ 	struct zone *zone;
+ 
+@@ -374,7 +394,7 @@
+ 	state = atomic_cmpxchg(&prdev->state, state, PAGE_REPORTING_IDLE);
+ 	if (state == PAGE_REPORTING_REQUESTED)
+ 		queue_delayed_work(system_freezable_wq, &prdev->work,
+-				   PAGE_REPORTING_DELAY);
++				   quiet ? PAGE_REPORTING_NEXT : PAGE_REPORTING_DELAY);
+ }
+ 
+ DEFINE_STATIC_KEY_FALSE(page_reporting_enabled);

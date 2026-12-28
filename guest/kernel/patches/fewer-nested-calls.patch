@@ -1,0 +1,22 @@
+Let the compiler turn calls at the end of functions into jumps.
+
+Apple's CPUs remember about 58 nested calls. With one more, they mispredict
+every return on the way back: 60 nested calls take 274 ns, and 56 take 26.
+Sending a message through TCP comes that far, because the network code hands a
+packet from one small function to the next. With this patch those don't stay
+on the stack, and a message takes 810 ns instead of 1,210.
+
+The flag is there to have every function in stack traces. Other architectures
+that don't use frame pointers never had it.
+
+--- a/Makefile
++++ b/Makefile
+@@ -909,7 +909,7 @@
+ KBUILD_CFLAGS += $(stackp-flags-y)
+ 
+ ifdef CONFIG_FRAME_POINTER
+-KBUILD_CFLAGS	+= -fno-omit-frame-pointer -fno-optimize-sibling-calls
++KBUILD_CFLAGS	+= -fno-omit-frame-pointer
+ KBUILD_RUSTFLAGS += -Cforce-frame-pointers=y
+ # Work around rustc bug on compilers without
+ # https://github.com/rust-lang/rust/pull/156980.

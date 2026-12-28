@@ -1,0 +1,305 @@
+Keep translations of Intel programs for their next start.
+
+FEX translates each piece of a program when the program gets there, at every start
+again. Vial's agent makes the translations of what is started often once, and this
+hands them to FEX, wherever it runs. Containers can't see the folder that they are in,
+or change them. FEX also says what was missing.
+
+This could be done without Linux by mounting that folder into each container, but then
+every program there would find it.
+
+--- a/include/linux/kept_translations.h
++++ b/include/linux/kept_translations.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_KEPT_TRANSLATIONS_H
++#define _LINUX_KEPT_TRANSLATIONS_H
++
++/* PR_VIAL_TRANSLATIONS */
++int kept_translations(unsigned long what, unsigned long arg, unsigned long size, unsigned long ms);
++
++#endif
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -395,4 +395,14 @@
+ # define PR_SET_MEM_MODEL_DEFAULT	0
+ # define PR_SET_MEM_MODEL_TSO		1
+ 
++/*
++ * What FEX translated of programs for Intel CPUs, which Vial keeps for their next start.
++ * See kernel/kept_translations.c.
++ */
++#define PR_VIAL_TRANSLATIONS		0x56414c54
++# define PR_VIAL_TRANSLATIONS_OPEN	1	/* a program's file; returns one to read */
++# define PR_VIAL_TRANSLATIONS_WANT	2	/* addresses that had none, and their count */
++# define PR_VIAL_TRANSLATIONS_KEEP	3	/* the folder, or -1 to let go of it */
++# define PR_VIAL_TRANSLATIONS_NEXT	4	/* waits for what is wanted: a buffer, its size, and for how many ms */
++
+ #endif /* _LINUX_PRCTL_H */
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -45,6 +45,7 @@
+ KMSAN_SANITIZE_kcov.o := n
+ CFLAGS_kcov.o := $(call cc-option, -fno-conserve-stack) -fno-stack-protector
+ 
++obj-y += kept_translations.o
+ obj-y += sched/
+ obj-y += locking/
+ obj-y += power/
+--- a/kernel/kept_translations.c
++++ b/kernel/kept_translations.c
+@@ -0,0 +1,234 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * FEX runs programs for Intel CPUs by translating them. Vial's agent keeps translations
++ * in a folder on the disk that also has the files of all containers. For a program's file
++ * on that disk, FEX gets the translations here, wherever it runs, and says what they lack.
++ *
++ * To a container, the folder doesn't exist, and nothing in it can be changed through what
++ * this gives out. What programs say is only a hint: the agent makes translations from the
++ * program's file alone, and FEX compares it with the memory before it uses one.
++ */
++#include <linux/capability.h>
++#include <linux/cleanup.h>
++#include <linux/dcache.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/jiffies.h>
++#include <linux/kept_translations.h>
++#include <linux/kfifo.h>
++#include <linux/mm.h>
++#include <linux/mount.h>
++#include <linux/prctl.h>
++#include <linux/rwsem.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#define MOST_ADDRESSES	128
++
++/* What the agent gets: places in a file, as offsets from its start */
++struct wanted {
++	u64 inode;
++	s64 modified;	/* in ns */
++	u32 generation;
++	u32 count;
++	u32 offsets[MOST_ADDRESSES];
++};
++
++/* The folder with the translations, as a mount that is read-only and that nobody else has */
++static struct vfsmount *folder;
++static DECLARE_RWSEM(folder_lock);
++
++/* If the agent is too slow, news gets lost. The next start of the program has the same. */
++static DEFINE_KFIFO(news, u32, 16384);
++static DEFINE_SPINLOCK(news_lock);
++static DECLARE_WAIT_QUEUE_HEAD(news_wait);
++
++static int keep(int fd)
++{
++	struct vfsmount *new = NULL;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (fd >= 0) {
++		CLASS(fd_raw, given)(fd);
++
++		if (fd_empty(given))
++			return -EBADF;
++		if (!d_is_dir(fd_file(given)->f_path.dentry))
++			return -ENOTDIR;
++		new = clone_private_mount(&fd_file(given)->f_path);
++		if (IS_ERR(new))
++			return PTR_ERR(new);
++		new->mnt_flags |= MNT_READONLY | MNT_NOATIME | MNT_NOEXEC | MNT_NODEV | MNT_NOSUID;
++	}
++	down_write(&folder_lock);
++	swap(folder, new);
++	up_write(&folder_lock);
++	if (new)
++		kern_unmount(new);
++	return 0;
++}
++
++static bool can_be_kept(const struct inode *inode)
++{
++	lockdep_assert_held(&folder_lock);
++	return folder && S_ISREG(inode->i_mode) && inode->i_sb == folder->mnt_sb;
++}
++
++/* Returns -ENOENT if there are none so far, and -EOPNOTSUPP if there never will be */
++static int open_translations(int fd)
++{
++	struct dentry *dentry, *real;
++	const struct inode *inode;
++	struct file *file;
++	char name[64];
++	CLASS(fd, program)(fd);
++
++	if (fd_empty(program))
++		return -EBADF;
++	real = fd_file(program)->f_path.dentry;
++	if (!d_is_reg(real))
++		return -EOPNOTSUPP;
++	do {
++		dentry = real;
++		real = d_real(dentry, D_REAL_DATA);
++		if (IS_ERR_OR_NULL(real))
++			return -EOPNOTSUPP;
++	} while (real != dentry);
++	inode = d_inode(real);
++
++	guard(rwsem_read)(&folder_lock);
++	if (!can_be_kept(inode))
++		return -EOPNOTSUPP;
++	snprintf(name, sizeof(name), "%llu-%u-%lld", (u64)inode->i_ino, inode->i_generation,
++		 timespec64_to_ns(&(struct timespec64){ inode_get_mtime_sec(inode), inode_get_mtime_nsec(inode) }));
++
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0)
++		return fd;
++	file = file_open_root_mnt(folder, name, O_RDONLY | O_NOFOLLOW, 0);
++	if (IS_ERR(file)) {
++		put_unused_fd(fd);
++		return PTR_ERR(file);
++	}
++	fd_install(fd, file);
++	return fd;
++}
++
++static void tell(const struct wanted *what)
++{
++	const unsigned int words = offsetof(struct wanted, offsets[what->count]) / sizeof(u32);
++
++	spin_lock(&news_lock);
++	if (kfifo_avail(&news) >= words)
++		kfifo_in(&news, (const u32 *)what, words);
++	spin_unlock(&news_lock);
++}
++
++static int want(const u64 __user *from, unsigned long count)
++{
++	struct places {
++		u64 addresses[MOST_ADDRESSES];
++		const struct inode *files[MOST_ADDRESSES];
++		u32 offsets[MOST_ADDRESSES];
++		struct wanted out;
++	} *p __free(kfree) = NULL;
++	struct mm_struct *mm = current->mm;
++	unsigned long i, j;
++
++	if (count > MOST_ADDRESSES)
++		return -EINVAL;
++	p = kmalloc(sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	if (copy_from_user(p->addresses, from, count * sizeof(*from)))
++		return -EFAULT;
++
++	guard(rwsem_read)(&folder_lock);
++	/* This also keeps the files */
++	if (mmap_read_lock_killable(mm))
++		return -EINTR;
++	for (i = 0; i < count; i++) {
++		const struct vm_area_struct *vma = vma_lookup(mm, p->addresses[i]);
++		u64 offset;
++
++		p->files[i] = NULL;
++		if (!vma || !vma->vm_file || !can_be_kept(file_inode(vma->vm_file)))
++			continue;
++		offset = p->addresses[i] - vma->vm_start + ((u64)vma->vm_pgoff << PAGE_SHIFT);
++		if (offset > U32_MAX)
++			continue;
++		p->files[i] = file_inode(vma->vm_file);
++		p->offsets[i] = offset;
++	}
++	for (i = 0; i < count; i++) {
++		const struct inode *file = p->files[i];
++
++		if (!file)
++			continue;
++		p->out = (struct wanted) {
++			.inode = file->i_ino,
++			.generation = file->i_generation,
++			.modified = timespec64_to_ns(&(struct timespec64){ inode_get_mtime_sec(file), inode_get_mtime_nsec(file) }),
++		};
++		for (j = i; j < count; j++) {
++			if (p->files[j] == file) {
++				p->out.offsets[p->out.count++] = p->offsets[j];
++				p->files[j] = NULL;
++			}
++		}
++		tell(&p->out);
++	}
++	mmap_read_unlock(mm);
++	wake_up_interruptible(&news_wait);
++	return 0;
++}
++
++/* Waits for the next `struct wanted`, and returns its size. After `ms` it gives up and returns 0. */
++static int next(void __user *to, unsigned long size, unsigned long ms)
++{
++	long left = ms >= INT_MAX ? MAX_SCHEDULE_TIMEOUT : msecs_to_jiffies(ms);
++	struct wanted *out __free(kfree) = NULL;
++	unsigned int bytes;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (size < sizeof(*out))
++		return -EINVAL;
++	out = kmalloc(sizeof(*out), GFP_KERNEL);
++	if (!out)
++		return -ENOMEM;
++	for (;;) {
++		left = wait_event_interruptible_timeout(news_wait, !kfifo_is_empty(&news), left);
++		if (left <= 0)
++			return left ? -EINTR : 0;
++		guard(spinlock)(&news_lock);
++		/* Another one can have been faster */
++		if (!kfifo_out(&news, (u32 *)out, offsetof(struct wanted, offsets) / sizeof(u32)))
++			continue;
++		if (kfifo_out(&news, out->offsets, out->count) != out->count)
++			WARN_ON_ONCE(1);
++		break;
++	}
++	bytes = offsetof(struct wanted, offsets[out->count]);
++	return copy_to_user(to, out, bytes) ? -EFAULT : bytes;
++}
++
++int kept_translations(unsigned long what, unsigned long arg, unsigned long size, unsigned long ms)
++{
++	if (ms && what != PR_VIAL_TRANSLATIONS_NEXT)
++		return -EINVAL;
++	switch (what) {
++	case PR_VIAL_TRANSLATIONS_OPEN:
++		return size ? -EINVAL : open_translations(arg);
++	case PR_VIAL_TRANSLATIONS_WANT:
++		return want((const u64 __user *)arg, size);
++	case PR_VIAL_TRANSLATIONS_KEEP:
++		return size ? -EINVAL : keep(arg);
++	case PR_VIAL_TRANSLATIONS_NEXT:
++		return next((void __user *)arg, size, ms);
++	}
++	return -EINVAL;
++}
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -44,6 +44,7 @@
+ #include <linux/syscore_ops.h>
+ #include <linux/version.h>
+ #include <linux/ctype.h>
++#include <linux/kept_translations.h>
+ #include <linux/syscall_user_dispatch.h>
+ 
+ #include <linux/compat.h>
+@@ -2857,6 +2858,9 @@
+ 		error = arm64_set_mem_model(arg2);
+ 		break;
+ #endif
++	case PR_VIAL_TRANSLATIONS:
++		error = kept_translations(arg2, arg3, arg4, arg5);
++		break;
+ 	case PR_RISCV_SET_ICACHE_FLUSH_CTX:
+ 		error = RISCV_SET_ICACHE_FLUSH_CTX(arg2, arg3);
+ 		break;

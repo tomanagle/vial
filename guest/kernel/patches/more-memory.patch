@@ -1,0 +1,634 @@
+Start with little memory, and take more when it's needed.
+
+Linux keeps 64 bytes about each 4 KB of memory, used or not: 128 MB for a VM
+which can have 8 GB. With this patch, a VM starts with a part of its memory,
+and gets the rest in blocks of 128 MB when little is free. The page allocator
+asks for more before it takes memory from caches, and before it ends programs.
+Blocks which nothing uses go away again. See mm/more_memory.c.
+
+Programs see all of the memory from the start. Linux's own limits which depend
+on the size of memory are also for all of it.
+
+--- a/include/linux/more_memory.h
++++ b/include/linux/more_memory.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_MORE_MEMORY_H
++#define _LINUX_MORE_MEMORY_H
++
++#include <linux/types.h>
++
++/* How many pages Linux can still get. */
++unsigned long more_memory_pages(void);
++/* How many pages should be free as long as there's more. */
++unsigned long more_memory_reserve(unsigned long managed);
++/* Asks for more, and returns whether that helps. It never sleeps. */
++bool more_memory_ask(void);
++/*
++ * The same, but waits until there is more. Returns false if there was none in time. The first is for before
++ * Linux takes memory from others, and the second for before it ends a program.
++ */
++bool more_memory_wait(void);
++bool more_memory_wait_long(void);
++/* For who needs many pages in a row. It also adds memory when enough is free, but in small pieces. */
++bool more_memory_wait_piece(void);
++void __init more_memory_init(void);
++
++#endif
+--- a/include/linux/page_reporting.h
++++ b/include/linux/page_reporting.h
+@@ -25,5 +25,6 @@ void page_reporting_unregister(struct page_reporting_d
+ 
+ /* Tear-down and bring-up for page reporting devices */
+ void page_reporting_unregister(struct page_reporting_dev_info *prdev);
++void page_reporting_report_range(unsigned long pfn, unsigned long nr_pages);
+ int page_reporting_register(struct page_reporting_dev_info *prdev);
+ #endif /*_LINUX_PAGE_REPORTING_H */
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -43,6 +43,7 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/fs.h>
+ #include <linux/mm.h>
++#include <linux/more_memory.h>
+ #include <linux/mm_inline.h>
+ #include <linux/memblock.h>
+ #include <linux/nsproxy.h>
+@@ -750,7 +751,7 @@ static void __init set_max_threads(unsigned int max_th
+ static void __init set_max_threads(unsigned int max_threads_suggested)
+ {
+ 	u64 threads;
+-	unsigned long nr_pages = memblock_estimated_nr_free_pages();
++	unsigned long nr_pages = memblock_estimated_nr_free_pages() + more_memory_pages();
+ 
+ 	/*
+ 	 * The number of threads shall be limited such that the thread
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -140,6 +140,7 @@ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
+ obj-$(CONFIG_MAPPING_DIRTY_HELPERS) += mapping_dirty_helpers.o
+ obj-$(CONFIG_PTDUMP) += ptdump.o
+ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
++obj-$(CONFIG_MEMORY_HOTREMOVE) += more_memory.o
+ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+--- a/mm/memory_hotplug.c
++++ b/mm/memory_hotplug.c
+@@ -1908,7 +1908,9 @@ put_folio:
+ 			(unsigned long)&mtc, MIGRATE_SYNC, MR_MEMORY_HOTPLUG, NULL);
+ 		if (ret) {
+ 			list_for_each_entry(folio, &source, lru) {
+-				if (__ratelimit(&migrate_rs)) {
++				/* mm/more_memory.c just tries another block. */
++				if (!(current->flags & PF_KTHREAD) &&
++				    __ratelimit(&migrate_rs)) {
+ 					pr_warn("migrating pfn %lx failed ret:%d\n",
+ 						folio_pfn(folio), ret);
+ 					dump_page(&folio->page,
+--- a/mm/mm_init.c
++++ b/mm/mm_init.c
+@@ -15,6 +15,7 @@
+ #include <linux/sched.h>
+ #include <linux/mman.h>
+ #include <linux/memblock.h>
++#include <linux/more_memory.h>
+ #include <linux/page-isolation.h>
+ #include <linux/padata.h>
+ #include <linux/nmi.h>
+@@ -2684,7 +2685,7 @@ static void __init mem_init_print_info(void)
+ 		K(nr_free_pages()), K(physpages),
+ 		codesize / SZ_1K, datasize / SZ_1K, rosize / SZ_1K,
+ 		(init_data_size + init_code_size) / SZ_1K, bss_size / SZ_1K,
+-		K(physpages - totalram_pages() - totalcma_pages),
++		K(physpages + more_memory_pages() - totalram_pages() - totalcma_pages),
+ 		K(totalcma_pages)
+ #ifdef	CONFIG_HIGHMEM
+ 		, K(totalhigh_pages())
+@@ -2732,6 +2733,7 @@ void __init mm_core_init(void)
+ 
+ 	memblock_free_all();
+ 	mem_init();
++	more_memory_init();
+ 	kmem_cache_init();
+ 	/*
+ 	 * page_owner must be initialized after buddy is ready, and also after
+--- a/mm/more_memory.c
++++ b/mm/more_memory.c
+@@ -0,0 +1,321 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Memory that a virtual machine can have, but that Linux only takes when it needs it.
++ *
++ * Linux keeps 64 bytes about each 4 KB of its memory, whether or not anything uses it. For a machine that
++ * can have 8 GB that's 128 MB, and the host can't use them for anything else. So the machine starts with
++ * little, and the rest is on the kernel's command line:
++ *
++ *	more_memory=SIZE@START
++ *
++ * A thread adds a block when little is free, and takes blocks away again that nothing uses. What Linux keeps
++ * about a block is in the block itself. Programs see all of the memory from the start, in /proc/meminfo and
++ * everywhere else, because many choose how much to use by it.
++ */
++#define pr_fmt(fmt) "more memory: " fmt
++
++#include <linux/bitmap.h>
++#include <linux/freezer.h>
++#include <linux/init.h>
++#include <linux/kthread.h>
++#include <linux/memblock.h>
++#include <linux/memory.h>
++#include <linux/memory_hotplug.h>
++#include <linux/mm.h>
++#include <linux/moduleparam.h>
++#include <linux/page-isolation.h>
++#include <linux/more_memory.h>
++#include <linux/page_reporting.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/timer.h>
++#include <linux/wait.h>
++#include "internal.h"
++
++#define BLOCK_SIZE_BYTES	MIN_MEMORY_BLOCK_SIZE
++#define BLOCK_PAGES		(BLOCK_SIZE_BYTES >> PAGE_SHIFT)
++/* Those that aren't taken by what Linux keeps about the block. */
++#define USABLE_PAGES		(BLOCK_PAGES - (BLOCK_PAGES * sizeof(struct page) >> PAGE_SHIFT))
++#define BLOCKS_MAX		4096
++
++static u64 start;
++static unsigned long blocks;
++static DECLARE_BITMAP(present, BLOCKS_MAX);
++static atomic_long_t left = ATOMIC_LONG_INIT(0);
++
++static struct task_struct *thread;
++static DECLARE_WAIT_QUEUE_HEAD(asked_wait);
++static DECLARE_WAIT_QUEUE_HEAD(added_wait);
++static bool asked;
++/* How many blocks were ever added. */
++static unsigned long added;
++/* After a failure, nobody asks for more until then. */
++static unsigned long pause_until;
++
++/* Seconds between looking for blocks that nothing uses. */
++static unsigned int look_every = 10;
++module_param(look_every, uint, 0644);
++
++static int __init read_more_memory(char *words)
++{
++	u64 size = memparse(words, &words);
++
++	if (*words != '@')
++		return -EINVAL;
++	start = memparse(words + 1, NULL);
++	if (!IS_ALIGNED(start, BLOCK_SIZE_BYTES))
++		return -EINVAL;
++	blocks = min_t(u64, size / BLOCK_SIZE_BYTES, BLOCKS_MAX);
++	return 0;
++}
++early_param("more_memory", read_more_memory);
++
++/* Once Linux knows the memory that it starts with. */
++void __init more_memory_init(void)
++{
++	if (blocks && start < memblock_end_of_DRAM()) {
++		pr_err("it starts where there's memory already\n");
++		blocks = 0;
++	}
++	atomic_long_set(&left, blocks * USABLE_PAGES);
++	totalram_pages_add(blocks * USABLE_PAGES);
++}
++
++unsigned long more_memory_pages(void)
++{
++	return atomic_long_read(&left);
++}
++
++unsigned long more_memory_reserve(unsigned long managed)
++{
++	if (!more_memory_pages())
++		return 0;
++	return clamp(managed / 16, BLOCK_PAGES, 4 * BLOCK_PAGES);
++}
++
++static unsigned long high_mark(void)
++{
++	return high_wmark_pages(&NODE_DATA(0)->node_zones[ZONE_NORMAL]);
++}
++
++static bool ask(void)
++{
++	if (!more_memory_pages() || !thread || time_before(jiffies, READ_ONCE(pause_until)))
++		return false;
++	if (!READ_ONCE(asked)) {
++		WRITE_ONCE(asked, true);
++		wake_up_interruptible(&asked_wait);
++	}
++	return true;
++}
++
++bool more_memory_ask(void)
++{
++	return global_zone_page_state(NR_FREE_PAGES) <= high_mark() && ask();
++}
++
++/* Whoever adds memory may need a lock that the caller has, so this doesn't wait for long. */
++bool more_memory_wait(void)
++{
++	unsigned long seen = READ_ONCE(added);
++
++	if (current == thread || !more_memory_ask())
++		return false;
++	return wait_event_timeout(added_wait, READ_ONCE(added) != seen, HZ / 50) != 0;
++}
++
++bool more_memory_wait_piece(void)
++{
++	unsigned long seen = READ_ONCE(added);
++
++	if (current == thread || !ask())
++		return false;
++	return wait_event_timeout(added_wait, READ_ONCE(added) != seen, HZ / 50) != 0;
++}
++
++/* Ending a program while there's still memory to get would be wrong, so this doesn't give up easily. */
++bool more_memory_wait_long(void)
++{
++	unsigned long seen = READ_ONCE(added), until = jiffies + 10 * HZ;
++
++	if (current == thread)
++		return false;
++	while (more_memory_pages() && time_before(jiffies, until)) {
++		more_memory_ask();
++		if (wait_event_timeout(added_wait, READ_ONCE(added) != seen, HZ / 50))
++			return true;
++		/* Others may have given some back. */
++		if (global_zone_page_state(NR_FREE_PAGES) > high_mark())
++			return true;
++	}
++	return false;
++}
++
++static u64 block_start(unsigned long n)
++{
++	return start + (u64)n * BLOCK_SIZE_BYTES;
++}
++
++static bool add_block(void)
++{
++	unsigned long n = find_first_zero_bit(present, blocks);
++	int err;
++
++	if (n >= blocks)
++		return false;
++	err = add_memory_driver_managed(0, block_start(n), BLOCK_SIZE_BYTES, "System RAM (more)",
++					MHP_MERGE_RESOURCE | MHP_MEMMAP_ON_MEMORY);
++	if (err) {
++		pr_warn_ratelimited("can't add a block: error %d\n", err);
++		return false;
++	}
++	set_bit(n, present);
++	totalram_pages_add(-(long)USABLE_PAGES);
++	atomic_long_sub(USABLE_PAGES, &left);
++	if (!more_memory_pages())
++		/* From now on, only as much needs to be free as in any other machine. */
++		setup_per_zone_wmarks();
++	WRITE_ONCE(added, added + 1);
++	wake_up_all(&added_wait);
++	return true;
++}
++
++/*
++ * Whether at most `most` pages of a block are in use, and with `closely`, whether all of those can move
++ * elsewhere. It looks without a lock, so it can be wrong. Offlining the block finds that out.
++ */
++static bool can_do_without(unsigned long n, unsigned long most, bool closely)
++{
++	unsigned long pfn = PHYS_PFN(block_start(n)), end = pfn + BLOCK_PAGES, used = 0;
++	struct zone *zone = page_zone(pfn_to_page(end - 1));
++
++	pfn += BLOCK_PAGES - USABLE_PAGES;
++	while (pfn < end) {
++		struct page *page = pfn_to_page(pfn);
++		unsigned long step = 1;
++
++		if (PageBuddy(page)) {
++			unsigned int order = buddy_order_unsafe(page);
++
++			if (order <= MAX_PAGE_ORDER)
++				step = 1UL << order;
++		} else {
++			if (closely && page_is_unmovable(zone, page, PB_ISOLATE_MODE_MEM_OFFLINE, &step))
++				return false;
++			used += step;
++			if (used > most)
++				return false;
++		}
++		pfn += step;
++		cond_resched();
++	}
++	return true;
++}
++
++static void stop_waiting(struct timer_list *unused)
++{
++	send_sig(SIGINT, thread, 1);
++}
++static DEFINE_TIMER(patience, stop_waiting);
++
++static bool remove_block(unsigned long n)
++{
++	int err;
++
++	/* It can wait for a page for as long as something holds on to it, unless there's a signal. */
++	mod_timer(&patience, jiffies + HZ / 10);
++	err = offline_and_remove_memory(block_start(n), BLOCK_SIZE_BYTES);
++	timer_delete_sync(&patience);
++	flush_signals(current);
++	if (err)
++		return false;
++	clear_bit(n, present);
++	totalram_pages_add(USABLE_PAGES);
++	atomic_long_add(USABLE_PAGES, &left);
++	page_reporting_report_range(PHYS_PFN(block_start(n)), BLOCK_PAGES);
++	return true;
++}
++
++/* How long to leave a block alone that couldn't be removed, in rounds. */
++#define ROUNDS_OFF	6
++
++/* Takes away blocks that are nearly empty, as long as enough is free without them. */
++static void remove_blocks(void)
++{
++	static u8 rounds_off[BLOCKS_MAX];
++	bool any = false;
++	unsigned long n;
++
++	if (global_zone_page_state(NR_FREE_PAGES) < high_mark() + 3 * BLOCK_PAGES)
++		return;
++	/* The rest of this wakes every CPU, so there should be a reason for it. */
++	for_each_set_bit(n, present, blocks)
++		any = any || (rounds_off[n] <= 1 && can_do_without(n, BLOCK_PAGES / 8, false));
++	if (!any) {
++		for_each_set_bit(n, present, blocks)
++			rounds_off[n] -= rounds_off[n] > 0;
++		return;
++	}
++	/* Pages that CPUs keep for themselves would look used, and those not on a list yet immovable. */
++	lru_add_drain_all();
++	drain_all_pages(NULL);
++	for_each_set_bit(n, present, blocks) {
++		if (READ_ONCE(asked))
++			return;
++		if (global_zone_page_state(NR_FREE_PAGES) < high_mark() + 3 * BLOCK_PAGES)
++			return;
++		if (rounds_off[n]) {
++			rounds_off[n]--;
++			continue;
++		}
++		if (!can_do_without(n, BLOCK_PAGES / 16, true) || !remove_block(n))
++			rounds_off[n] = ROUNDS_OFF;
++	}
++}
++
++static int run_more_memory(void *unused)
++{
++	unsigned long last = jiffies, burst = 1, i;
++
++	/* It mustn't wait for itself. */
++	memalloc_noreclaim_save();
++	allow_signal(SIGINT);
++	for (;;) {
++		long wait = bitmap_empty(present, blocks) ? MAX_SCHEDULE_TIMEOUT : max(look_every, 1U) * HZ;
++
++		if (!wait_event_interruptible_timeout(asked_wait, READ_ONCE(asked), wait)) {
++			remove_blocks();
++			continue;
++		}
++		/* Whoever needs a lot soon needs more still. */
++		burst = time_before(jiffies, last + HZ / 4) ? min(burst * 2, 8UL) : 1;
++		for (i = 0; i < burst; i++) {
++			if (add_block())
++				continue;
++			if (more_memory_pages())
++				WRITE_ONCE(pause_until, jiffies + HZ / 10);
++			break;
++		}
++		last = jiffies;
++		WRITE_ONCE(asked, false);
++	}
++	return 0;
++}
++
++static int __init start_more_memory(void)
++{
++	struct task_struct *t;
++
++	if (!blocks)
++		return 0;
++	t = kthread_run(run_more_memory, NULL, "more_memory");
++	if (IS_ERR(t))
++		return PTR_ERR(t);
++	if (!mhp_supports_memmap_on_memory())
++		pr_warn("needs memory_hotplug.memmap_on_memory=1\n");
++	sched_set_fifo_low(t);
++	WRITE_ONCE(thread, t);
++	setup_per_zone_wmarks();
++	return 0;
++}
++late_initcall(start_more_memory);
+--- a/mm/page-writeback.c
++++ b/mm/page-writeback.c
+@@ -18,6 +18,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/fs.h>
+ #include <linux/mm.h>
++#include <linux/more_memory.h>
+ #include <linux/swap.h>
+ #include <linux/slab.h>
+ #include <linux/pagemap.h>
+@@ -262,6 +263,7 @@ static unsigned long node_dirtyable_memory(struct pgli
+ 
+ 		nr_pages += zone_page_state(zone, NR_FREE_PAGES);
+ 	}
++	nr_pages += more_memory_pages();
+ 
+ 	/*
+ 	 * Pages reserved for the kernel should not be considered
+@@ -326,7 +328,7 @@ static unsigned long global_dirtyable_memory(void)
+ {
+ 	unsigned long x;
+ 
+-	x = global_zone_page_state(NR_FREE_PAGES);
++	x = global_zone_page_state(NR_FREE_PAGES) + more_memory_pages();
+ 	/*
+ 	 * Pages reserved for the kernel should not be considered
+ 	 * dirtyable, to prevent a situation where reclaim has to
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -17,6 +17,7 @@
+ 
+ #include <linux/stddef.h>
+ #include <linux/mm.h>
++#include <linux/more_memory.h>
+ #include <linux/highmem.h>
+ #include <linux/interrupt.h>
+ #include <linux/jiffies.h>
+@@ -4538,6 +4539,11 @@ static void wake_all_kswapds(unsigned int order, gfp_t
+ 	enum zone_type highest_zoneidx = ac->highest_zoneidx;
+ 	unsigned int reclaim_order;
+ 
++	/* New memory is better than some that's in use, unless there's next to nothing left. */
++	if (more_memory_ask() &&
++	    global_zone_page_state(NR_FREE_PAGES) > min_wmark_pages(zonelist_zone(ac->preferred_zoneref)) * 2)
++		return;
++
+ 	if (defrag_mode)
+ 		reclaim_order = max(order, pageblock_order);
+ 	else
+@@ -4803,6 +4809,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int or
+ 	unsigned int cpuset_mems_cookie;
+ 	unsigned int zonelist_iter_cookie;
+ 	int reserve_flags;
++	int pieces = 0;
+ 
+ 	/*
+ 	 * Costly __GFP_NORETRY callers have a cheap fallback, so don't stall
+@@ -5001,6 +5008,11 @@ retry:
+ 	if (current->flags & PF_MEMALLOC)
+ 		goto nopage;
+ 
++	if (more_memory_wait())
++		goto retry;
++	if (order && pieces++ < 3 && more_memory_wait_piece())
++		goto retry;
++
+ 	/*
+ 	 * If fallbacks are not permitted (defrag_mode), we either
+ 	 * need to reclaim space in a block of matching type, or clear
+@@ -5076,6 +5088,9 @@ retry:
+ 	    check_retry_zonelist(zonelist_iter_cookie))
+ 		goto restart;
+ 
++	if (more_memory_wait_long())
++		goto retry;
++
+ 	/* Reclaim has failed us, start killing things */
+ 	page = __alloc_pages_may_oom(gfp_mask, order, ac, &did_some_progress);
+ 	if (page)
+@@ -5702,7 +5717,7 @@ unsigned long nr_free_buffer_pages(void)
+  */
+ unsigned long nr_free_buffer_pages(void)
+ {
+-	return nr_free_zone_pages(gfp_zone(GFP_USER));
++	return nr_free_zone_pages(gfp_zone(GFP_USER)) + more_memory_pages();
+ }
+ EXPORT_SYMBOL_GPL(nr_free_buffer_pages);
+ 
+@@ -6633,6 +6648,7 @@ static void __setup_per_zone_wmarks(void)
+ 		tmp = max_t(u64, tmp >> 2,
+ 			    mult_frac(zone_managed_pages(zone),
+ 				      watermark_scale_factor, 10000));
++		tmp = max_t(u64, tmp, more_memory_reserve(zone_managed_pages(zone)));
+ 
+ 		zone->watermark_boost = 0;
+ 		zone->_watermark[WMARK_LOW]  = min_wmark_pages(zone) + tmp;
+--- a/mm/page_reporting.c
++++ b/mm/page_reporting.c
+@@ -49,6 +49,7 @@ static struct page_reporting_dev_info __rcu *pr_dev_in
+ 
+ #define PAGE_REPORTING_DELAY	(2 * HZ)
+ static struct page_reporting_dev_info __rcu *pr_dev_info __read_mostly;
++static DEFINE_MUTEX(page_reporting_mutex);
+ 
+ enum {
+ 	PAGE_REPORTING_IDLE = 0,
+@@ -102,6 +103,34 @@ void __page_reporting_notify(void)
+ 	rcu_read_unlock();
+ }
+ 
++static DEFINE_MUTEX(report_mutex);
++
++static int send_report(struct page_reporting_dev_info *prdev, struct scatterlist *sgl, unsigned int nents)
++{
++	int err;
++
++	mutex_lock(&report_mutex);
++	err = prdev->report(prdev, sgl, nents);
++	mutex_unlock(&report_mutex);
++	return err;
++}
++
++/* Reports memory that Linux doesn't manage any more. */
++void page_reporting_report_range(unsigned long pfn, unsigned long nr_pages)
++{
++	struct page_reporting_dev_info *prdev;
++	struct scatterlist sg;
++
++	mutex_lock(&page_reporting_mutex);
++	prdev = rcu_dereference_protected(pr_dev_info, lockdep_is_held(&page_reporting_mutex));
++	if (prdev) {
++		sg_init_table(&sg, 1);
++		sg_set_page(&sg, pfn_to_page(pfn), nr_pages << PAGE_SHIFT, 0);
++		send_report(prdev, &sg, 1);
++	}
++	mutex_unlock(&page_reporting_mutex);
++}
++
+ static void
+ page_reporting_drain(struct page_reporting_dev_info *prdev,
+ 		     struct scatterlist *sgl, unsigned int nents, bool reported)
+@@ -223,7 +252,7 @@ page_reporting_cycle(struct page_reporting_dev_info *p
+ 		spin_unlock_irq(&zone->lock);
+ 
+ 		/* begin processing pages in local list */
+-		err = prdev->report(prdev, sgl, PAGE_REPORTING_CAPACITY);
++		err = send_report(prdev, sgl, PAGE_REPORTING_CAPACITY);
+ 
+ 		/* reset offset since the full list was reported */
+ 		*offset = PAGE_REPORTING_CAPACITY;
+@@ -294,7 +323,7 @@ page_reporting_process_zone(struct page_reporting_dev_
+ 	leftover = PAGE_REPORTING_CAPACITY - offset;
+ 	if (leftover) {
+ 		sgl = &sgl[offset];
+-		err = prdev->report(prdev, sgl, leftover);
++		err = send_report(prdev, sgl, leftover);
+ 
+ 		/* flush any remaining pages out from the last report */
+ 		spin_lock_irq(&zone->lock);
+@@ -348,7 +377,6 @@ err_out:
+ 				   PAGE_REPORTING_DELAY);
+ }
+ 
+-static DEFINE_MUTEX(page_reporting_mutex);
+ DEFINE_STATIC_KEY_FALSE(page_reporting_enabled);
+ 
+ int page_reporting_register(struct page_reporting_dev_info *prdev)
+--- a/mm/show_mem.c
++++ b/mm/show_mem.c
+@@ -11,6 +11,7 @@
+ #include <linux/highmem.h>
+ #include <linux/hugetlb.h>
+ #include <linux/mm.h>
++#include <linux/more_memory.h>
+ #include <linux/mmzone.h>
+ #include <linux/swap.h>
+ #include <linux/vmstat.h>
+@@ -44,7 +45,7 @@ long si_mem_available(void)
+ 	 * Estimate the amount of memory available for userspace allocations,
+ 	 * without causing swapping or OOM.
+ 	 */
+-	available = global_zone_page_state(NR_FREE_PAGES) - totalreserve_pages;
++	available = global_zone_page_state(NR_FREE_PAGES) + more_memory_pages() - totalreserve_pages;
+ 
+ 	/*
+ 	 * Not all the page cache can be freed, otherwise the system will
+@@ -76,7 +77,7 @@ void si_meminfo(struct sysinfo *val)
+ {
+ 	val->totalram = totalram_pages();
+ 	val->sharedram = global_node_page_state(NR_SHMEM);
+-	val->freeram = global_zone_page_state(NR_FREE_PAGES);
++	val->freeram = global_zone_page_state(NR_FREE_PAGES) + more_memory_pages();
+ 	val->bufferram = nr_blockdev_pages();
+ 	val->totalhigh = totalhigh_pages();
+ 	val->freehigh = nr_free_highpages();

@@ -1,0 +1,225 @@
+Ask the Mac again when Vial says that something may have changed.
+
+Linux remembers names and attributes of files for a second. Vial tells it what
+programs on the Mac do, but only while containers use a folder, and about 10 ms
+later. So a container that someone started right after changing a file could still
+see the old one.
+
+Vial's engine now says so before it does what someone on the Mac asked for, and its
+agent for each new connection from the Mac. From then on, Linux asks again about
+each file before it relies on what it knew. Answers to what it asked before that
+count as old, too.
+
+FUSE has an epoch for this. But it drops names that are older, and with them what
+containers have mounted there. Here, a name stays if it's still the same file.
+
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -202,16 +202,25 @@
+ 	struct fuse_mount *fm;
+ 	struct fuse_conn *fc;
+ 	struct fuse_inode *fi;
+-	int ret;
++	bool old = false;
++	int ret, epoch;
+ 
+ 	fc = get_fuse_conn_super(dir->i_sb);
+-	if (entry->d_time < atomic_read(&fc->epoch))
++	epoch = atomic_read(&fc->epoch);
++	/*
++	 * If it's still the same file, it has to stay: another container may
++	 * have something mounted there, which d_invalidate() would unmount.
++	 */
++	if (fc->vial)
++		old = entry->d_time != (unsigned long)epoch;
++	else if (entry->d_time < epoch)
+ 		goto invalid;
+ 
+ 	inode = d_inode_rcu(entry);
+ 	if (inode && fuse_is_bad(inode))
+ 		goto invalid;
+-	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
++	else if (old ||
++		 time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
+ 		 /* Vial's engine asks this way for the folders of containers. */
+ 		 (fc->vial && (flags & LOOKUP_NO_MAGICLINKS)) ||
+ 		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
+@@ -267,6 +276,8 @@
+ 				       ATTR_TIMEOUT(&outarg),
+ 				       attr_version);
+ 		fuse_change_entry_timeout(entry, &outarg);
++		if (fc->vial)
++			entry->d_time = epoch;
+ 	} else if (inode) {
+ 		fi = get_fuse_inode(inode);
+ 		if (flags & LOOKUP_RCU) {
+@@ -718,6 +729,8 @@
+ 		goto out_err;
+ 	}
+ 	kfree(forget);
++	if (epoch != atomic_read(&fm->fc->epoch))
++		fuse_invalidate_attr(inode);
+ 	entry->d_time = epoch;
+ 	d_instantiate(entry, inode);
+ 	fuse_change_entry_timeout(entry, &outentry);
+@@ -841,6 +854,8 @@
+ 		fuse_queue_forget(fm->fc, forget, outarg.nodeid, 1);
+ 		return ERR_PTR(-ENOMEM);
+ 	}
++	if (epoch != atomic_read(&fm->fc->epoch))
++		fuse_invalidate_attr(inode);
+ 	entry->d_time = epoch;
+ 	kfree(forget);
+ 
+@@ -1371,7 +1386,7 @@
+ 	else if (request_mask & inval_mask & ~cache_mask)
+ 		sync = true;
+ 	else
+-		sync = time_before64(fi->i_time, get_jiffies_64());
++		sync = fuse_attr_expired(fc, fi);
+ 
+ 	if (sync) {
+ 		forget_all_cached_acls(inode);
+@@ -1592,7 +1607,7 @@
+ 		u32 perm_mask = STATX_MODE | STATX_UID | STATX_GID;
+ 
+ 		if (perm_mask & READ_ONCE(fi->inval_mask) ||
+-		    time_before64(fi->i_time, get_jiffies_64())) {
++		    fuse_attr_expired(fc, fi)) {
+ 			refreshed = true;
+ 
+ 			err = fuse_perm_getattr(inode, mask);
+@@ -2111,6 +2126,7 @@
+ 	/* see the comment in fuse_change_attributes() */
+ 	if (!is_wb || is_truncate)
+ 		i_size_write(inode, outarg.attr.size);
++	vial_attr_asked(fi, attr_version);
+ 
+ 	if (is_truncate) {
+ 		/* NOTE: this may release/reacquire fi->lock */
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -1215,6 +1215,7 @@
+ 		fuse_change_attributes_common(inode, &out->attr, NULL,
+ 					      ATTR_TIMEOUT(out), 0, 0);
+ 		i_size_write(inode, out->attr.size);
++		vial_attr_asked(fi, ia->write.version);
+ 	} else {
+ 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
+ 	}
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -125,6 +125,9 @@
+ 	/** Time in jiffies until the file attributes are valid */
+ 	u64 i_time;
+ 
++	/* What fc->attr_version was when we asked for them. */
++	u64 vial_asked;
++
+ 	/* Which attributes are invalid */
+ 	u32 inval_mask;
+ 
+@@ -629,6 +632,9 @@
+ 	/** Current epoch for up-to-date dentries */
+ 	atomic_t epoch;
+ 
++	/* Attributes that were asked for before this attr_version may be old. */
++	u64 vial_forget;
++
+ 	struct rcu_head rcu;
+ 
+ 	/** The user id for this mount */
+@@ -1217,6 +1223,21 @@
+ 			    struct fuse_statx *sx,
+ 			    u64 attr_valid, u64 attr_version);
+ 
++/* Whether to ask for the attributes again. */
++static inline bool fuse_attr_expired(struct fuse_conn *fc, struct fuse_inode *fi)
++{
++	/* Pairs with the release in vial_attr_asked(). */
++	return smp_load_acquire(&fi->vial_asked) < READ_ONCE(fc->vial_forget) ||
++		time_before64(fi->i_time, get_jiffies_64());
++}
++
++/* After the attributes are set. */
++static inline void vial_attr_asked(struct fuse_inode *fi, u64 attr_version)
++{
++	smp_store_release(&fi->vial_asked, attr_version);
++}
++
++void vial_forget(struct fuse_conn *fc);
+ bool vial_still_right(struct inode *inode, struct fuse_attr *attr, bool raced);
+ void vial_drop_soon(struct inode *inode);
+ void vial_drop_begin(struct inode *inode);
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -381,6 +381,21 @@
+  * taken out in between and read from the Mac again, that's the old content, and
+  * the write has to take it out once more.
+  */
++/*
++ * A program on the Mac may have changed anything by now, and what comes next in
++ * the VM relies on that. So everything we know may be old, including the answers
++ * that are on their way. We ask again when somebody needs it.
++ */
++void vial_forget(struct fuse_conn *fc)
++{
++	spin_lock(&fc->lock);
++	WRITE_ONCE(fc->vial_forget, atomic64_inc_return(&fc->attr_version));
++	spin_unlock(&fc->lock);
++	/* fuse_direntplus_link() reads them the other way round. */
++	smp_mb__before_atomic();
++	atomic_inc(&fc->epoch);
++}
++
+ void vial_drop_soon(struct inode *inode)
+ {
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+@@ -464,6 +479,11 @@
+ 		}
+ 		right = vial_still_right(inode, attr, false);
+ 	}
++	/*
++	 * Who made the file didn't ask for anything. They look at fc->epoch.
++	 */
++	if (!attr_version)
++		attr_version = fuse_get_attr_version(fc);
+ 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
+ 				      evict_ctr);
+ 
+@@ -475,6 +495,7 @@
+ 	 */
+ 	if (!(cache_mask & STATX_SIZE))
+ 		i_size_write(inode, attr->size);
++	vial_attr_asked(fi, attr_version);
+ 	spin_unlock(&fi->lock);
+ 
+ 	if (!cache_mask && S_ISREG(inode->i_mode) && !right) {
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -201,6 +201,10 @@
+ 
+ 	fc = get_fuse_conn(dir);
+ 	epoch = atomic_read(&fc->epoch);
++	/* Was it raised while the answer was on its way? */
++	smp_rmb();
++	if (attr_version < READ_ONCE(fc->vial_forget))
++		epoch--;
+ 
+ 	name.hash = full_name_hash(parent, name.name, name.len);
+ 	dentry = d_lookup(parent, &name);
+--- a/fs/fuse/xattr.c
++++ b/fs/fuse/xattr.c
+@@ -19,6 +19,12 @@
+ 	struct fuse_setxattr_in inarg;
+ 	int err;
+ 
++	/* Vial's engine and agent say so. */
++	if (fm->fc->vial && !strcmp(name, "trusted.vial.forget")) {
++		vial_forget(fm->fc);
++		return 0;
++	}
++
+ 	if (fm->fc->no_setxattr)
+ 		return -EOPNOTSUPP;
+ 

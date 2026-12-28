@@ -1,0 +1,118 @@
+Gather small writes between programs on the same machine.
+
+Linux already gathers small writes to a TCP connection, even with TCP_NODELAY, while a packet of the connection is
+on its way ("autocorking"). Between containers, or a container and the Mac, none ever is: whoever sends a packet also
+delivers it, before the next write. So a program that writes a lot in small pieces paid for the whole way each time:
+about 1.5 us, whether it's 1 byte or 64 KB.
+
+After 16 writes that come within 20 us of each other, and without an answer in between, a write that doesn't fill a
+packet now waits until the packet is full, an answer comes or 20 us are over, whatever is first. Programs that ask and
+wait never get there, and closing the connection or a write that has to wait for room sends everything at once. 4 KB
+at a time from a container to the Mac went from 22 to 73 Gbit/s, and between containers from 25 to 72.
+
+net.ipv4.tcp_autocorking=0 turns it off, like the other kind.
+
+The timer is the one for pacing, which such a connection doesn't use. What it sends may find the reader without room.
+Then somebody has to ask the reader again, in case its answer gets lost, so tcp_tsq_write() starts the timer for that,
+as __tcp_push_pending_frames() always did. tests/stress/bursts.c checks all of this.
+
+--- a/include/linux/tcp.h
++++ b/include/linux/tcp.h
+@@ -291,6 +291,10 @@ struct tcp_sock {
+ 					 * sacked_out > 0)
+ 					 */
+ 	u8	ecn_flags;	/* ECN status bits.			*/
++	u8	burst;		/* Small writes in quick succession */
++	u32	burst_segs_in;	/* data_segs_in when they began */
++	u32	burst_seq;	/* write_seq after the last one */
++	u64	burst_ns;	/* When the last one came */
+ 	__cacheline_group_end(tcp_sock_write_tx);
+ 
+ 	/* TXRX read-write hotpath cache lines */
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -743,6 +743,59 @@ static bool tcp_should_autocork(struct sock *sk, struc
+ 	       tcp_skb_can_collapse_to(skb);
+ }
+ 
++/* Autocorking gathers small writes while a packet is on its way. Between
++ * programs on the same machine, none ever is: whoever sends a packet also
++ * delivers it, before the next write. So a program that writes a lot in small
++ * pieces pays for the whole way each time.
++ *
++ * Gather those, too, but only after many writes in quick succession without
++ * an answer, and only for a moment. When the packet is full, an ACK comes or
++ * the time is up, it goes.
++ */
++#define TCP_BURST_WRITES	16
++#define TCP_BURST_NS		(20 * NSEC_PER_USEC)
++
++static bool tcp_should_gather(struct sock *sk, struct sk_buff *skb, int flags,
++			      int nonagle, int size_goal)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	u32 written = tp->write_seq - tp->burst_seq;
++	u64 now;
++
++	/* The rest of a large write isn't worth a timer. */
++	tp->burst_seq = tp->write_seq;
++	if (written >= size_goal || skb->len >= size_goal ||
++	    nonagle != TCP_NAGLE_OFF || (flags & MSG_OOB))
++		return false;
++
++	now = tcp_clock_ns();
++	if (now - tp->burst_ns > TCP_BURST_NS ||
++	    tp->burst_segs_in != tp->data_segs_in) {
++		tp->burst = 0;
++		tp->burst_segs_in = tp->data_segs_in;
++	}
++	tp->burst_ns = now;
++	if (tp->burst < TCP_BURST_WRITES) {
++		tp->burst++;
++		return false;
++	}
++
++	if (!READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_autocorking) ||
++	    !tcp_skb_can_collapse_to(skb) || tcp_needs_internal_pacing(sk) ||
++	    tp->repair ||
++	    !((1 << sk->sk_state) & (TCPF_ESTABLISHED | TCPF_CLOSE_WAIT)))
++		return false;
++
++	/* This socket doesn't pace, so its timer for that is free. */
++	if (!hrtimer_is_queued(&tp->pacing_timer)) {
++		sock_hold(sk);
++		hrtimer_start(&tp->pacing_timer,
++			      ns_to_ktime(now + TCP_BURST_NS),
++			      HRTIMER_MODE_ABS_PINNED_SOFT);
++	}
++	return true;
++}
++
+ void tcp_push(struct sock *sk, int flags, int mss_now,
+ 	      int nonagle, int size_goal)
+ {
+@@ -774,6 +827,9 @@ void tcp_push(struct sock *sk, int flags, int mss_now,
+ 
+ 	if (flags & MSG_MORE)
+ 		nonagle = TCP_NAGLE_CORK;
++
++	if (tcp_should_gather(sk, skb, flags, nonagle, size_goal))
++		return;
+ 
+ 	__tcp_push_pending_frames(sk, mss_now, nonagle);
+ }
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -1241,8 +1241,10 @@ static void tcp_tsq_write(struct sock *sk)
+ 			tcp_xmit_retransmit_queue(sk);
+ 		}
+ 
+-		tcp_write_xmit(sk, tcp_current_mss(sk), tp->nonagle,
+-			       0, GFP_ATOMIC);
++		/* What tcp_push() held back may find the window closed. */
++		if (tcp_write_xmit(sk, tcp_current_mss(sk), tp->nonagle,
++				   0, GFP_ATOMIC))
++			tcp_check_probe_timer(sk);
+ 	}
+ }
+ 

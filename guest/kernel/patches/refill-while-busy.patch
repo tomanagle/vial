@@ -1,0 +1,21 @@
+Give the vsock device new buffers while packets keep coming.
+
+Linux only did that once it had taken in every packet. When viald delivers them
+as fast as Linux takes them, that is after all buffers are used, so viald had to
+wait for new ones again and again.
+
+--- a/net/vmw_vsock/virtio_transport.c
++++ b/net/vmw_vsock/virtio_transport.c
+@@ -647,6 +647,12 @@
+ 
+ 			vsock->rx_buf_nr--;
+ 
++			/* Under load, packets may keep coming for long. Don't
++			 * let the device run out of buffers until they end.
++			 */
++			if (vsock->rx_buf_nr < vsock->rx_buf_max_nr / 2)
++				virtio_vsock_rx_fill(vsock);
++
+ 			/* Drop short/long packets */
+ 			if (unlikely(len < sizeof(*hdr) ||
+ 				     len > virtio_vsock_skb_len(skb))) {

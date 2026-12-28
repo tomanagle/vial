@@ -1,0 +1,47 @@
+Keep tasks that take turns on one CPU.
+
+A client that waits for each answer and the server that gives it never run at
+the same time. On two CPUs, each message has to wake the other CPU, which is
+most of the time that a round trip takes. A wake-up with WF_SYNC should keep
+them together, but without a shared cache, which the VM doesn't know about,
+wake_wide() takes nearly every pair for a server with many clients.
+
+So look at the pair itself. Streams and busy servers don't match, because both
+sides of those have work at the same time.
+
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -8726,6 +8726,18 @@
+ }
+ 
+ /*
++ * Whether the current task and @p take turns, as a client and a server do when
++ * the client waits for each answer: each last woke the other, and they're hardly
++ * ever runnable at the same time. Then two CPUs would only wait for each other.
++ */
++static bool take_turns(struct task_struct *p)
++{
++	return current->last_wakee == p && p->last_wakee == current &&
++	       READ_ONCE(current->se.avg.runnable_avg) +
++	       READ_ONCE(p->se.avg.runnable_avg) < SCHED_CAPACITY_SCALE * 3 / 2;
++}
++
++/*
+  * select_task_rq_fair: Select target runqueue for the waking task in domains
+  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
+  * SD_BALANCE_FORK, or SD_BALANCE_EXEC.
+@@ -8751,7 +8763,14 @@
+ 	 */
+ 	lockdep_assert_held(&p->pi_lock);
+ 	if (wake_flags & WF_TTWU) {
++		struct rq *rq = cpu_rq(cpu);
++		bool together = sync && take_turns(p) &&
++				rq->nr_running - cfs_h_nr_delayed(rq) == 1;
++
+ 		record_wakee(p);
++
++		if (together && cpumask_test_cpu(cpu, p->cpus_ptr))
++			return cpu;
+ 
+ 		if ((wake_flags & WF_CURRENT_CPU) &&
+ 		    cpumask_test_cpu(cpu, p->cpus_ptr))

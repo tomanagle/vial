@@ -1,0 +1,144 @@
+Let threads have memory that works like Intel's.
+
+Apple's CPUs can keep loads and stores in the order that Intel's CPUs do. FEX,
+which translates Intel programs, is a lot faster when it doesn't have to ask for
+that order with each access. Other programs are faster without it, so each thread
+decides, with the same prctl that Asahi Linux has.
+
+--- a/arch/arm64/include/asm/processor.h
++++ b/arch/arm64/include/asm/processor.h
+@@ -187,6 +187,7 @@
+ 	u64			svcr;
+ 	u64			tpidr2_el0;
+ 	u64			por_el0;
++	bool			tso;	/* memory works like Intel's */
+ #ifdef CONFIG_ARM64_GCS
+ 	unsigned int		gcs_el0_mode;
+ 	unsigned int		gcs_el0_locked;
+@@ -367,6 +368,9 @@
+ /* Forward declaration, a strange C thing */
+ struct task_struct;
+ 
++int arm64_get_mem_model(void);
++int arm64_set_mem_model(unsigned long model);
++
+ unsigned long __get_wchan(struct task_struct *p);
+ 
+ void update_sctlr_el1(u64 sctlr);
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -339,8 +339,69 @@
+ 
+ #endif
+ 
++/*
++ * Apple's CPUs can make memory accesses as orderly as Intel's do, which programs
++ * that translate Intel code need. It makes others slower, so it's up to each thread.
++ */
++#define ACTLR_EL1_TSO	BIT(1)
++
++static bool can_tso __ro_after_init;
++static DEFINE_PER_CPU(bool, cpu_tso);
++
++static void set_tso(bool on)
++{
++	if (__this_cpu_read(cpu_tso) == on)
++		return;
++	__this_cpu_write(cpu_tso, on);
++	sysreg_clear_set(actlr_el1, ACTLR_EL1_TSO, on ? ACTLR_EL1_TSO : 0);
++	isb();
++}
++
++static int __init find_tso(void)
++{
++	/* If the CPU or the hypervisor can't do it, the bit doesn't stay */
++	preempt_disable();
++	set_tso(true);
++	can_tso = read_sysreg(actlr_el1) & ACTLR_EL1_TSO;
++	set_tso(false);
++	preempt_enable();
++	return 0;
++}
++early_initcall(find_tso);
++
++int arm64_get_mem_model(void)
++{
++	if (!can_tso)
++		return -EINVAL;
++	return current->thread.tso ? PR_SET_MEM_MODEL_TSO : PR_SET_MEM_MODEL_DEFAULT;
++}
++
++int arm64_set_mem_model(unsigned long model)
++{
++	if (!can_tso || model > PR_SET_MEM_MODEL_TSO)
++		return -EINVAL;
++	preempt_disable();
++	current->thread.tso = model == PR_SET_MEM_MODEL_TSO;
++	set_tso(current->thread.tso);
++	preempt_enable();
++	return 0;
++}
++
++static void tso_thread_switch(struct task_struct *next)
++{
++	/*
++	 * A change goes through the hypervisor, which takes more than a microsecond.
++	 * The kernel's own threads work either way, and often the same program is next.
++	 */
++	if (!(next->flags & PF_KTHREAD))
++		set_tso(next->thread.tso);
++}
++
+ void flush_thread(void)
+ {
++	/* The next program asks for it itself */
++	if (current->thread.tso)
++		arm64_set_mem_model(PR_SET_MEM_MODEL_DEFAULT);
+ 	fpsimd_flush_thread();
+ 	tls_thread_flush();
+ 	flush_ptrace_hw_breakpoint(current);
+@@ -771,6 +832,7 @@
+ 	ptrauth_thread_switch_user(next);
+ 	permission_overlay_switch(next);
+ 	gcs_thread_switch(next);
++	tso_thread_switch(next);
+ 
+ 	/*
+ 	 * Complete any pending TLB or cache maintenance on this CPU in case the
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -386,4 +386,13 @@
+ # define PR_FUTEX_HASH_SET_SLOTS	1
+ # define PR_FUTEX_HASH_GET_SLOTS	2
+ 
++/*
++ * The order in which other CPUs see what a thread writes. These are the numbers
++ * that Asahi Linux uses, and FEX with it.
++ */
++#define PR_GET_MEM_MODEL		0x6d4d444c
++#define PR_SET_MEM_MODEL		0x4d4d444c
++# define PR_SET_MEM_MODEL_DEFAULT	0
++# define PR_SET_MEM_MODEL_TSO		1
++
+ #endif /* _LINUX_PRCTL_H */
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -2845,6 +2845,18 @@
+ 	case PR_RISCV_V_GET_CONTROL:
+ 		error = RISCV_V_GET_CONTROL();
+ 		break;
++#ifdef CONFIG_ARM64
++	case PR_GET_MEM_MODEL:
++		if (arg2 || arg3 || arg4 || arg5)
++			return -EINVAL;
++		error = arm64_get_mem_model();
++		break;
++	case PR_SET_MEM_MODEL:
++		if (arg3 || arg4 || arg5)
++			return -EINVAL;
++		error = arm64_set_mem_model(arg2);
++		break;
++#endif
+ 	case PR_RISCV_SET_ICACHE_FLUSH_CTX:
+ 		error = RISCV_SET_ICACHE_FLUSH_CTX(arg2, arg3);
+ 		break;

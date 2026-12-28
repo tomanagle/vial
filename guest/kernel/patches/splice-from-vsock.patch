@@ -1,0 +1,347 @@
+Let splice() take data out of a vsock connection without copying it.
+
+What the Mac sends to containers arrives over vsock and goes on over TCP. agent
+copied it out of one connection and into the other. splice() already worked, but
+only by making a copy of its own.
+
+Now each buffer that viald fills is a whole page, instead of memory from
+kmalloc(), and splice() hands those pages on, as it does for TCP and Unix
+sockets.
+
+The pages lie together, and are used again. When they came from anywhere, viald
+could give 130 MB less back to macOS after memory had been short.
+
+--- a/include/net/af_vsock.h
++++ b/include/net/af_vsock.h
+@@ -104,6 +104,8 @@
+ /* Transport provides local (loopback) communication */
+ #define VSOCK_TRANSPORT_F_LOCAL		0x00000008
+ 
++struct pipe_inode_info;
++
+ struct vsock_transport {
+ 	struct module *module;
+ 
+@@ -130,6 +132,9 @@
+ 	/* TODO: stream_bind() */
+ 	ssize_t (*stream_dequeue)(struct vsock_sock *, struct msghdr *,
+ 				  size_t len, int flags);
++	/* Optional. Moves what is there to a pipe, and doesn't wait. */
++	ssize_t (*stream_splice)(struct vsock_sock *, struct pipe_inode_info *,
++				 size_t len, unsigned int flags);
+ 	ssize_t (*stream_enqueue)(struct vsock_sock *, struct msghdr *,
+ 				  size_t len);
+ 	s64 (*stream_has_data)(struct vsock_sock *);
+--- a/include/linux/virtio_vsock.h
++++ b/include/linux/virtio_vsock.h
+@@ -81,6 +81,27 @@
+ 	return __virtio_vsock_alloc_skb_with_frags(size, 0, mask);
+ }
+ 
++/* A linear skb that has a page to itself, and takes over the caller's reference
++ * to it. splice() can hand on such a page, but has to copy from what kmalloc()
++ * returns.
++ */
++static inline struct sk_buff *virtio_vsock_page_skb(struct page *page)
++{
++	struct sk_buff *skb;
++
++	if (!page)
++		return NULL;
++
++	skb = build_skb(page_address(page), PAGE_SIZE);
++	if (!skb) {
++		__free_page(page);
++		return NULL;
++	}
++
++	skb_reserve(skb, VIRTIO_VSOCK_SKB_HEADROOM);
++	return skb;
++}
++
+ static inline struct sk_buff *virtio_vsock_alloc_skb(unsigned int size, gfp_t mask)
+ {
+ 	if (size <= SKB_WITH_OVERHEAD(PAGE_SIZE << PAGE_ALLOC_COSTLY_ORDER))
+@@ -198,6 +219,10 @@
+ };
+ 
+ ssize_t
++virtio_transport_stream_splice(struct vsock_sock *vsk,
++			       struct pipe_inode_info *pipe,
++			       size_t len, unsigned int flags);
++ssize_t
+ virtio_transport_stream_dequeue(struct vsock_sock *vsk,
+ 				struct msghdr *msg,
+ 				size_t len,
+--- a/net/vmw_vsock/virtio_transport.c
++++ b/net/vmw_vsock/virtio_transport.c
+@@ -26,6 +26,10 @@
+ static DEFINE_MUTEX(the_virtio_vsock_mutex); /* protects the_virtio_vsock */
+ static struct virtio_transport virtio_transport; /* forward declaration */
+ 
++/* 2 MB, which is twice what waits for the device. */
++#define VIRTIO_VSOCK_RX_PAGES_ORDER	9
++#define VIRTIO_VSOCK_RX_PAGES		(1 << VIRTIO_VSOCK_RX_PAGES_ORDER)
++
+ struct virtio_vsock {
+ 	struct virtio_device *vdev;
+ 	struct virtqueue *vqs[VSOCK_VQ_MAX];
+@@ -53,6 +57,9 @@
+ 	bool rx_run;
+ 	int rx_buf_nr;
+ 	int rx_buf_max_nr;
++	/* See virtio_vsock_rx_page(). */
++	struct page *rx_pages;
++	unsigned int rx_page_next;
+ 
+ 	/* The following fields are protected by event_lock.
+ 	 * vqs[VSOCK_VQ_EVENT] must be accessed with event_lock held.
+@@ -305,6 +312,48 @@
+ 	return ret;
+ }
+ 
++/* Buffers wait for the device for as long as nothing arrives. If each one was a
++ * page from anywhere, then after memory was short, they'd be spread over all of
++ * it, and the host couldn't have any of the memory around them back. So they
++ * come from pages that lie together. We keep a reference to each of those, and
++ * use it again when nobody else has one. When all are on their way, as during a
++ * large transfer, any page will do.
++ */
++static struct page *virtio_vsock_rx_page(struct virtio_vsock *vsock)
++{
++	int tries = vsock->rx_pages ? 8 : 0;
++
++	while (tries--) {
++		struct page *page = vsock->rx_pages + vsock->rx_page_next;
++
++		vsock->rx_page_next = (vsock->rx_page_next + 1) % VIRTIO_VSOCK_RX_PAGES;
++		if (page_ref_count(page) == 1) {
++			/* Whoever had it is done with what was in it. */
++			smp_acquire__after_ctrl_dep();
++			get_page(page);
++			return page;
++		}
++	}
++
++	return alloc_page(GFP_KERNEL);
++}
++
++static void virtio_vsock_rx_pages_init(struct virtio_vsock *vsock)
++{
++	vsock->rx_pages = alloc_pages(GFP_KERNEL | __GFP_NOWARN,
++				      VIRTIO_VSOCK_RX_PAGES_ORDER);
++	if (vsock->rx_pages)
++		split_page(vsock->rx_pages, VIRTIO_VSOCK_RX_PAGES_ORDER);
++}
++
++static void virtio_vsock_rx_pages_free(struct virtio_vsock *vsock)
++{
++	int i;
++
++	for (i = 0; vsock->rx_pages && i < VIRTIO_VSOCK_RX_PAGES; i++)
++		put_page(vsock->rx_pages + i);
++}
++
+ static void virtio_vsock_rx_fill(struct virtio_vsock *vsock)
+ {
+ 	int total_len = VIRTIO_VSOCK_DEFAULT_RX_BUF_SIZE;
+@@ -316,7 +365,10 @@
+ 	vq = vsock->vqs[VSOCK_VQ_RX];
+ 
+ 	do {
+-		skb = virtio_vsock_alloc_linear_skb(total_len, GFP_KERNEL);
++		if (total_len == SKB_WITH_OVERHEAD(PAGE_SIZE))
++			skb = virtio_vsock_page_skb(virtio_vsock_rx_page(vsock));
++		else
++			skb = virtio_vsock_alloc_linear_skb(total_len, GFP_KERNEL);
+ 		if (!skb)
+ 			break;
+ 
+@@ -558,6 +610,7 @@
+ 		.dgram_allow              = virtio_transport_dgram_allow,
+ 
+ 		.stream_dequeue           = virtio_transport_stream_dequeue,
++		.stream_splice            = virtio_transport_stream_splice,
+ 		.stream_enqueue           = virtio_transport_stream_enqueue,
+ 		.stream_has_data          = virtio_transport_stream_has_data,
+ 		.stream_has_space         = virtio_transport_stream_has_space,
+@@ -827,6 +880,7 @@
+ 	if (virtio_has_feature(vdev, VIRTIO_VSOCK_F_SEQPACKET))
+ 		vsock->seqpacket_allow = true;
+ 
++	virtio_vsock_rx_pages_init(vsock);
+ 	vdev->priv = vsock;
+ 
+ 	ret = virtio_vsock_vqs_init(vsock);
+@@ -844,6 +898,8 @@
+ 	return 0;
+ 
+ out:
++	if (vsock)
++		virtio_vsock_rx_pages_free(vsock);
+ 	kfree(vsock);
+ 	mutex_unlock(&the_virtio_vsock_mutex);
+ 	return ret;
+@@ -871,6 +927,7 @@
+ 
+ 	mutex_unlock(&the_virtio_vsock_mutex);
+ 
++	virtio_vsock_rx_pages_free(vsock);
+ 	kfree(vsock);
+ }
+ 
+--- a/net/vmw_vsock/virtio_transport_common.c
++++ b/net/vmw_vsock/virtio_transport_common.c
+@@ -23,8 +23,11 @@
+ /* How long to wait for graceful shutdown of a connection */
+ #define VSOCK_CLOSE_TIMEOUT (8 * HZ)
+ 
+-/* Threshold for detecting small packets to copy */
+-#define GOOD_COPY_LEN  128
++/* Threshold for detecting small packets to copy. A page that splice() hands on
++ * stays for as long as any of its data is needed, so none should be nearly
++ * empty.
++ */
++#define GOOD_COPY_LEN  1024
+ 
+ /* Max payload that can be collapsed into a single linear skb, using the same
+  * allocation threshold as virtio_vsock_alloc_skb() to avoid adding pressure
+@@ -754,10 +757,14 @@
+ 	return err;
+ }
+ 
++/* Takes data out of the receive queue, into `pipe` if there is one, and else
++ * into `msg`. A pipe gets the pages that the data is in.
++ */
+ static ssize_t
+ virtio_transport_stream_do_dequeue(struct vsock_sock *vsk,
+ 				   struct msghdr *msg,
+-				   size_t len)
++				   struct pipe_inode_info *pipe,
++				   size_t len, unsigned int splice_flags)
+ {
+ 	struct virtio_vsock_sock *vvs = vsk->trans;
+ 	struct sk_buff *skb;
+@@ -789,14 +796,28 @@
+ 		 */
+ 		spin_unlock_bh(&vvs->rx_lock);
+ 
+-		err = skb_copy_datagram_iter(skb,
+-					     VIRTIO_VSOCK_SKB_CB(skb)->offset,
+-					     &msg->msg_iter, bytes);
+-		if (err)
+-			goto out;
++		if (pipe) {
++			err = skb_splice_bits(skb, sk_vsock(vsk),
++					      VIRTIO_VSOCK_SKB_CB(skb)->offset,
++					      pipe, bytes, splice_flags);
++			if (err <= 0 && !total)
++				return err;
+ 
+-		spin_lock_bh(&vvs->rx_lock);
++			spin_lock_bh(&vvs->rx_lock);
++			/* The pipe is full. */
++			if (err <= 0)
++				break;
++			bytes = err;
++		} else {
++			err = skb_copy_datagram_iter(skb,
++						     VIRTIO_VSOCK_SKB_CB(skb)->offset,
++						     &msg->msg_iter, bytes);
++			if (err)
++				goto out;
+ 
++			spin_lock_bh(&vvs->rx_lock);
++		}
++
+ 		total += bytes;
+ 
+ 		VIRTIO_VSOCK_SKB_CB(skb)->offset += bytes;
+@@ -989,11 +1010,20 @@
+ 	if (flags & MSG_PEEK)
+ 		return virtio_transport_stream_do_peek(vsk, msg, len);
+ 	else
+-		return virtio_transport_stream_do_dequeue(vsk, msg, len);
++		return virtio_transport_stream_do_dequeue(vsk, msg, NULL, len, 0);
+ }
+ EXPORT_SYMBOL_GPL(virtio_transport_stream_dequeue);
+ 
+ ssize_t
++virtio_transport_stream_splice(struct vsock_sock *vsk,
++			       struct pipe_inode_info *pipe,
++			       size_t len, unsigned int flags)
++{
++	return virtio_transport_stream_do_dequeue(vsk, NULL, pipe, len, flags);
++}
++EXPORT_SYMBOL_GPL(virtio_transport_stream_splice);
++
++ssize_t
+ virtio_transport_seqpacket_dequeue(struct vsock_sock *vsk,
+ 				   struct msghdr *msg,
+ 				   int flags)
+--- a/net/vmw_vsock/af_vsock.c
++++ b/net/vmw_vsock/af_vsock.c
+@@ -105,6 +105,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/smp.h>
+ #include <linux/socket.h>
++#include <linux/splice.h>
+ #include <linux/stddef.h>
+ #include <linux/unistd.h>
+ #include <linux/wait.h>
+@@ -2517,6 +2518,47 @@
+ }
+ EXPORT_SYMBOL_GPL(vsock_connectible_recvmsg);
+ 
++/* Moves the pages that the data is in to a pipe. When there are none, or the
++ * transport can't do that, a read finds out what to say, and waits if it should.
++ */
++static ssize_t vsock_stream_splice_read(struct socket *sock, loff_t *ppos,
++					struct pipe_inode_info *pipe,
++					size_t len, unsigned int flags)
++{
++	const struct vsock_transport *transport;
++	struct sock *sk = sock->sk;
++	struct vsock_sock *vsk = vsock_sk(sk);
++	ssize_t spliced = 0;
++	bool can_wait;
++
++	if (unlikely(*ppos))
++		return -ESPIPE;
++
++	can_wait = !(sock->file->f_flags & O_NONBLOCK) &&
++		   !(flags & SPLICE_F_NONBLOCK);
++
++#ifdef CONFIG_BPF_SYSCALL
++	if (READ_ONCE(sk->sk_prot) != &vsock_proto)
++		return copy_splice_read(sock->file, ppos, pipe, len, flags);
++#endif
++
++	lock_sock(sk);
++	transport = vsk->transport;
++	if (transport && transport->stream_splice &&
++	    sk->sk_state == TCP_ESTABLISHED &&
++	    !(sk->sk_shutdown & RCV_SHUTDOWN)) {
++		spliced = transport->stream_splice(vsk, pipe, len, flags);
++		if (!spliced && !can_wait && !sk->sk_err &&
++		    !(vsk->peer_shutdown & SEND_SHUTDOWN))
++			spliced = -EAGAIN;
++	}
++	release_sock(sk);
++	if (spliced)
++		return spliced;
++
++	return copy_splice_read(sock->file, ppos, pipe, len, flags);
++}
++
+ static int vsock_set_rcvlowat(struct sock *sk, int val)
+ {
+ 	const struct vsock_transport *transport;
+@@ -2559,6 +2601,7 @@
+ 	.sendmsg = vsock_connectible_sendmsg,
+ 	.recvmsg = vsock_connectible_recvmsg,
+ 	.mmap = sock_no_mmap,
++	.splice_read = vsock_stream_splice_read,
+ 	.set_rcvlowat = vsock_set_rcvlowat,
+ 	.read_skb = vsock_read_skb,
+ };

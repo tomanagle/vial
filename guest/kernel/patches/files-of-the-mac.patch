@@ -1,0 +1,1553 @@
+Use the Mac's files without waiting for an interrupt.
+
+Vial's virtio-fs device answers most requests on the CPU that makes them, before
+the write to its notification register returns. So look for the answer right
+there, instead of having an interrupt wake a worker which wakes the program.
+Only what may take long, such as reading a file that's still in the cloud, comes
+back with an interrupt.
+
+Most requests don't even need the queue. A CPU writes its request to a page of its
+own and makes a hypercall, and has the answer when that returns. If the request
+could take long, Vial does nothing, and Linux puts it in the queue. That saves
+0.4 µs of the 2.7 µs that it takes to write 100 bytes.
+
+macOS counts how often a file is changed, and Vial passes that on when Linux looks
+at a file or opens it. Linux counts its own writes. If the Mac counted as many,
+nobody else changed the file, and what's cached is still right. Going by the time
+of the last change, Linux either had to forget a file's content after every write,
+or couldn't tell when a program on the Mac had changed it just before. If someone
+looks at a file between writes, Vial says what it's like after each one.
+
+What's added to the end of a file goes there in one piece, so that nothing gets
+lost or mixed when a program on the Mac adds something at the same time. That's
+so even if Linux moves the program's memory just then.
+
+The Mac decides what is allowed, going by the rights of the user who runs Vial.
+Containers have users of their own, and tools such as git refuse files that
+belong to someone else. So files of the Mac's user seem to belong to whoever
+looks at them.
+
+Only attributes for programs ("user.") can be kept on the Mac, so Linux needn't
+ask for others. It would do that before each write.
+
+When a program on the Mac changes a file that containers use, Vial says so. Linux
+then looks at the file again, and tells the programs that watch it with inotify.
+
+--- a/fs/fuse/dev.c
++++ b/fs/fuse/dev.c
+@@ -686,6 +686,14 @@
+ 	struct fuse_conn *fc = fm->fc;
+ 	struct fuse_req *req;
+ 	ssize_t ret;
++
++	if (fc->iq.ops->call && READ_ONCE(fc->initialized) &&
++	    READ_ONCE(fc->connected)) {
++		/* Matches smp_wmb() in fuse_set_initialized() */
++		smp_rmb();
++		if (fc->iq.ops->call(&fc->iq, args, &ret))
++			return ret;
++	}
+ 
+ 	if (args->force) {
+ 		atomic_inc(&fc->num_waiting);
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -212,6 +212,8 @@
+ 	if (inode && fuse_is_bad(inode))
+ 		goto invalid;
+ 	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
++		 /* Vial's engine asks this way for the folders of containers. */
++		 (fc->vial && (flags & LOOKUP_NO_MAGICLINKS)) ||
+ 		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
+ 		struct fuse_entry_out outarg;
+ 		FUSE_ARGS(args);
+@@ -1313,6 +1315,8 @@
+ 		inarg.getattr_flags |= FUSE_GETATTR_FH;
+ 		inarg.fh = ff->fh;
+ 	}
++	/* Vial then says how often it was changed. */
++	inarg.dummy = S_ISREG(inode->i_mode);
+ 	args.opcode = FUSE_GETATTR;
+ 	args.nodeid = get_node_id(inode);
+ 	args.in_numargs = 1;
+@@ -1349,6 +1353,8 @@
+ 	u32 inval_mask = READ_ONCE(fi->inval_mask);
+ 	u32 cache_mask = fuse_get_cache_mask(inode);
+ 
++	if (!READ_ONCE(fi->vial_looked))
++		WRITE_ONCE(fi->vial_looked, true);
+ 
+ 	/* FUSE only supports basic stats and possibly btime */
+ 	request_mask &= STATX_BASIC_STATS | STATX_BTIME;
+@@ -1612,6 +1618,20 @@
+ 		   exist.  So if permissions are revoked this won't be
+ 		   noticed immediately, only after the attribute
+ 		   timeout has expired */
++	} else if (fc->vial && (mask & (MAY_ACCESS | MAY_CHDIR))) {
++		/*
++		 * The server decides about each step by itself. This only has
++		 * to say what it would do, which for others depends on groups
++		 * that we don't know.
++		 */
++		umode_t mode = inode->i_mode;
++
++		if (uid_eq(inode->i_uid, KUIDT_INIT(FUSE_CALLER)))
++			mode >>= 6;
++		else
++			mode |= mode >> 3;
++		if (mask & ~mode & (MAY_READ | MAY_WRITE | MAY_EXEC))
++			err = -EACCES;
+ 	} else if (mask & (MAY_ACCESS | MAY_CHDIR)) {
+ 		err = fuse_access(inode, mask);
+ 	} else if ((mask & MAY_EXEC) && S_ISREG(inode->i_mode)) {
+@@ -1961,6 +1981,7 @@
+ 	int err;
+ 	bool trust_local_cmtime = is_wb;
+ 	bool fault_blocked = false;
++	bool right = true;
+ 	u64 attr_version;
+ 
+ 	if (!fc->default_permissions)
+@@ -2046,6 +2067,7 @@
+ 	}
+ 
+ 	attr_version = fuse_get_attr_version(fm->fc);
++	inarg.padding = S_ISREG(inode->i_mode);
+ 	fuse_setattr_fill(fc, &args, inode, &inarg, &outarg);
+ 	err = fuse_simple_request(fm, &args);
+ 	if (err) {
+@@ -2079,6 +2101,9 @@
+ 		outarg.attr_valid = outarg.attr_valid_nsec = 0;
+ 	}
+ 
++	if (fc->vial && S_ISREG(inode->i_mode))
++		right = vial_still_right(inode, &outarg.attr,
++					 fi->attr_version > attr_version);
+ 	fuse_change_attributes_common(inode, &outarg.attr, NULL,
+ 				      ATTR_TIMEOUT(&outarg),
+ 				      fuse_get_cache_mask(inode), 0);
+@@ -2093,6 +2118,8 @@
+ 	}
+ 	spin_unlock(&fi->lock);
+ 
++	if (!right)
++		vial_drop_begin(inode);
+ 	/*
+ 	 * Only call invalidate_inode_pages2() after removing
+ 	 * FUSE_NOWRITE, otherwise fuse_launder_folio() would deadlock.
+@@ -2104,7 +2131,12 @@
+ 						 outarg.attr.size - 1);
+ 		truncate_pagecache(inode, outarg.attr.size);
+ 		invalidate_inode_pages2(mapping);
++	} else if (!right) {
++		/* Someone else changed it before we did. */
++		invalidate_inode_pages2(mapping);
+ 	}
++	if (!right)
++		vial_drop_end(inode);
+ 
+ 	clear_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
+ out:
+@@ -2194,6 +2226,7 @@
+ {
+ 	struct inode *inode = d_inode(path->dentry);
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
++	int err;
+ 
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+@@ -2211,7 +2244,14 @@
+ 		return -EACCES;
+ 	}
+ 
+-	return fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags);
++	err = fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags);
++	if (!err && fc->vial) {
++		if (uid_eq(stat->uid, KUIDT_INIT(FUSE_CALLER)))
++			stat->uid = current_fsuid();
++		if (gid_eq(stat->gid, KGIDT_INIT(FUSE_CALLER)))
++			stat->gid = current_fsgid();
++	}
++	return err;
+ }
+ 
+ static const struct inode_operations fuse_dir_inode_operations = {
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -25,7 +25,8 @@
+ 
+ static int fuse_send_open(struct fuse_mount *fm, u64 nodeid,
+ 			  unsigned int open_flags, int opcode,
+-			  struct fuse_open_out *outargp)
++			  struct fuse_open_out *outargp,
++			  struct fuse_attr_out *attrp)
+ {
+ 	struct fuse_open_in inarg;
+ 	FUSE_ARGS(args);
+@@ -48,6 +49,11 @@
+ 	args.out_numargs = 1;
+ 	args.out_args[0].size = sizeof(*outargp);
+ 	args.out_args[0].value = outargp;
++	if (fm->fc->vial && opcode == FUSE_OPEN) {
++		args.out_numargs = 2;
++		args.out_args[1].size = sizeof(*attrp);
++		args.out_args[1].value = attrp;
++	}
+ 
+ 	return fuse_simple_request(fm, &args);
+ }
+@@ -154,7 +160,8 @@
+ 		struct fuse_open_out *outargp = &ff->args->open_outarg;
+ 		int err;
+ 
+-		err = fuse_send_open(fm, nodeid, open_flags, opcode, outargp);
++		err = fuse_send_open(fm, nodeid, open_flags, opcode, outargp,
++				     &ff->args->open_attr);
+ 		if (!err) {
+ 			ff->fh = outargp->fh;
+ 			ff->open_flags = outargp->open_flags;
+@@ -252,6 +259,7 @@
+ 	bool is_truncate = (file->f_flags & O_TRUNC) && fc->atomic_o_trunc;
+ 	bool is_wb_truncate = is_truncate && fc->writeback_cache;
+ 	bool dax_truncate = is_truncate && FUSE_IS_DAX(inode);
++	u64 attr_version;
+ 
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+@@ -273,23 +281,41 @@
+ 	if (is_wb_truncate || dax_truncate)
+ 		fuse_set_nowrite(inode);
+ 
++	attr_version = fuse_get_attr_version(fc);
+ 	err = fuse_do_open(fm, get_node_id(inode), file, false);
+ 	if (!err) {
+ 		ff = file->private_data;
++		/* Forgets what's cached if someone else changed the file */
++		if (fc->vial)
++			fuse_change_attributes(inode, &ff->args->open_attr.attr,
++					       NULL,
++					       ATTR_TIMEOUT(&ff->args->open_attr),
++					       attr_version);
+ 		err = fuse_finish_open(inode, file);
+ 		if (err)
+ 			fuse_sync_release(fi, ff, file->f_flags);
+-		else if (is_truncate)
++		else if (is_truncate && !fc->vial)
+ 			fuse_truncate_update_attr(inode, file);
+ 	}
+ 
+ 	if (is_wb_truncate || dax_truncate)
+ 		fuse_release_nowrite(inode);
+ 	if (!err) {
++		bool drop = fc->vial && (is_truncate ||
++					 !(ff->open_flags & FOPEN_KEEP_CACHE));
++
++		if (drop) {
++			spin_lock(&fi->lock);
++			vial_drop_soon(inode);
++			spin_unlock(&fi->lock);
++			vial_drop_begin(inode);
++		}
+ 		if (is_truncate)
+ 			truncate_pagecache(inode, 0);
+ 		else if (!(ff->open_flags & FOPEN_KEEP_CACHE))
+ 			invalidate_inode_pages2(inode->i_mapping);
++		if (drop)
++			vial_drop_end(inode);
+ 	}
+ out_unlock:
+ 	if (dax_truncate)
+@@ -1079,6 +1105,11 @@
+ 	args->out_numargs = 1;
+ 	args->out_args[0].size = sizeof(ia->write.out);
+ 	args->out_args[0].value = &ia->write.out;
++	if (ia->write.in.write_flags & FUSE_WRITE_VIAL_TELL) {
++		args->out_numargs = 2;
++		args->out_args[1].size = sizeof(ia->write.attr);
++		args->out_args[1].value = &ia->write.attr;
++	}
+ }
+ 
+ static unsigned int fuse_write_flags(struct kiocb *iocb)
+@@ -1089,6 +1120,11 @@
+ 		flags |= O_DSYNC;
+ 	if (iocb->ki_flags & IOCB_SYNC)
+ 		flags |= O_SYNC;
++	/* Vial goes by this, and pwritev2() can ask for the other way. */
++	if (iocb->ki_flags & IOCB_APPEND)
++		flags |= O_APPEND;
++	else
++		flags &= ~O_APPEND;
+ 
+ 	return flags;
+ }
+@@ -1139,14 +1175,63 @@
+ 	return ret;
+ }
+ 
++/* A write is about to put content into the cache. Called under fi->lock. */
++static void vial_write_begin(struct inode *inode, struct fuse_io_args *ia)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	fi->vial_busy++;
++	ia->write.version = fuse_get_attr_version(get_fuse_conn(inode));
++	/* If someone is emptying the cache already, that counts as well. */
++	ia->write.drops = fi->vial_drops - !!fi->vial_dropping;
++}
++
++/*
++ * A write is done. If it @changed the file, the Mac counted that once. If Vial
++ * says what the file is like now and only we changed it, this takes that over
++ * and returns true. Otherwise the attributes have to be looked up.
++ */
++static bool vial_write_end(struct inode *inode, struct fuse_io_args *ia,
++			   bool changed)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct fuse_attr_out *out = &ia->write.attr;
++	bool fresh = changed &&
++		(ia->write.in.write_flags & FUSE_WRITE_VIAL_TELL) &&
++		(out->attr.flags & FUSE_ATTR_VIAL_COUNT) && out->attr.rdev;
++
++	spin_lock(&fi->lock);
++	fi->vial_busy--;
++	if (changed)
++		fi->vial_ours++;
++	/* The count may not have what else we did meanwhile. */
++	fresh = fresh && !fi->vial_busy &&
++		fi->attr_version <= ia->write.version && fi->vial_count &&
++		out->attr.rdev == fi->vial_count + fi->vial_ours;
++	if (fresh) {
++		fi->vial_count = out->attr.rdev;
++		fi->vial_ours = 0;
++		fuse_change_attributes_common(inode, &out->attr, NULL,
++					      ATTR_TIMEOUT(out), 0, 0);
++		i_size_write(inode, out->attr.size);
++	} else {
++		fi->attr_version = atomic64_inc_return(&fc->attr_version);
++	}
++	ia->write.dropped = fi->vial_drops != ia->write.drops;
++	spin_unlock(&fi->lock);
++	return fresh;
++}
++
+ static ssize_t fuse_send_write_pages(struct fuse_io_args *ia,
+ 				     struct kiocb *iocb, struct inode *inode,
+-				     loff_t pos, size_t count)
++				     loff_t pos, size_t count, bool *fresh)
+ {
+ 	struct fuse_args_pages *ap = &ia->ap;
+ 	struct file *file = iocb->ki_filp;
+ 	struct fuse_file *ff = file->private_data;
+ 	struct fuse_mount *fm = ff->fm;
++	pgoff_t last = (pos + count - 1) >> PAGE_SHIFT;
+ 	unsigned int offset, i;
+ 	bool short_write;
+ 	int err;
+@@ -1162,6 +1247,8 @@
+ 	err = fuse_simple_request(fm, &ap->args);
+ 	if (!err && ia->write.out.size > count)
+ 		err = -EIO;
++	if (fm->fc->vial)
++		*fresh = vial_write_end(inode, ia, !err && ia->write.out.size);
+ 
+ 	short_write = ia->write.out.size < count;
+ 	offset = ap->descs[0].offset;
+@@ -1181,18 +1268,28 @@
+ 			}
+ 			offset = 0;
+ 		}
+-		if (ia->write.folio_locked && (i == ap->num_folios - 1))
++		if ((ia->write.folio_locked && (i == ap->num_folios - 1)) ||
++		    (ia->write.first_locked && i == 0))
+ 			folio_unlock(folio);
+ 		folio_put(folio);
+ 	}
++	/* Someone may have read from the Mac before this was there. */
++	if (ia->write.dropped) {
++		struct fuse_inode *fi = get_fuse_inode(inode);
+ 
++		mutex_lock(&fi->vial_drop_lock);
++		invalidate_inode_pages2_range(inode->i_mapping,
++					      pos >> PAGE_SHIFT, last);
++		mutex_unlock(&fi->vial_drop_lock);
++	}
++
+ 	return err;
+ }
+ 
+ static ssize_t fuse_fill_write_pages(struct fuse_io_args *ia,
+ 				     struct address_space *mapping,
+ 				     struct iov_iter *ii, loff_t pos,
+-				     unsigned int max_folios)
++				     unsigned int max_folios, bool whole)
+ {
+ 	struct fuse_args_pages *ap = &ia->ap;
+ 	struct fuse_conn *fc = get_fuse_conn(mapping->host);
+@@ -1204,6 +1301,9 @@
+ 	num = min(iov_iter_count(ii), fc->max_write);
+ 
+ 	ap->args.in_pages = true;
++	/* With a folio locked, this can't wait for memory of the program. */
++	if (whole && fault_in_iov_iter_readable(ii, num) == num)
++		return -EFAULT;
+ 
+ 	while (num && ap->num_folios < max_folios) {
+ 		size_t tmp;
+@@ -1229,10 +1329,15 @@
+ 		tmp = copy_folio_from_iter_atomic(folio, folio_offset, bytes, ii);
+ 		flush_dcache_folio(folio);
+ 
++		if (whole && tmp < bytes)
++			ia->write.torn = true;
++
+ 		if (!tmp) {
+ 			folio_unlock(folio);
+ 			folio_put(folio);
+ 
++			if (whole)
++				break;
+ 			/*
+ 			 * Ensure forward progress by faulting in
+ 			 * while not holding the folio lock:
+@@ -1263,6 +1368,13 @@
+ 
+ 		if (folio_test_uptodate(folio)) {
+ 			folio_unlock(folio);
++		} else if (whole && ap->num_folios == 1 && num && !offset) {
++			/*
++			 * There's more. What's added to the end of a file has
++			 * to stay together, because a program on the Mac could
++			 * add something too.
++			 */
++			ia->write.first_locked = true;
+ 		} else {
+ 			ia->write.folio_locked = true;
+ 			break;
+@@ -1274,6 +1386,55 @@
+ 	return count > 0 ? count : err;
+ }
+ 
++/*
++ * Fills the pages of a write that has to stay together once more. The first
++ * time, some of the program's memory went away after we had made sure that it
++ * is there, for instance because Linux moved it, and only @count bytes could be
++ * copied. So this copies all of it to memory of ours first, and can wait there.
++ */
++static ssize_t vial_fill_again(struct fuse_io_args *ia,
++			       struct address_space *mapping,
++			       struct iov_iter *ii, loff_t pos,
++			       unsigned int max_folios, ssize_t count)
++{
++	struct fuse_args_pages *ap = &ia->ap;
++	struct fuse_conn *fc = get_fuse_conn(mapping->host);
++	size_t size = min_t(size_t, iov_iter_count(ii) + max(count, 0),
++			    fc->max_write);
++	struct iov_iter all;
++	struct kvec vec;
++	unsigned int i;
++
++	vec.iov_base = kvmalloc(size, GFP_KERNEL);
++	/* Better in two parts than not at all. */
++	if (!vec.iov_base)
++		return count ?: -ENOMEM;
++
++	for (i = 0; i < ap->num_folios; i++) {
++		if ((ia->write.folio_locked && i == ap->num_folios - 1) ||
++		    (ia->write.first_locked && i == 0))
++			folio_unlock(ap->folios[i]);
++		folio_put(ap->folios[i]);
++	}
++	ap->num_folios = 0;
++	ia->write.folio_locked = false;
++	ia->write.first_locked = false;
++	if (count > 0)
++		iov_iter_revert(ii, count);
++
++	vec.iov_len = copy_from_iter(vec.iov_base, size, ii);
++	if (vec.iov_len) {
++		iov_iter_kvec(&all, ITER_SOURCE, &vec, 1, vec.iov_len);
++		count = fuse_fill_write_pages(ia, mapping, &all, pos,
++					      max_folios, true);
++		iov_iter_revert(ii, iov_iter_count(&all));
++	} else {
++		count = -EFAULT;
++	}
++	kvfree(vec.iov_base);
++	return count;
++}
++
+ static inline unsigned int fuse_wr_pages(loff_t pos, size_t len,
+ 				     unsigned int max_pages)
+ {
+@@ -1291,9 +1452,18 @@
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+ 	loff_t pos = iocb->ki_pos;
+ 	loff_t old_size = i_size_read(inode);
++	bool tell = fc->vial && READ_ONCE(fi->vial_looked);
++	bool fresh = false;
+ 	int err = 0;
+ 	ssize_t res = 0;
+ 
++	/*
++	 * To say what the file is like takes the Mac a moment, so it only does
++	 * that for files that someone looks at.
++	 */
++	if (tell)
++		WRITE_ONCE(fi->vial_looked, false);
++
+ 	if (pos > old_size)
+ 		truncate_pagecache_range(inode, old_size, pos - 1);
+ 
+@@ -1313,12 +1483,25 @@
+ 			break;
+ 		}
+ 
+-		count = fuse_fill_write_pages(&ia, mapping, ii, pos, nr_pages);
++		if (fc->vial) {
++			spin_lock(&fi->lock);
++			vial_write_begin(inode, &ia);
++			spin_unlock(&fi->lock);
++		}
++		count = fuse_fill_write_pages(&ia, mapping, ii, pos, nr_pages,
++					      fc->vial && (iocb->ki_flags & IOCB_APPEND));
++		if (ia.write.torn)
++			count = vial_fill_again(&ia, mapping, ii, pos, nr_pages,
++						count);
+ 		if (count <= 0) {
++			if (fc->vial)
++				vial_write_end(inode, &ia, false);
+ 			err = count;
+ 		} else {
++			if (tell)
++				ia.write.in.write_flags = FUSE_WRITE_VIAL_TELL;
+ 			err = fuse_send_write_pages(&ia, iocb, inode,
+-						    pos, count);
++						    pos, count, &fresh);
+ 			if (!err) {
+ 				size_t num_written = ia.write.out.size;
+ 
+@@ -1333,7 +1516,8 @@
+ 		kfree(ap->folios);
+ 	} while (!err && iov_iter_count(ii));
+ 
+-	fuse_write_update_attr(inode, pos, res);
++	if (err || !fresh)
++		fuse_write_update_attr(inode, pos, res);
+ 	clear_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
+ 
+ 	if (!res)
+@@ -1916,6 +2100,8 @@
+ 	args->force = true;
+ 	args->nocreds = true;
+ 
++	if (fm->fc->vial)
++		vial_write_begin(wpa->inode, &wpa->ia);
+ 	err = fuse_simple_background(fm, args, GFP_ATOMIC);
+ 	if (err == -ENOMEM) {
+ 		spin_unlock(&fi->lock);
+@@ -1924,8 +2110,11 @@
+ 	}
+ 
+ 	/* Fails on broken connection only */
+-	if (unlikely(err))
++	if (unlikely(err)) {
++		if (fm->fc->vial)
++			fi->vial_busy--;
+ 		goto out_free;
++	}
+ 
+ 	return;
+ 
+@@ -1975,6 +2164,8 @@
+ 	 * Do this only if writeback_cache is not enabled.  If writeback_cache
+ 	 * is enabled, we trust local ctime/mtime.
+ 	 */
++	if (fc->vial)
++		vial_write_end(inode, &wpa->ia, !error && wpa->ia.write.out.size);
+ 	if (!fc->writeback_cache)
+ 		fuse_invalidate_attr_mask(inode, FUSE_STATX_MODIFY);
+ 	spin_lock(&fi->lock);
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -198,6 +198,26 @@
+ 
+ 	/** Lock to protect write related fields */
+ 	spinlock_t lock;
++
++	/*
++	 * How often the file had been changed on the Mac when what's cached
++	 * was right, or 0 if we don't know. What we did since then: writes
++	 * that are done, and those under way. Protected by fi->lock.
++	 */
++	u32 vial_count;
++	u32 vial_ours;
++	u32 vial_busy;
++	/*
++	 * How many are emptying the cache of the file right now, how often that
++	 * began, and what vial_count is going to be when it's done.
++	 */
++	u32 vial_dropping;
++	u32 vial_drops;
++	u32 vial_next;
++	/* They take turns. */
++	struct mutex vial_drop_lock;
++	/* Someone looked at the file since our last write. */
++	bool vial_looked;
+ 
+ #ifdef CONFIG_FUSE_DAX
+ 	/*
+@@ -305,12 +325,22 @@
+ 
+ union fuse_file_args {
+ 	/* Used during open() */
+-	struct fuse_open_out open_outarg;
++	struct {
++		struct fuse_open_out open_outarg;
++		struct fuse_attr_out open_attr;
++	};
+ 	/* Used during release() */
+ 	struct fuse_release_args release_args;
+ };
+ 
+ #define FUSE_ARGS(args) struct fuse_args args = {}
++
++/* Stands for whoever looks, as owner and as group */
++#define FUSE_CALLER 0x7ffffff0
++/* The attributes have how often the file was changed, instead of a device */
++#define FUSE_ATTR_VIAL_COUNT (1 << 2)
++/* Say what the file is like after this write */
++#define FUSE_WRITE_VIAL_TELL (1u << 31)
+ 
+ /** The request IO state (for asynchronous processing) */
+ struct fuse_io_priv {
+@@ -449,6 +479,13 @@
+ 	void (*send_req)(struct fuse_iqueue *fiq, struct fuse_req *req);
+ 
+ 	/**
++	 * Get the answer right here, without a request, and return true. The
++	 * result of the request is in @ret then. Optional
++	 */
++	bool (*call)(struct fuse_iqueue *fiq, struct fuse_args *args,
++		     ssize_t *ret);
++
++	/**
+ 	 * Clean up when fuse_iqueue is destroyed
+ 	 */
+ 	void (*release)(struct fuse_iqueue *fiq);
+@@ -827,6 +864,12 @@
+ 	/* Propagate syncfs() to server */
+ 	unsigned int sync_fs:1;
+ 
++	/*
++	 * The server is Vial, which says what became of a file when it opens
++	 * and writes it, and has FUSE_CALLER own what belongs to its user.
++	 */
++	unsigned int vial:1;
++
+ 	/* Initialize security xattrs when creating a new inode */
+ 	unsigned int init_security:1;
+ 
+@@ -1105,7 +1148,13 @@
+ 		struct {
+ 			struct fuse_write_in in;
+ 			struct fuse_write_out out;
++			struct fuse_attr_out attr;
++			u64 version;
++			u32 drops;
++			bool dropped;
+ 			bool folio_locked;
++			bool first_locked;
++			bool torn;
+ 		} write;
+ 	};
+ 	struct fuse_args_pages ap;
+@@ -1167,6 +1216,11 @@
+ void fuse_change_attributes(struct inode *inode, struct fuse_attr *attr,
+ 			    struct fuse_statx *sx,
+ 			    u64 attr_valid, u64 attr_version);
++
++bool vial_still_right(struct inode *inode, struct fuse_attr *attr, bool raced);
++void vial_drop_soon(struct inode *inode);
++void vial_drop_begin(struct inode *inode);
++void vial_drop_end(struct inode *inode);
+ 
+ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
+ 				   struct fuse_statx *sx,
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -110,6 +110,7 @@
+ 	fi->inval_mask = ~0;
+ 	mutex_init(&fi->mutex);
+ 	spin_lock_init(&fi->lock);
++	mutex_init(&fi->vial_drop_lock);
+ 	fi->forget = fuse_alloc_forget();
+ 	if (!fi->forget)
+ 		goto out_free;
+@@ -323,8 +324,94 @@
+ 		return 0;
+ 
+ 	return STATX_MTIME | STATX_CTIME | STATX_SIZE;
++}
++
++/*
++ * Whether what's cached of a file is still right, given what the Mac says about
++ * the file now. The Mac counts how often a file is changed, so that's the case
++ * if there were as many changes as we made. While a program there has the file
++ * mapped to change it, the count is 0.
++ *
++ * With @raced, we changed the file while the Mac answered, so nobody can tell.
++ *
++ * Called under fi->lock, before taking over the attributes. If the answer is
++ * no, the caller has to empty the cache after that, between vial_drop_begin()
++ * and vial_drop_end().
++ */
++bool vial_still_right(struct inode *inode, struct fuse_attr *attr, bool raced)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct timespec64 mtime = inode_get_mtime(inode);
++	u32 count = 0;
++	bool right;
++
++	if (attr->flags & FUSE_ATTR_VIAL_COUNT) {
++		count = attr->rdev;
++		right = count && fi->vial_count &&
++			count == fi->vial_count + fi->vial_ours;
++	} else {
++		/* Some disks don't count, and some answers don't say. */
++		right = !fi->vial_ours && mtime.tv_sec == attr->mtime &&
++			mtime.tv_nsec == attr->mtimensec;
++		if (right)
++			count = fi->vial_count;
++	}
++	if (raced || fi->vial_busy) {
++		right = false;
++		count = 0;
++	}
++	/*
++	 * Without any content, there's nothing that could be wrong. But while
++	 * someone empties the cache, a CPU may still see what was mapped.
++	 */
++	right = !fi->vial_dropping && (!READ_ONCE(inode->i_mapping->nrpages) ||
++		(right && inode->i_size == attr->size));
++	fi->vial_ours = 0;
++	fi->vial_count = right ? count : 0;
++	if (!right) {
++		fi->vial_next = count;
++		vial_drop_soon(inode);
++	}
++	return right;
++}
++
++/*
++ * Whoever takes content out of the cache says so here first, under fi->lock. A
++ * write puts its content into the cache and then sends it to the Mac. If it's
++ * taken out in between and read from the Mac again, that's the old content, and
++ * the write has to take it out once more.
++ */
++void vial_drop_soon(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	fi->vial_dropping++;
++	fi->vial_drops++;
+ }
+ 
++/*
++ * Only one empties the cache of a file at a time. A second one would find a page
++ * that isn't mapped anymore, and be done before the first one has told all CPUs
++ * so. That can take long when the Mac stops the CPU that has to tell them.
++ */
++void vial_drop_begin(struct inode *inode)
++{
++	mutex_lock(&get_fuse_inode(inode)->vial_drop_lock);
++}
++
++void vial_drop_end(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	mutex_unlock(&fi->vial_drop_lock);
++	spin_lock(&fi->lock);
++	if (!--fi->vial_dropping && fi->vial_next) {
++		fi->vial_count = fi->vial_next;
++		fi->vial_next = 0;
++	}
++	spin_unlock(&fi->lock);
++}
++
+ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr,
+ 				     struct fuse_statx *sx, u64 attr_valid,
+ 				     u64 attr_version, u64 evict_ctr)
+@@ -334,6 +421,7 @@
+ 	u32 cache_mask;
+ 	loff_t oldsize;
+ 	struct timespec64 old_mtime;
++	bool right = fc->vial;
+ 
+ 	spin_lock(&fi->lock);
+ 	/*
+@@ -361,6 +449,21 @@
+ 	}
+ 
+ 	old_mtime = inode_get_mtime(inode);
++	if (fc->vial && S_ISREG(inode->i_mode)) {
++		if (!(attr->flags & FUSE_ATTR_VIAL_COUNT) && fi->vial_count &&
++		    inode->i_mapping->nrpages &&
++		    (fi->vial_ours || old_mtime.tv_sec != attr->mtime ||
++		     old_mtime.tv_nsec != attr->mtimensec)) {
++			/*
++			 * It has changed, but maybe only we did that. Whoever
++			 * needs to know has to ask for the count.
++			 */
++			fuse_invalidate_attr(inode);
++			spin_unlock(&fi->lock);
++			return;
++		}
++		right = vial_still_right(inode, attr, false);
++	}
+ 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
+ 				      evict_ctr);
+ 
+@@ -374,9 +477,11 @@
+ 		i_size_write(inode, attr->size);
+ 	spin_unlock(&fi->lock);
+ 
+-	if (!cache_mask && S_ISREG(inode->i_mode)) {
++	if (!cache_mask && S_ISREG(inode->i_mode) && !right) {
+ 		bool inval = false;
+ 
++		if (fc->vial)
++			vial_drop_begin(inode);
+ 		if (oldsize != attr->size) {
+ 			truncate_pagecache(inode, attr->size);
+ 			if (!fc->explicit_inval_data)
+@@ -391,12 +496,15 @@
+ 			 * Auto inval mode also checks and invalidates if mtime
+ 			 * has changed.
+ 			 */
+-			if (!timespec64_equal(&old_mtime, &new_mtime))
++			if (fc->vial ||
++			    !timespec64_equal(&old_mtime, &new_mtime))
+ 				inval = true;
+ 		}
+ 
+ 		if (inval)
+ 			invalidate_inode_pages2(inode->i_mapping);
++		if (fc->vial)
++			vial_drop_end(inode);
+ 	}
+ 
+ 	if (IS_ENABLED(CONFIG_FUSE_DAX))
+@@ -568,6 +676,8 @@
+ 	fi = get_fuse_inode(inode);
+ 	spin_lock(&fi->lock);
+ 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
++	if (fc->vial && offset >= 0)
++		vial_drop_soon(inode);
+ 	spin_unlock(&fi->lock);
+ 
+ 	fuse_invalidate_attr(inode);
+@@ -578,8 +688,12 @@
+ 			pg_end = -1;
+ 		else
+ 			pg_end = (offset + len - 1) >> PAGE_SHIFT;
++		if (fc->vial)
++			vial_drop_begin(inode);
+ 		invalidate_inode_pages2_range(inode->i_mapping,
+ 					      pg_start, pg_end);
++		if (fc->vial)
++			vial_drop_end(inode);
+ 	}
+ 	iput(inode);
+ 	return 0;
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -4,7 +4,11 @@
+  * Copyright (C) 2018 Red Hat, Inc.
+  */
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/fs.h>
++#include <linux/fsnotify.h>
++#include <linux/namei.h>
++#include <linux/sizes.h>
+ #include <linux/dax.h>
+ #include <linux/pci.h>
+ #include <linux/interrupt.h>
+@@ -72,6 +76,7 @@
+ 	struct dax_device *dax_dev;
+ 
+ 	unsigned int *mq_map; /* index = cpu id, value = request vq id */
++	struct vial_call *calls; /* index = cpu id */
+ 
+ 	/* DAX memory window where file contents are mapped */
+ 	void *window_kaddr;
+@@ -195,6 +200,8 @@
+ 	kfree(vfs->tag);
+ 	kfree(vfs->mq_map);
+ 	kfree(vfs->vqs);
++	if (vfs->calls)
++		free_pages_exact(vfs->calls, nr_cpu_ids * PAGE_SIZE);
+ 	kfree(vfs);
+ }
+ 
+@@ -528,31 +535,185 @@
+ 	return 0;
+ }
+ 
+-/* Work function for hiprio completion */
+-static void virtio_fs_hiprio_done_work(struct work_struct *work)
+-{
+-	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+-						 done_work);
+-	struct virtqueue *vq = fsvq->vq;
++/*
++ * What happened to a file on the Mac. Vial's device sends these through the queue
++ * that's otherwise for what's urgent.
++ */
++struct vial_news {
++	__le64 parent;
++	__le64 node;
++	__le32 what;		/* FS_CREATE and so on */
++	__le32 cookie;
++	__le32 len;
++	char name[NAME_MAX + 1];
++};
+ 
+-	/* Free completed FUSE_FORGET requests */
+-	spin_lock(&fsvq->lock);
+-	do {
+-		unsigned int len;
+-		void *req;
++#define VIAL_NEWS_BUFFERS 64
++#define VIAL_NEWS_NAMES (FS_CREATE | FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO)
+ 
+-		virtqueue_disable_cb(vq);
++/*
++ * The file that we know by a name where there's another one now, if someone
++ * watches it.
++ */
++static struct inode *vial_replaced(struct fuse_conn *fc, u64 parent, u64 node,
++				   struct qstr *name)
++{
++	struct inode *dir = fuse_ilookup(fc, parent, NULL);
++	struct dentry *alias = dir ? d_find_alias(dir) : NULL;
++	struct dentry *entry = NULL;
++	struct inode *old = NULL;
+ 
+-		while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
+-			kfree(req);
+-			dec_in_flight_req(fsvq);
+-		}
+-	} while (!virtqueue_enable_cb(vq));
+-
+-	if (!list_empty(&fsvq->queued_reqs))
+-		schedule_work(&fsvq->dispatch_work);
++	if (alias) {
++		name->hash = full_name_hash(alias, name->name, name->len);
++		entry = d_lookup(alias, name);
++	}
++	if (entry) {
++		spin_lock(&entry->d_lock);
++		if (d_really_is_positive(entry) &&
++		    get_node_id(d_inode(entry)) != node &&
++		    READ_ONCE(d_inode(entry)->i_fsnotify_marks))
++			old = igrab(d_inode(entry));
++		spin_unlock(&entry->d_lock);
++	}
++	dput(entry);
++	dput(alias);
++	iput(dir);
++	return old;
++}
+ 
+-	spin_unlock(&fsvq->lock);
++/* A file that we don't know yet, though someone watches its folder. */
++static struct inode *vial_look_up(struct inode *dir, struct qstr *name)
++{
++	struct dentry *alias = d_find_alias(dir);
++	struct inode *inode = NULL;
++	struct dentry *entry;
++
++	if (!alias)
++		return NULL;
++	entry = lookup_noperm_positive_unlocked(name, alias);
++	if (!IS_ERR(entry)) {
++		inode = igrab(d_inode(entry));
++		dput(entry);
++	}
++	dput(alias);
++	return inode;
++}
++
++/* Forget what we know about the file, and tell the programs that watch it. */
++static void vial_tell(struct fuse_conn *fc, struct vial_news *news)
++{
++	static const u32 order[] = {
++		FS_CREATE, FS_MOVED_TO, FS_MODIFY, FS_CLOSE_WRITE, FS_ATTRIB,
++		FS_MOVED_FROM, FS_DELETE,
++	};
++	u64 parent = le64_to_cpu(news->parent);
++	u64 node = le64_to_cpu(news->node);
++	u32 what = le32_to_cpu(news->what);
++	u32 dir_flag = what & FS_ISDIR;
++	struct qstr name = QSTR_INIT(news->name,
++				     min(le32_to_cpu(news->len), NAME_MAX));
++	struct inode *dir, *inode, *old = NULL;
++	int i;
++
++	down_read(&fc->killsb);
++	if (what & (FS_CREATE | FS_MOVED_TO))
++		old = vial_replaced(fc, parent, node, &name);
++	if (what & VIAL_NEWS_NAMES)
++		fuse_reverse_inval_entry(fc, parent, 0, &name, FUSE_EXPIRE_ONLY);
++	fuse_reverse_inval_inode(fc, parent, -1, 0);
++	fuse_reverse_inval_inode(fc, node, what & FS_MODIFY ? 0 : -1, 0);
++
++	dir = fuse_ilookup(fc, parent, NULL);
++	inode = fuse_ilookup(fc, node, NULL);
++	if (!inode && dir && READ_ONCE(dir->i_fsnotify_marks) &&
++	    what & (FS_MODIFY | FS_ATTRIB))
++		inode = vial_look_up(dir, &name);
++	for (i = 0; i < ARRAY_SIZE(order); i++) {
++		u32 event = order[i] | dir_flag;
++
++		if (!(what & order[i]))
++			continue;
++		if (!(order[i] & VIAL_NEWS_NAMES)) {
++			if (inode)
++				fsnotify(event | FS_EVENT_ON_CHILD, inode,
++					 FSNOTIFY_EVENT_INODE, dir, &name,
++					 inode, 0);
++		} else if (dir) {
++			fsnotify(event, dir, FSNOTIFY_EVENT_INODE, dir, &name,
++				 NULL, le32_to_cpu(news->cookie));
++		}
++	}
++	if (inode && what & FS_MOVE_SELF)
++		fsnotify_inode(inode, FS_MOVE_SELF);
++	if (inode && what & FS_DELETE_SELF)
++		fsnotify_inoderemove(inode);
++	if (old) {
++		/* It may only have another name now. */
++		fuse_invalidate_attr(old);
++		if (fuse_update_attributes(old, NULL, STATX_BASIC_STATS) == -ESTALE)
++			fsnotify_inoderemove(old);
++	}
++	iput(old);
++	iput(inode);
++	iput(dir);
++	up_read(&fc->killsb);
++}
++
++static int vial_await_news(struct virtio_fs_vq *fsvq, struct vial_news *news)
++{
++	struct scatterlist sg;
++
++	sg_init_one(&sg, news, sizeof(*news));
++	return virtqueue_add_inbuf(fsvq->vq, &sg, 1, news, GFP_ATOMIC);
++}
++
++/* Work function for the queue that brings news */
++static void vial_news_work(struct work_struct *work)
++{
++	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
++						 done_work);
++	struct vial_news *news;
++	bool kick = false;
++
++	for (;;) {
++		struct fuse_conn *fc = NULL;
++		unsigned int len;
++
++		spin_lock(&fsvq->lock);
++		news = virtqueue_get_buf(fsvq->vq, &len);
++		if (fsvq->connected && fsvq->fud)
++			fc = fsvq->fud->fc;
++		spin_unlock(&fsvq->lock);
++		if (!news)
++			break;
++		if (fc && len > offsetof(struct vial_news, name))
++			vial_tell(fc, news);
++		spin_lock(&fsvq->lock);
++		kick |= !vial_await_news(fsvq, news);
++		spin_unlock(&fsvq->lock);
++	}
++
++	/* The device may have more than there was room for. */
++	if (kick)
++		virtqueue_kick(fsvq->vq);
++}
++
++/* The device doesn't look at the queue before it's ready, so there's no kick. */
++static int vial_start_news(struct virtio_device *vdev, struct virtio_fs_vq *fsvq)
++{
++	struct vial_news *news;
++	int i, ret;
++
++	news = devm_kcalloc(&vdev->dev, VIAL_NEWS_BUFFERS, sizeof(*news),
++			    GFP_KERNEL);
++	if (!news)
++		return -ENOMEM;
++	for (i = 0; i < VIAL_NEWS_BUFFERS; i++) {
++		ret = vial_await_news(fsvq, &news[i]);
++		if (ret)
++			return ret;
++	}
++	return 0;
+ }
+ 
+ static void virtio_fs_request_dispatch_work(struct work_struct *work)
+@@ -608,6 +769,8 @@
+ 			pr_err("virtio-fs: virtio_fs_enqueue_req() failed %d\n",
+ 			       ret);
+ 			fuse_request_end(req);
++		} else {
++			schedule_work(&fsvq->done_work);
+ 		}
+ 	}
+ }
+@@ -822,18 +985,13 @@
+ 	return true;
+ }
+ 
+-/* Work function for request completion */
+-static void virtio_fs_request_complete(struct fuse_req *req,
+-				       struct virtio_fs_vq *fsvq)
++/* Clears what a short answer leaves of the folios */
++static void virtio_fs_zero_rest(struct fuse_args *args)
+ {
+-	struct fuse_args *args;
+ 	struct fuse_args_pages *ap;
+ 	unsigned int len, i, thislen;
+ 	struct folio *folio;
+ 
+-	args = req->args;
+-	copy_args_from_argbuf(args, req);
+-
+ 	if (args->out_pages && args->page_zeroing) {
+ 		len = args->out_args[args->out_numargs - 1].size;
+ 		ap = container_of(args, typeof(*ap), args);
+@@ -847,9 +1005,179 @@
+ 			} else {
+ 				len -= thislen;
+ 			}
++		}
++	}
++}
++
++/*
++ * Most requests don't need a queue. The CPU that has one calls Vial, which
++ * answers it before the call returns. Each CPU has a page for that.
++ */
++struct vial_call {
++	/* The start of fuse_in_header, but who asks doesn't matter to Vial. */
++	__le32 len;
++	__le32 opcode;
++	__le64 unique;
++	__le64 nodeid;
++	__le32 num_pieces;
++	__le32 for_answer;	/* and not for the request */
++	__le32 ready;		/* Vial knows this page */
++	__le32 unused;
++	char args[1536 - sizeof(struct fuse_in_header)];
++
++	struct fuse_out_header out;
++	char back[1536 - sizeof(struct fuse_out_header)];
++
++	/* Where the content of files is */
++	struct {
++		__le64 at;
++		__le64 len;
++	} pieces[64];
++};
++static_assert(sizeof(struct vial_call) == PAGE_SIZE);
++static_assert(offsetof(struct vial_call, args) == sizeof(struct fuse_in_header));
++
++/* Tells Vial which page this CPU uses */
++#define VIAL_CALL_PAGE ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,		\
++					  ARM_SMCCC_SMC_64,		\
++					  ARM_SMCCC_OWNER_VENDOR_HYP, 0x100)
++
++static bool vial_call_ready(struct vial_call *call)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_1_1_hvc(VIAL_CALL_PAGE, virt_to_phys(call), &res);
++	call->ready = cpu_to_le32(res.a0 == SMCCC_RET_SUCCESS);
++	return call->ready;
++}
++
++/* Returns how many pieces there are, or -1 if that's too many */
++static int vial_add_pieces(struct vial_call *call, struct fuse_args *args,
++			   unsigned int left)
++{
++	struct fuse_args_pages *ap = container_of(args, typeof(*ap), args);
++	phys_addr_t end = 0;
++	unsigned int i;
++	int n = 0;
++
++	for (i = 0; i < ap->num_folios && left; i++) {
++		unsigned int len = min(ap->descs[i].length, left);
++		phys_addr_t at = PFN_PHYS(folio_pfn(ap->folios[i])) +
++				 ap->descs[i].offset;
++
++		if (n && at == end) {
++			le64_add_cpu(&call->pieces[n - 1].len, len);
++		} else {
++			if (n == ARRAY_SIZE(call->pieces))
++				return -1;
++			call->pieces[n].at = cpu_to_le64(at);
++			call->pieces[n].len = cpu_to_le64(len);
++			n++;
+ 		}
++		end = at + len;
++		left -= len;
+ 	}
++	return n;
++}
+ 
++/* Takes over the answer, and returns the error in it */
++static int vial_take_answer(struct vial_call *call, struct fuse_args *args)
++{
++	unsigned int num_out = args->out_numargs - args->out_pages;
++	struct fuse_arg *last = &args->out_args[args->out_numargs - 1];
++	unsigned int expected = sizeof(call->out) +
++				fuse_len_args(args->out_numargs, args->out_args);
++	unsigned int i, size, left, len = call->out.len;
++	int error = call->out.error;
++	char *from = call->back;
++
++	if (error) {
++		if (len != sizeof(call->out) || error > 0 ||
++		    error <= -ERESTARTSYS)
++			return -EIO;
++		return error;
++	}
++	if (len < sizeof(call->out) || len > expected ||
++	    (len < expected &&
++	     (!args->out_argvar || expected - len > last->size)))
++		return -EIO;
++
++	left = len - sizeof(call->out);
++	for (i = 0; i < num_out; i++) {
++		size = min(args->out_args[i].size, left);
++		memcpy(args->out_args[i].value, from, size);
++		from += size;
++		if (i != args->out_numargs - 1)
++			left -= size;
++	}
++	if (args->out_argvar)
++		last->size = left;
++	return 0;
++}
++
++static bool vial_call(struct fuse_iqueue *fiq, struct fuse_args *args,
++		      ssize_t *ret)
++{
++	struct virtio_fs *fs = fiq->priv;
++	unsigned int num_in = args->in_numargs - args->in_pages;
++	unsigned int num_out = args->out_numargs - args->out_pages;
++	unsigned int i, size = 0;
++	struct vial_call *call;
++	int pieces = 0;
++
++	if (!fs->calls || (args->in_pages && args->out_pages) ||
++	    fuse_len_args(num_in, (struct fuse_arg *)args->in_args) >
++	    sizeof(call->args) ||
++	    fuse_len_args(num_out, args->out_args) > sizeof(call->back))
++		return false;
++
++	/* Nobody else may use the page of this CPU before we have the answer. */
++	call = &fs->calls[get_cpu()];
++	if (args->in_pages)
++		pieces = vial_add_pieces(call, args, args->in_args[num_in].size);
++	else if (args->out_pages)
++		pieces = vial_add_pieces(call, args, args->out_args[num_out].size);
++	if (pieces < 0 || (!call->ready && !vial_call_ready(call)))
++		goto queue;
++
++	for (i = 0; i < num_in; i++) {
++		memcpy(call->args + size, args->in_args[i].value,
++		       args->in_args[i].size);
++		size += args->in_args[i].size;
++	}
++	call->len = cpu_to_le32(offsetof(struct vial_call, args) + size);
++	call->opcode = cpu_to_le32(args->opcode);
++	call->nodeid = cpu_to_le64(args->nodeid);
++	call->num_pieces = cpu_to_le32(pieces);
++	call->for_answer = cpu_to_le32(args->out_pages);
++	call->out.len = 0;
++	/* Vial leaves the registers alone. */
++	asm volatile("hvc #1" : : : "memory");
++	if (!call->out.len)
++		goto queue;
++	*ret = vial_take_answer(call, args);
++	put_cpu();
++
++	if (!*ret) {
++		virtio_fs_zero_rest(args);
++		if (args->out_argvar)
++			*ret = args->out_args[args->out_numargs - 1].size;
++	}
++	return true;
++
++queue:
++	/* It may take long, and Vial hasn't done anything yet. */
++	put_cpu();
++	return false;
++}
++
++/* Completes one request */
++static void virtio_fs_request_complete(struct fuse_req *req,
++				       struct virtio_fs_vq *fsvq)
++{
++	copy_args_from_argbuf(req->args, req);
++	virtio_fs_zero_rest(req->args);
++
+ 	clear_bit(FR_SENT, &req->flags);
+ 
+ 	fuse_request_end(req);
+@@ -867,36 +1195,41 @@
+ 	kfree(w);
+ }
+ 
+-static void virtio_fs_requests_done_work(struct work_struct *work)
++/*
++ * Collect completed requests off the virtqueue.
++ *
++ * Vial's device answers most requests before the notification about them
++ * returns, so whoever notifies it looks here right after. It interrupts for all
++ * the other ones, even though callbacks stay disabled.
++ */
++static void virtio_fs_collect(struct virtio_fs_vq *fsvq, struct list_head *reqs)
+ {
+-	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+-						 done_work);
+ 	struct fuse_pqueue *fpq = &fsvq->fud->pq;
+ 	struct virtqueue *vq = fsvq->vq;
+ 	struct fuse_req *req;
+-	struct fuse_req *next;
+ 	unsigned int len;
+-	LIST_HEAD(reqs);
+ 
+-	/* Collect completed requests off the virtqueue */
+ 	spin_lock(&fsvq->lock);
+-	do {
+-		virtqueue_disable_cb(vq);
+-
+-		while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
+-			if (!virtio_fs_verify_response(req, len)) {
+-				req->out.h.error = -EIO;
+-				req->out.h.len = sizeof(struct fuse_out_header);
+-			}
+-			spin_lock(&fpq->lock);
+-			list_move_tail(&req->list, &reqs);
+-			spin_unlock(&fpq->lock);
++	virtqueue_disable_cb(vq);
++	while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
++		if (!virtio_fs_verify_response(req, len)) {
++			req->out.h.error = -EIO;
++			req->out.h.len = sizeof(struct fuse_out_header);
+ 		}
+-	} while (!virtqueue_enable_cb(vq));
++		spin_lock(&fpq->lock);
++		list_move_tail(&req->list, reqs);
++		spin_unlock(&fpq->lock);
++	}
+ 	spin_unlock(&fsvq->lock);
++}
+ 
+-	/* End requests */
+-	list_for_each_entry_safe(req, next, &reqs, list) {
++static void virtio_fs_end_requests(struct virtio_fs_vq *fsvq,
++				   struct list_head *reqs)
++{
++	struct fuse_req *req;
++	struct fuse_req *next;
++
++	list_for_each_entry_safe(req, next, reqs, list) {
+ 		list_del_init(&req->list);
+ 
+ 		/* blocking async request completes in a worker context */
+@@ -920,6 +1253,16 @@
+ 	spin_unlock(&fsvq->lock);
+ }
+ 
++static void virtio_fs_requests_done_work(struct work_struct *work)
++{
++	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
++						 done_work);
++	LIST_HEAD(reqs);
++
++	virtio_fs_collect(fsvq, &reqs);
++	virtio_fs_end_requests(fsvq, &reqs);
++}
++
+ static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *fs)
+ {
+ 	const struct cpumask *mask, *masks;
+@@ -982,7 +1325,7 @@
+ 		INIT_WORK(&fsvq->dispatch_work,
+ 				virtio_fs_request_dispatch_work);
+ 	} else {
+-		INIT_WORK(&fsvq->done_work, virtio_fs_hiprio_done_work);
++		INIT_WORK(&fsvq->done_work, vial_news_work);
+ 		INIT_WORK(&fsvq->dispatch_work,
+ 				virtio_fs_hiprio_dispatch_work);
+ 	}
+@@ -1045,6 +1388,12 @@
+ 
+ 	for (i = 0; i < fs->nvqs; i++)
+ 		fs->vqs[i].vq = vqs[i];
++
++	ret = vial_start_news(vdev, &fs->vqs[VQ_HIPRIO]);
++	if (ret < 0) {
++		vdev->config->del_vqs(vdev);
++		goto out;
++	}
+ 
+ 	virtio_fs_start_all_queues(fs);
+ out:
+@@ -1195,6 +1544,9 @@
+ 	ret = virtio_fs_read_tag(vdev, fs);
+ 	if (ret < 0)
+ 		goto out;
++	/* Without it, requests go through the queues. */
++	fs->calls = alloc_pages_exact(nr_cpu_ids * PAGE_SIZE,
++				      GFP_KERNEL | __GFP_ZERO);
+ 
+ 	ret = virtio_fs_setup_vqs(vdev, fs);
+ 	if (ret < 0)
+@@ -1299,27 +1651,7 @@
+ 
+ static void virtio_fs_send_forget(struct fuse_iqueue *fiq, struct fuse_forget_link *link)
+ {
+-	struct virtio_fs_forget *forget;
+-	struct virtio_fs_forget_req *req;
+-	struct virtio_fs *fs = fiq->priv;
+-	struct virtio_fs_vq *fsvq = &fs->vqs[VQ_HIPRIO];
+-	u64 unique = fuse_get_unique(fiq);
+-
+-	/* Allocate a buffer for the request */
+-	forget = kmalloc(sizeof(*forget), GFP_NOFS | __GFP_NOFAIL);
+-	req = &forget->req;
+-
+-	req->ih = (struct fuse_in_header){
+-		.opcode = FUSE_FORGET,
+-		.nodeid = link->forget_one.nodeid,
+-		.unique = unique,
+-		.len = sizeof(*req),
+-	};
+-	req->arg = (struct fuse_forget_in){
+-		.nlookup = link->forget_one.nlookup,
+-	};
+-
+-	send_forget_request(fsvq, forget, false);
++	/* Vial doesn't remember what we've looked up. */
+ 	kfree(link);
+ }
+ 
+@@ -1500,7 +1832,8 @@
+ 	}
+ 
+ 	vq = fsvq->vq;
+-	ret = virtqueue_add_sgs(vq, sgs, out_sgs, in_sgs, req, GFP_ATOMIC);
++	/* Without memory for a table of its own, the request takes more room in the queue, or waits for some. */
++	ret = virtqueue_add_sgs(vq, sgs, out_sgs, in_sgs, req, GFP_ATOMIC | __GFP_NOWARN);
+ 	if (ret < 0) {
+ 		spin_unlock(&fsvq->lock);
+ 		goto out;
+@@ -1543,12 +1876,19 @@
+ 	unsigned int queue_id;
+ 	struct virtio_fs *fs;
+ 	struct virtio_fs_vq *fsvq;
++	bool background = test_bit(FR_BACKGROUND, &req->flags);
++	LIST_HEAD(reqs);
+ 	int ret;
+ 
+ 	fuse_request_assign_unique(fiq, req);
+ 
+ 	clear_bit(FR_PENDING, &req->flags);
+ 
++	/*
++	 * Others may wait for answers that the device gives them while it's
++	 * busy with ours, and only we know when they're there.
++	 */
++	preempt_disable();
+ 	fs = fiq->priv;
+ 	queue_id = fs->mq_map[raw_smp_processor_id()];
+ 
+@@ -1559,7 +1899,18 @@
+ 		 queue_id);
+ 
+ 	fsvq = &fs->vqs[queue_id];
+-	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC);
++	/* If there's no memory right now, a worker tries again, and waits for it. */
++	ret = virtio_fs_enqueue_req(fsvq, req, false, GFP_ATOMIC | __GFP_NOWARN);
++	if (ret >= 0 && !background)
++		virtio_fs_collect(fsvq, &reqs);
++	preempt_enable();
++	if (ret >= 0) {
++		/* Whoever sends these may hold locks that ending them needs. */
++		if (background)
++			schedule_work(&fsvq->done_work);
++		else
++			virtio_fs_end_requests(fsvq, &reqs);
++	}
+ 	if (ret < 0) {
+ 		if (ret == -ENOSPC) {
+ 			/*
+@@ -1605,13 +1956,15 @@
+ 	.send_forget	= virtio_fs_send_forget,
+ 	.send_interrupt	= virtio_fs_send_interrupt,
+ 	.send_req	= virtio_fs_send_req,
++	.call		= vial_call,
+ 	.release	= virtio_fs_fiq_release,
+ };
+ 
+ static inline void virtio_fs_ctx_set_defaults(struct fuse_fs_context *ctx)
+ {
+ 	ctx->rootmode = S_IFDIR;
+-	ctx->default_permissions = 1;
++	/* The server decides what's allowed. */
++	ctx->default_permissions = 0;
+ 	ctx->allow_other = 1;
+ 	ctx->max_read = UINT_MAX;
+ 	ctx->blksize = 512;
+@@ -1675,6 +2028,8 @@
+ 
+ 	/* Previous unmount will stop all queues. Start these again */
+ 	virtio_fs_start_all_queues(fs);
++	/* There's no disk that would have to look for what isn't wanted. */
++	sb->s_bdi->ra_pages = SZ_1M / PAGE_SIZE;
+ 	fuse_send_init(fm);
+ 	mutex_unlock(&virtio_fs_mutex);
+ 	return 0;
+@@ -1785,6 +2140,7 @@
+ 	fc->auto_submounts = true;
+ 	fc->sync_fs = true;
+ 	fc->use_pages_for_kvec_io = true;
++	fc->vial = true;
+ 
+ 	/* Tell FUSE to split requests that exceed the virtqueue's size */
+ 	fc->max_pages_limit = min_t(unsigned int, fc->max_pages_limit,
+--- a/fs/fuse/xattr.c
++++ b/fs/fuse/xattr.c
+@@ -60,6 +60,13 @@
+ 	if (fm->fc->no_getxattr)
+ 		return -EOPNOTSUPP;
+ 
++	/*
++	 * The Mac only keeps what's for programs. Linux itself wants to know
++	 * security.capability before each write.
++	 */
++	if (fm->fc->vial && strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN))
++		return -ENODATA;
++
+ 	memset(&inarg, 0, sizeof(inarg));
+ 	inarg.size = size;
+ 	args.opcode = FUSE_GETXATTR;

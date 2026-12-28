@@ -1,0 +1,82 @@
+Don't mask every exception around stack changes without a shadow call stack.
+
+Since 6.17, cpu_switch_to() and call_on_irq_stack() do that, so that nothing
+sees the new stack with the old shadow call stack. We don't have those, nor
+pseudo-NMIs, and both functions run with interrupts off anyway. Each change of
+the mask takes about 10 ns, and a message through TCP needs eight.
+
+--- a/arch/arm64/kernel/entry.S
++++ b/arch/arm64/kernel/entry.S
+@@ -813,6 +813,23 @@
+ 
+ 
+ /*
++ * The stack and the shadow call stack cannot change at once, so nothing may
++ * interrupt that. Without a shadow call stack, the stack changes with a single
++ * instruction, and this would only take time.
++ */
++	.macro	scs_mask_daif, flags
++#ifdef CONFIG_SHADOW_CALL_STACK
++	save_and_disable_daif \flags
++#endif
++	.endm
++
++	.macro	scs_restore_daif, flags
++#ifdef CONFIG_SHADOW_CALL_STACK
++	restore_irq \flags
++#endif
++	.endm
++
++/*
+  * Register switch for AArch64. The callee-saved registers need to be saved
+  * and restored. On entry:
+  *   x0 = previous task_struct (must be preserved across the switch)
+@@ -821,7 +838,7 @@
+  *
+  */
+ SYM_FUNC_START(cpu_switch_to)
+-	save_and_disable_daif x11
++	scs_mask_daif x11
+ 	mov	x10, #THREAD_CPU_CONTEXT
+ 	add	x8, x0, x10
+ 	mov	x9, sp
+@@ -845,7 +862,7 @@
+ 	ptrauth_keys_install_kernel x1, x8, x9, x10
+ 	scs_save x0
+ 	scs_load_current
+-	restore_irq x11
++	scs_restore_daif x11
+ 	ret
+ SYM_FUNC_END(cpu_switch_to)
+ NOKPROBE(cpu_switch_to)
+@@ -872,7 +889,7 @@
+  * Calls func(regs) using this CPU's irq stack and shadow irq stack.
+  */
+ SYM_FUNC_START(call_on_irq_stack)
+-	save_and_disable_daif x9
++	scs_mask_daif x9
+ #ifdef CONFIG_SHADOW_CALL_STACK
+ 	get_current_task x16
+ 	scs_save x16
+@@ -887,10 +904,10 @@
+ 
+ 	/* Move to the new stack and call the function there */
+ 	add	sp, x16, #IRQ_STACK_SIZE
+-	restore_irq x9
++	scs_restore_daif x9
+ 	blr	x1
+ 
+-	save_and_disable_daif x9
++	scs_mask_daif x9
+ 	/*
+ 	 * Restore the SP from the FP, and restore the FP and LR from the frame
+ 	 * record.
+@@ -898,7 +915,7 @@
+ 	mov	sp, x29
+ 	ldp	x29, x30, [sp], #16
+ 	scs_load_current
+-	restore_irq x9
++	scs_restore_daif x9
+ 	ret
+ SYM_FUNC_END(call_on_irq_stack)
+ NOKPROBE(call_on_irq_stack)

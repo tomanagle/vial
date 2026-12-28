@@ -1,0 +1,18 @@
+Give memory of the graphics card to programs in pieces of 16 KB.
+
+The card's memory is memory of the Mac, whose pages have that size, and macOS
+can only put whole ones into the VM. Newer drivers in user space can ask for
+the size, but most images don't have those. The pieces follow each other in a
+region that starts at such a page, so all of them do.
+
+--- a/drivers/gpu/drm/virtio/virtgpu_vram.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vram.c
+@@ -200,7 +200,7 @@
+ 	obj = &vram->base.base.base;
+ 	obj->funcs = &virtio_gpu_vram_funcs;
+ 
+-	params->size = PAGE_ALIGN(params->size);
++	params->size = ALIGN(PAGE_ALIGN(params->size), SZ_16K);
+ 	drm_gem_private_object_init(vgdev->ddev, obj, params->size);
+ 
+ 	/* Create fake offset */

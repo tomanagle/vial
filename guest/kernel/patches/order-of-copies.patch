@@ -1,0 +1,69 @@
+Don't wait for the drive each time that a container changes a file of its image.
+
+Overlayfs copies such a file first, and called fsync for each copy. That
+commits ext4's journal, which takes the drive 4 ms. `chown -R` over 1000 files
+took 4.6 s. It only has to make sure that the content is there before the name
+is, and ext4's journal takes care of that once the content was written.
+
+--- a/fs/ext4/super.c
++++ b/fs/ext4/super.c
+@@ -5475,6 +5475,9 @@
+ 		sbi->s_journal = NULL;
+ 		needs_recovery = 0;
+ 	}
++	/* The journal flushes the disk before each commit. */
++	if (sbi->s_journal)
++		sb->s_iflags |= SB_I_KEEPS_ORDER;
+ 
+ 	if (!test_opt(sb, NO_MBCACHE)) {
+ 		sbi->s_ea_block_cache = ext4_xattr_create_cache();
+--- a/fs/overlayfs/copy_up.c
++++ b/fs/overlayfs/copy_up.c
+@@ -240,6 +240,19 @@
+ 	return 0;
+ }
+ 
++/*
++ * A copy gets its name once this is over. After a power cut, there must be
++ * either no copy yet or a whole one. So its content has to be on the disk
++ * before its name. But nobody was told that anything is saved, so there's no
++ * need to wait until it's there for good, which takes milliseconds.
++ */
++static int ovl_save_copy(struct file *file)
++{
++	if (file_inode(file)->i_sb->s_iflags & SB_I_KEEPS_ORDER)
++		return file_write_and_wait_range(file, 0, LLONG_MAX);
++	return vfs_fsync(file, 0);
++}
++
+ static int ovl_sync_file(const struct path *path)
+ {
+ 	struct file *new_file;
+@@ -249,7 +262,7 @@
+ 	if (IS_ERR(new_file))
+ 		return PTR_ERR(new_file);
+ 
+-	err = vfs_fsync(new_file, 0);
++	err = ovl_save_copy(new_file);
+ 	fput(new_file);
+ 
+ 	return err;
+@@ -357,7 +370,7 @@
+ 	}
+ 	/* call fsync once, either now or later along with metadata */
+ 	if (!error && ovl_should_sync(ofs) && datasync)
+-		error = vfs_fsync(new_file, 0);
++		error = ovl_save_copy(new_file);
+ out_fput:
+ 	fput(old_file);
+ 	return error;
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -1498,6 +1498,7 @@
+ #define SB_I_NO_DATA_INTEGRITY	0x00008000 /* fs cannot guarantee data persistence on sync */
+ #define SB_I_MULTIROOT	0x00010000	/* Multiple roots to the dentry tree */
+ #define SB_I_DELETES_NAMES 0x00020000	/* Deletes a name, whatever it stands for */
++#define SB_I_KEEPS_ORDER 0x00040000	/* No name gets to the disk before what was written until then */
+ 
+ /* Possible states of 'frozen' field */
+ enum {

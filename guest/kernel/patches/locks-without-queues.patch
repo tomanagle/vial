@@ -1,0 +1,122 @@
+Don't let a CPU that the host has paused hold up all others that wait for a lock.
+
+Linux on Intel has a lock for this (virt_spin_lock), or asks the host for help
+(paravirtual spinlocks). For arm64 it has neither.
+
+--- a/kernel/locking/Makefile
++++ b/kernel/locking/Makefile
+@@ -24,7 +24,7 @@
+ obj-$(CONFIG_SMP) += spinlock.o
+ obj-$(CONFIG_LOCK_SPIN_ON_OWNER) += osq_lock.o
+ obj-$(CONFIG_PROVE_LOCKING) += spinlock.o
+-obj-$(CONFIG_QUEUED_SPINLOCKS) += qspinlock.o
++obj-$(CONFIG_QUEUED_SPINLOCKS) += vmspinlock.o
+ obj-$(CONFIG_RT_MUTEXES) += rtmutex_api.o
+ obj-$(CONFIG_PREEMPT_RT) += spinlock_rt.o ww_rt_mutex.o
+ obj-$(CONFIG_DEBUG_SPINLOCK) += spinlock.o
+--- a/kernel/locking/vmspinlock.c
++++ b/kernel/locking/vmspinlock.c
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Waiting for a spinlock in a virtual machine. This replaces qspinlock.c.
++ *
++ * The queue there passes a lock on in strict order. When the host has more to do
++ * than it has CPUs, it often has paused the CPU whose turn it is. Then everyone
++ * waits until that one runs again, just to pass the lock on to the next one that
++ * is paused. With 16 CPUs, programs stood still for up to 18 seconds.
++ *
++ * Here, when several CPUs wait, whoever runs takes the lock when it's free. That
++ * alone would leave some of them without it for 30 ms, because a CPU gets it more
++ * easily when it's close to the one that had it last. So one that has waited for
++ * a while is marked as hungry, and the others let it go first. But only for a
++ * moment, as the host may have paused that CPU too.
++ *
++ * A CPU that waits alone is the next one for sure, as in qspinlock.c. Two CPUs
++ * that hand something to each other are faster when they take turns.
++ *
++ * The lock is a word. While it's 0, spin_lock() takes it without coming here.
++ *
++ *   locked    someone has the lock
++ *   pending   someone waits alone. Only that CPU may take the lock now, so a
++ *             plain store is enough for that
++ *   several   others wait, too, so nobody may become pending
++ *   hungry    one of those would like to go first. This is only a request:
++ *             nothing breaks when the others ignore it
++ *
++ * Whoever sets one of the last two takes the lock by changing the whole word to
++ * just "locked", so none of them can stay behind without anybody waiting.
++ */
++#include <linux/smp.h>
++#include <linux/spinlock.h>
++#include <asm/arch_timer.h>
++#include "qspinlock.h"
++
++/* There's no queue, so its bits are free. */
++#define _Q_SEVERAL	(1U << _Q_TAIL_OFFSET)
++#define _Q_HUNGRY	(2U << _Q_TAIL_OFFSET)
++
++/* Hungry after 1/20000 of a second: 50 us. */
++#define HUNGRY		20000
++/* Others let that CPU go first for 1/1000000 of a second: 1 us. */
++#define POLITE		1000000
++/*
++ * Wait for up to this many times an isb before looking again, about 1 us. The
++ * word is often next to what the lock protects, so each look slows down the CPU
++ * that has the lock.
++ */
++#define LONGEST_STEP	128
++
++void __lockfunc queued_spin_lock_slowpath(struct qspinlock *lock, u32 seen)
++{
++	u32 dice = (smp_processor_id() + 1) * 0x9e3779b9, step = 1;
++	u32 second = arch_timer_get_cntfrq();
++	u64 start, free_since = 0, now;
++	bool mine = false;
++	int val, n;
++
++	if (seen == _Q_LOCKED_VAL &&
++	    !(queued_fetch_set_pending_acquire(lock) & _Q_PENDING_MASK)) {
++		smp_cond_load_acquire(&lock->locked, !VAL);
++		clear_pending_set_locked(lock);
++		return;
++	}
++
++	start = __arch_counter_get_cntvct();
++	for (;;) {
++		val = atomic_read(&lock->val);
++		if (val & _Q_LOCKED_PENDING_MASK) {
++			free_since = 0;
++			if (!(val & _Q_HUNGRY) &&
++			    __arch_counter_get_cntvct() - start > second / HUNGRY)
++				mine = !(atomic_fetch_or_relaxed(_Q_SEVERAL | _Q_HUNGRY,
++								 &lock->val) & _Q_HUNGRY);
++			else if (!(val & _Q_SEVERAL))
++				atomic_or(_Q_SEVERAL, &lock->val);
++		} else {
++			if ((val & _Q_HUNGRY) && !mine) {
++				now = __arch_counter_get_cntvct();
++				if (!free_since)
++					free_since = now;
++				if (now - free_since < second / POLITE) {
++					cpu_relax();
++					continue;
++				}
++			}
++			if (atomic_try_cmpxchg_acquire(&lock->val, &val, _Q_LOCKED_VAL))
++				return;
++		}
++
++		if (mine) {
++			cpu_relax();
++			continue;
++		}
++		/* Any numbers do, as long as the CPUs don't all look at once. */
++		dice = dice * 1664525 + 1013904223;
++		for (n = (dice >> 16) % step; n >= 0; n--)
++			isb();
++		if (step < LONGEST_STEP)
++			step *= 2;
++	}
++}
++EXPORT_SYMBOL(queued_spin_lock_slowpath);

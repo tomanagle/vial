@@ -1,0 +1,69 @@
+Let compact_memory also use what's only kept for later.
+
+Each CPU has lists of free pages, so that it doesn't need a lock for every
+one. They hold more here than elsewhere, because more-memory.patch keeps more
+memory free: 87 MB in all after many connections were busy. Slab caches keep
+empty slabs in the same way. To compaction those pages look used, so the
+pieces around them never get whole, and the host doesn't get them back: after
+a hard test in a small VM that was 170 MB.
+
+Whoever writes to compact_memory wants everything together, so this empties
+the caches and the lists before, as Linux does before it takes a block of
+memory offline, and the lists again after moving things.
+
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -25,6 +25,7 @@
+ #include <linux/psi.h>
+ #include <linux/cpuset.h>
+ #include "internal.h"
++#include "slab.h"
+ 
+ #ifdef CONFIG_COMPACTION
+ /*
+@@ -2942,6 +2943,9 @@
+ 
+ 	/* Flush pending updates to the LRU lists */
+ 	lru_add_drain_all();
++	/* What slab caches and CPUs keep for later is free, but would look used. */
++	slab_shrink_all();
++	drain_all_pages(NULL);
+ 
+ 	for_each_online_node(nid) {
+ 		ret = compact_node(NODE_DATA(nid), false);
+@@ -2949,6 +2953,8 @@
+ 			return ret;
+ 	}
+ 
++	/* What was freed on the way is on those lists again. */
++	drain_all_pages(NULL);
+ 	return 0;
+ }
+ 
+--- a/mm/slab.h
++++ b/mm/slab.h
+@@ -461,6 +461,7 @@
+ int __kmem_cache_shutdown(struct kmem_cache *);
+ void __kmem_cache_release(struct kmem_cache *);
+ int __kmem_cache_shrink(struct kmem_cache *);
++void slab_shrink_all(void);
+ void slab_kmem_cache_release(struct kmem_cache *);
+ 
+ struct seq_file;
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -8443,6 +8443,14 @@
+ 	return 0;
+ }
+ 
++/* Every cache gives back the slabs that it only keeps for later. */
++void slab_shrink_all(void)
++{
++	cpus_read_lock();
++	slab_mem_going_offline_callback();
++	cpus_read_unlock();
++}
++
+ static int slab_mem_going_online_callback(int nid)
+ {
+ 	struct kmem_cache_node *n;
