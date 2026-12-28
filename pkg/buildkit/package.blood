@@ -1,0 +1,4 @@
+Package {
+    name: "buildkit"
+    deps: [ Dep { name: "oci" } ]
+}

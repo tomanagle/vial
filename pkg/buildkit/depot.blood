@@ -1,0 +1,60 @@
+namespace buildkit
+
+/// Where BuildKit can leave images for us, and find ours: a registry that only it can reach.
+pub struct Depot {
+    /// A host and a port, and then something that keeps others out.
+    pub address: str
+}
+
+/// Stands for the name of an image that has none.
+const UNTAGGED: str = "vial.untagged"
+
+/// What an image is called there. `name` is in full and has a tag.
+pub fn Depot.name(d: Depot, r: oci.Reference) -> str {
+    // Only the first part of a name can have a port in it.
+    "${d.address}/${r.domain.replace(":", "__")}/${r.path}:${r.tag}"
+}
+
+/// What to call one that has no name. `serial` tells it from others that are built meanwhile.
+fn Depot.untagged(d: Depot, serial: str) -> str { "${d.address}/$UNTAGGED/image:$serial" }
+
+/// The name that everyone else knows, for what's between the address and the tag. `.None` if it has none.
+pub fn read_name(path: str, tag: str) -> Option<str> {
+    let parts = path.split_once("/") ?? return .None
+    if parts.before == UNTAGGED { return .None }
+    .Some("${parts.before.replace("__", ":")}/${parts.after}:$tag")
+}
+
+/// Changes a text for people so that it has the names they know. It never gets longer.
+fn Depot.clean(d: Depot, text: str) -> str {
+    let start = "${d.address}/"
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let at = rest.find(start) ?? break
+        let before = rest[0..at].clone()
+        let after = rest[at + start.len()..rest.len()].clone()
+        let end = std.text.find_byte_from(after, 0) { c => c == ',' || c == ' ' || c == '"' } ?? after.len()
+        let name = after[0..end].clone()
+        rest = after[end..after.len()].clone()
+        let untagged = name.starts_with(UNTAGGED)
+        // That's what Docker says at this point. For us, that's when the image is there too.
+        if (try before.strip_suffix(PUSHING)) is .Ok(first) {
+            let checksum = name.find("@") ?? name.len()
+            out.push(first)
+            out.push(if untagged { "storing ${name[std.num.min(checksum + 1, name.len())..name.len()]}" } else { "naming to ${known(name[0..checksum].clone())}" })
+            continue
+        }
+        out.push(before)
+        if !untagged { out.push(known(name)) }
+    }
+    out.push(rest)
+    out
+}
+
+const PUSHING: str = "pushing manifest for "
+
+priv fn known(name: str) -> str {
+    let slash = name.find("/") ?? name.len()
+    "${name[0..slash].clone().replace("__", ":")}${name[slash..name.len()]}"
+}

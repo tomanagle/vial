@@ -1,0 +1,121 @@
+/// What it takes to talk to BuildKit, and to stand between it and the `docker` command. It's all about
+/// bytes: whoever uses it has the connections.
+namespace buildkit
+
+/// The bytes aren't what they should be.
+@derive(Copy, Eq)
+pub struct Malformed {}
+
+/// A field of a message in Google's protobuf format, by where it is in the message.
+@derive(Copy)
+struct Field {
+    number: u64
+    kind: u64
+    /// The field as a whole.
+    start: u64
+    end: u64
+    /// What's in it, for text and inner messages.
+    from: u64
+}
+
+const NUMBER: u64 = 0
+const FIXED_64: u64 = 1
+/// Text, bytes or an inner message.
+const BYTES: u64 = 2
+const FIXED_32: u64 = 5
+
+/// All fields of a message, in their order.
+fn read_fields(m: [u8]) -> Vec<Field> fails { Malformed } {
+    let out: Vec<Field> = []
+    let at: u64 = 0
+    while at < m.len {
+        let start = at
+        let tag = read_number(m, mut at)?
+        let from = at
+        let size = match tag & 7 {
+            NUMBER => {
+                let _ = read_number(m, mut at)?
+                0
+            }
+            FIXED_64 => 8
+            BYTES => {
+                let n = read_number(m, mut at)?
+                from = at
+                n
+            }
+            FIXED_32 => 4
+            _ => fail Malformed {}
+        }
+        if size > m.len - at { fail Malformed {} }
+        at += size
+        out.push(Field { number: tag >> 3, kind: tag & 7, start, end: at, from })
+    }
+    out
+}
+
+/// Seven bits in each byte, the lowest first.
+fn read_number(m: [u8], mut at: u64) -> u64 fails { Malformed } {
+    let n: u64 = 0
+    for i in 0u64..10 {
+        if at >= m.len { fail Malformed {} }
+        let b = m[at].to_u64()
+        at += 1
+        if i == 9 && b > 1 { fail Malformed {} }
+        n |= (b & 0x7f) << (i * 7)
+        if b < 0x80 { return n }
+    }
+    fail Malformed {}
+}
+
+fn push_number(mut out: std.bytes.Bytes, n: u64) {
+    let left = n
+    while left >= 0x80 {
+        out.push_byte((left & 0x7f | 0x80).to_u8())
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+fn push_number_field(mut out: std.bytes.Bytes, number: u64, value: u64) {
+    push_number(mut out, number << 3 | NUMBER)
+    push_number(mut out, value)
+}
+
+fn push_field(mut out: std.bytes.Bytes, number: u64, content: [u8]) {
+    push_number(mut out, number << 3 | BYTES)
+    push_number(mut out, content.len)
+    out.push_bytes(content)
+}
+
+/// Adds a field that everyone skips, so that a message gets exactly `size` bytes longer.
+fn push_filler(mut out: std.bytes.Bytes, size: u64) {
+    assert size == 0 || size >= FILLER_MIN
+    if size == 0 { return }
+    push_number(mut out, FILLER << 3 | BYTES)
+    let left = size - FILLER_MIN
+    // Always three bytes, even for small numbers.
+    for i in 0u64..3 { out.push_byte((left >> (i * 7) & 0x7f | (if i < 2 { 0x80 } else { 0 })).to_u8()) }
+    for _ in 0..left { out.push_byte(0) }
+}
+
+/// A number that no message of BuildKit has.
+const FILLER: u64 = 1000
+const FILLER_MIN: u64 = 5
+
+/// One entry of a map from text to text.
+fn read_entry(m: [u8]) -> (str, str) fails { Malformed } {
+    let (key, value) = ("", "")
+    for f in read_fields(m)? {
+        if f.kind != BYTES { continue }
+        let text = std.bytes.to_str(m[f.from..f.end]) ?? fail Malformed {}
+        if f.number == 1 { key = text } else if f.number == 2 { value = text }
+    }
+    (key, value)
+}
+
+fn push_entry(mut out: std.bytes.Bytes, number: u64, key: str, value: str) {
+    let entry = std.bytes.Bytes.new()
+    push_field(mut entry, 1, key)
+    push_field(mut entry, 2, value)
+    push_field(mut out, number, entry.view_of())
+}

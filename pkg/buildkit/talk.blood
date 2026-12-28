@@ -1,0 +1,206 @@
+namespace buildkit
+
+/// One call to BuildKit, on a connection of its own: what we say, and what it answers.
+pub struct Talk {
+    from_builder: std.bytes.Bytes
+    pub to_builder: std.bytes.Bytes
+    /// What we want to say that BuildKit has no room for yet.
+    waiting: std.bytes.Bytes
+    /// The start of a message.
+    said: std.bytes.Bytes
+    /// Whole messages that nobody has taken.
+    messages: std.VecDeque<std.bytes.Bytes>
+    /// How much more BuildKit takes, on the connection and in the call.
+    room: i64
+    call_room: i64
+    /// How much a new call may send. It changes for calls that are going on too.
+    first_room: i64
+    /// How much arrived that BuildKit doesn't know we took.
+    taken: u64
+    ending: bool
+    fields: FieldReader
+    /// Fields that aren't all there yet.
+    head: std.bytes.Bytes
+    /// How it went, once we know, and the reason.
+    status: str
+    reason: str
+    /// BuildKit has ended the call.
+    pub over: bool
+}
+
+/// The only call on the connection.
+const CALL: u32 = 1
+/// How much BuildKit may send before we say that there's more room.
+const OUR_ROOM: u32 = 4194304
+
+/// `method` is one of BuildKit's, such as `Solve`. `about` is what else to say about the call.
+pub fn Talk.new(method: str, about: [(str, str)]) -> Talk {
+    let empty = std.bytes.Bytes.new()
+    let t = Talk {
+        from_builder: empty.clone(), to_builder: empty.clone(), waiting: empty.clone(), said: empty.clone(), messages: std.VecDeque.new()
+        room: FIRST_ROOM, call_room: FIRST_ROOM, first_room: FIRST_ROOM, taken: 0, ending: false, fields: FieldReader.new(), head: empty, status: "", reason: "", over: false
+    }
+    t.to_builder.push_str(GREETING)
+    let settings = std.bytes.Bytes.new()
+    let (may_push, first_room): (u16, u16) = (2, 4)
+    settings.push_u16_be(may_push)
+    settings.push_u32_be(0)
+    settings.push_u16_be(first_room)
+    settings.push_u32_be(OUR_ROOM)
+    push_frame(mut t.to_builder, SETTINGS, 0, 0, settings.view_of())
+    push_more_room(mut t.to_builder, 0, OUR_ROOM.to_u64() - FIRST_ROOM.cast_unsigned())
+    let head = std.bytes.Bytes.new()
+    for (name, value) in [
+        (":method", "POST"), (":scheme", "http"), (":path", "$CONTROL/$method"), (":authority", "localhost"), ("content-type", "application/grpc"), ("te", "trailers")
+    ] { push_named(mut head, name, value) }
+    for (name, value) in about { push_named(mut head, name, value) }
+    let from: u64 = 0
+    while from < head.len() {
+        let to = std.num.min(from + FRAME_MAX, head.len())
+        push_frame(mut t.to_builder, if from == 0 { HEADERS } else { CONTINUATION }, if to == head.len() { HEAD_ENDS } else { 0 }, CALL, head.view_range(from, to))
+        from = to
+    }
+    t
+}
+
+pub fn Talk.send(mut t: Talk, message: [u8]) {
+    t.waiting.push_byte(0)
+    t.waiting.push_u32_be(message.len.to_u32())
+    t.waiting.push_bytes(message)
+    t.go_on()
+}
+
+/// There's nothing more to say.
+pub fn Talk.finish(mut t: Talk) {
+    t.ending = true
+    t.go_on()
+}
+
+/// How much of it hasn't left yet.
+pub fn Talk.unsent(t: Talk) -> u64 { t.to_builder.len() + t.waiting.len() }
+
+priv fn Talk.go_on(mut t: Talk) {
+    let at: u64 = 0
+    while at < t.waiting.len() {
+        let room = std.num.max(std.num.min(t.room, t.call_room), 0).cast_unsigned()
+        let n = std.num.min(std.num.min(t.waiting.len() - at, FRAME_MAX), room)
+        if n == 0 { break }
+        push_frame(mut t.to_builder, DATA, 0, CALL, t.waiting.view_range(at, at + n))
+        t.room -= n.cast_signed()
+        t.call_room -= n.cast_signed()
+        at += n
+    }
+    t.waiting.consume(at)
+    if t.ending && t.waiting.is_empty() {
+        push_frame(mut t.to_builder, DATA, LAST, CALL, [])
+        t.ending = false
+    }
+}
+
+/// Takes what BuildKit sent.
+pub fn Talk.hear(mut t: Talk, bytes: [u8]) fails { Malformed } {
+    t.from_builder.push_bytes(bytes)
+    let input = std.mem.take(mut t.from_builder)
+    let at: u64 = 0
+    while first_frame(input.view_range(at, input.len())) is .Some(f) {
+        let end = at + FRAME_HEAD + f.size
+        t.take_frame(f, input.view_range(at + FRAME_HEAD, end))?
+        at = end
+    }
+    input.consume(at)
+    t.from_builder = input
+}
+
+priv fn Talk.take_frame(mut t: Talk, f: Frame, content: [u8]) fails { Malformed } {
+    match f.kind {
+        SETTINGS if f.flags & ACKNOWLEDGED == 0 => {
+            if read_room(content)? is .Some(room) {
+                t.call_room += room - t.first_room
+                t.first_room = room
+            }
+            push_frame(mut t.to_builder, SETTINGS, ACKNOWLEDGED, 0, [])
+            t.go_on()
+        }
+        PING if f.flags & ACKNOWLEDGED == 0 => push_frame(mut t.to_builder, PING, ACKNOWLEDGED, 0, content)
+        MORE_ROOM => {
+            if content.len != 4 { fail Malformed {} }
+            let more = (std.bytes.load_u32_be(content, 0) & 0x7fffffff).to_i64()
+            if f.call == 0 { t.room += more } else { t.call_room += more }
+            t.go_on()
+        }
+        DATA => {
+            t.taken += f.size
+            if t.taken >= OUR_ROOM.to_u64() / 4 {
+                push_more_room(mut t.to_builder, 0, t.taken)
+                push_more_room(mut t.to_builder, CALL, t.taken)
+                t.taken = 0
+            }
+            t.said.push_bytes(inside(f, content)?)
+            t.unwrap()?
+            if f.flags & LAST != 0 { t.over = true }
+        }
+        HEADERS | CONTINUATION => {
+            t.head.push_bytes(if f.kind == HEADERS { inside(f, content)? } else { content })
+            if t.head.len() > SOLVE_MAX { fail Malformed {} }
+            if f.flags & HEAD_ENDS != 0 { t.read_head()? }
+            if f.kind == HEADERS && f.flags & LAST != 0 { t.over = true }
+        }
+        RESET | GO_AWAY => t.over = true
+        _ => {}
+    }
+}
+
+/// Takes the messages that are all there.
+priv fn Talk.unwrap(mut t: Talk) fails { Malformed } {
+    let at: u64 = 0
+    while t.said.len() - at >= 5 {
+        let b = t.said.view_range(at, t.said.len())
+        let size = std.bytes.load_u32_be(b, 1).to_u64() + 5
+        if b[0] != 0 || size > SOLVE_MAX { fail Malformed {} }
+        if b.len < size { break }
+        let message = std.bytes.Bytes.new()
+        message.push_bytes(b[5..size])
+        t.messages.push_back(message)
+        at += size
+    }
+    t.said.consume(at)
+}
+
+priv fn Talk.read_head(mut t: Talk) fails { Malformed } {
+    let head = std.mem.take(mut t.head)
+    for f in t.fields.read(head.view_of())? {
+        match f.name.clone().into_str_lossy() {
+            "grpc-status" => t.status = f.value.clone().into_str_lossy()
+            "grpc-message" => t.reason = plain_reason(f.value.view_of())
+            _ => {}
+        }
+    }
+}
+
+/// Everything but plain letters comes as `%` and the byte's number.
+priv fn plain_reason(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < b.len {
+        if b[at] == '%' && at + 2 < b.len {
+            let byte = std.enc.hex_decode_vec(std.bytes.to_str(b[at + 1..at + 3]) ?? "") ?? []
+            if byte.len() == 1 {
+                out.push_byte(byte[0])
+                at += 3
+                continue
+            }
+        }
+        out.push_byte(b[at])
+        at += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The next message from BuildKit, if one is there.
+pub fn Talk.next(mut t: Talk) -> Option<std.bytes.Bytes> { t.messages.pop_front() }
+
+/// Why the call failed, once it's over. `.None` if it didn't.
+pub fn Talk.failure(t: Talk) -> Option<str> {
+    if t.status == "0" { return .None }
+    if t.reason.is_empty() { .Some("BuildKit stopped answering") } else { .Some(t.reason.clone()) }
+}

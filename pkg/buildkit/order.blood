@@ -1,0 +1,125 @@
+namespace buildkit
+
+/// Something to build with a Dockerfile, for those who can't put it in BuildKit's words themselves.
+pub struct Order {
+    /// Tells it from other builds.
+    pub serial: str
+    /// Where BuildKit can ask for files and passwords, or empty.
+    pub session: str
+    /// How to build it, such as `("target", "app")`.
+    pub options: Vec<(str, str)>
+    /// The kind of result, or empty for none, and what else to say about that.
+    pub result: str
+    pub result_options: Vec<(str, str)>
+    /// The programs that it runs may use the network of BuildKit itself.
+    pub shares_network: bool
+    /// The image should tell later builds which steps it's from.
+    pub remembers: bool
+}
+
+/// An order for Docker's own store.
+pub fn Order.new(serial: str) -> Order {
+    Order { serial: serial.clone(), session: "", options: [], result: INTO_DOCKER, result_options: [], shares_network: false, remembers: false }
+}
+
+/// A request for `Solve`.
+pub fn Order.request(o: Order, depot: Depot, local: [Local]) -> std.bytes.Bytes fails { Malformed } {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, 1, o.serial)
+    if !o.session.is_empty() { push_field(mut out, 5, o.session) }
+    push_field(mut out, 6, "dockerfile.v0")
+    for (name, value) in o.options { push_entry(mut out, 7, name, value) }
+    if o.remembers {
+        let (exports, kind): (u64, u64) = (4, 1)
+        let entry = std.bytes.Bytes.new()
+        push_field(mut entry, kind, "inline")
+        let cache = std.bytes.Bytes.new()
+        push_field(mut cache, exports, entry.view_of())
+        push_field(mut out, 8, cache.view_of())
+    }
+    if o.shares_network { push_field(mut out, 9, "network.host") }
+    if !o.result.is_empty() { Exporter { kind: o.result.clone(), attributes: o.result_options.clone() }.push(mut out) }
+    rewrite_solve(out.view_of(), depot, local, o.serial)?
+}
+
+/// A request for `Status`, which tells how a build is going.
+pub fn status_request(serial: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, 1, serial)
+    out
+}
+
+/// What the answer to `Solve` says about the result, such as its `containerimage.digest`.
+pub fn read_result(m: [u8]) -> Map<str, str> fails { Malformed } {
+    let out: Map<str, str> = Map.new()
+    for f in read_fields(m)? {
+        if f.number != 1 || f.kind != BYTES { continue }
+        let (key, value) = read_entry(m[f.from..f.end])?
+        out.insert(key, value)
+    }
+    out
+}
+
+/// What happened since the last time.
+pub struct Progress {
+    pub steps: Vec<Step>
+    pub output: Vec<Output>
+}
+
+pub struct Step {
+    pub id: str
+    /// Such as `[build 2/3] RUN make`.
+    pub name: str
+    pub started: bool
+    pub cached: bool
+}
+
+/// What a program wrote.
+pub struct Output { pub errors: bool, pub text: std.bytes.Bytes }
+
+/// Takes the depot's names out of what `Status` says.
+pub fn clean_status(m: [u8], depot: Depot) -> std.bytes.Bytes fails { Malformed } { clean_answer(m, .Status, depot)? }
+
+/// Reads a part of the answer to `Status`.
+pub fn read_progress(m: [u8]) -> Progress fails { Malformed } {
+    let out = Progress { steps: [], output: [] }
+    for f in read_fields(m)? {
+        if f.kind != BYTES { continue }
+        let part = m[f.from..f.end]
+        if f.number == 1 { out.steps.push(read_step(part)?) } else if f.number == 3 { out.output.push(read_output(part)?) }
+    }
+    out
+}
+
+priv fn read_step(m: [u8]) -> Step fails { Malformed } {
+    let s = Step { id: "", name: "", started: false, cached: false }
+    for f in read_fields(m)? {
+        let part = m[f.from..f.end]
+        match f.number {
+            1 if f.kind == BYTES => s.id = read_text(part)?
+            3 if f.kind == BYTES => s.name = read_text(part)?
+            4 if f.kind == NUMBER => {
+                let at: u64 = 0
+                s.cached = read_number(part, mut at)? != 0
+            }
+            5 => s.started = true
+            _ => {}
+        }
+    }
+    s
+}
+
+priv fn read_output(m: [u8]) -> Output fails { Malformed } {
+    let o = Output { errors: false, text: std.bytes.Bytes.new() }
+    let to_errors: u64 = 2
+    for f in read_fields(m)? {
+        let part = m[f.from..f.end]
+        if f.number == 3 && f.kind == NUMBER {
+            let at: u64 = 0
+            o.errors = read_number(part, mut at)? == to_errors
+        } else if f.number == 4 && f.kind == BYTES {
+            o.text.push_bytes(part)
+        }
+    }
+    o
+}

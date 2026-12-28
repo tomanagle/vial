@@ -1,0 +1,100 @@
+namespace buildkit
+
+/// Something BuildKit keeps to make later builds faster. Times are in nanoseconds since 1970.
+@derive(Eq)
+pub struct Kept {
+    pub id: str
+    pub parents: Vec<str>
+    /// Such as `regular` or `source.local`.
+    pub kind: str
+    pub about: str
+    pub in_use: bool
+    /// It takes the same space as an image or another one of these.
+    pub shared: bool
+    pub size: u64
+    pub created: Option<i64>
+    pub last_used: Option<i64>
+    pub uses: u64
+}
+
+/// What to get rid of. With nothing here, it's what no build could need again.
+@derive(std.Default)
+pub struct Clearing {
+    /// Conditions such as `type==regular`, with commas between them.
+    pub filter: str
+    pub all: bool
+    /// Keeps what was in use within so many nanoseconds.
+    pub keep_ns: u64
+    /// Bytes to keep in any case, to have at most, and to leave free on the disk.
+    pub reserved: u64
+    pub at_most: u64
+    pub leave_free: u64
+}
+
+pub fn Clearing.request(c: Clearing) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if !c.filter.is_empty() { push_field(mut out, 1, c.filter) }
+    for (number, value) in [(2u64, if c.all { 1u64 } else { 0 }), (3, c.keep_ns), (4, c.reserved), (5, c.at_most), (6, c.leave_free)] {
+        if value != 0 { push_number_field(mut out, number, value) }
+    }
+    out
+}
+
+/// Reads the answer to `DiskUsage`.
+pub fn read_usage(m: [u8]) -> Vec<Kept> fails { Malformed } {
+    let out: Vec<Kept> = []
+    for f in read_fields(m)? {
+        if f.number == 1 && f.kind == BYTES { out.push(read_kept(m[f.from..f.end])?) }
+    }
+    out
+}
+
+/// Reads what `Prune` says for each thing that it removed.
+pub fn read_kept(m: [u8]) -> Kept fails { Malformed } {
+    let out = Kept { id: "", parents: [], kind: "", about: "", in_use: false, shared: false, size: 0, created: .None, last_used: .None, uses: 0 }
+    for f in read_fields(m)? {
+        let part = m[f.from..f.end]
+        if f.kind == NUMBER {
+            let at: u64 = 0
+            let n = read_number(part, mut at)?
+            match f.number {
+                3 => out.in_use = n != 0
+                // A size that isn't known is below zero.
+                4 => out.size = if n > MOST { 0 } else { n }
+                8 => out.uses = n
+                11 => out.shared = n != 0
+                _ => {}
+            }
+            continue
+        }
+        if f.kind != BYTES { continue }
+        match f.number {
+            1 => out.id = read_text(part)?
+            6 => out.created = .Some(read_time(part)?)
+            7 => out.last_used = .Some(read_time(part)?)
+            9 => out.about = read_text(part)?
+            10 => out.kind = read_text(part)?
+            12 => out.parents.push(read_text(part)?)
+            _ => {}
+        }
+    }
+    out
+}
+
+const MOST: u64 = 0x7fffffffffffffff
+
+fn read_text(b: [u8]) -> str fails { Malformed } { std.bytes.to_str(b) ?? fail Malformed {} }
+
+/// A point in time, which comes as seconds and nanoseconds.
+fn read_time(m: [u8]) -> i64 fails { Malformed } {
+    let (seconds, rest): (u64, u64) = (0, 0)
+    for f in read_fields(m)? {
+        if f.kind != NUMBER { continue }
+        let at: u64 = 0
+        let n = read_number(m[f.from..f.end], mut at)?
+        if f.number == 1 { seconds = n } else if f.number == 2 { rest = n }
+    }
+    // Before 1970, or after 2262, isn't worth a failure.
+    if seconds > MOST / 1000000000 - 1 || rest >= 1000000000 { return 0 }
+    (seconds * 1000000000 + rest).cast_signed()
+}

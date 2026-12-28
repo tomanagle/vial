@@ -1,0 +1,38 @@
+namespace buildkit
+
+/// Carries a build's session to BuildKit. That's a connection in the other direction, on which BuildKit
+/// asks for the files of the project and for passwords. `docker` opens it on its own, and BuildKit wants
+/// it inside a call: as messages with a part of the stream in each.
+pub struct Tunnel {
+    pub talk: Talk
+    pub to_client: std.bytes.Bytes
+}
+
+/// How much of the stream goes into one message. With everything around it, that just fits in a frame.
+const PIECE: u64 = 16375
+
+/// `about` are the fields that say what the session is and what it can do.
+pub fn Tunnel.new(about: [(str, str)]) -> Tunnel { Tunnel { talk: Talk.new("Session", about), to_client: std.bytes.Bytes.new() } }
+
+/// Takes what the client sent.
+pub fn Tunnel.hear_client(mut t: Tunnel, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = std.num.min(bytes.len - at, PIECE)
+        let message = std.bytes.Bytes.with_capacity(n + 4)
+        push_field(mut message, 1, bytes[at..at + n])
+        t.talk.send(message.view_of())
+        at += n
+    }
+}
+
+/// Takes what BuildKit sent.
+pub fn Tunnel.hear_builder(mut t: Tunnel, bytes: [u8]) fails { Malformed } {
+    t.talk.hear(bytes)?
+    while t.talk.next() is .Some(message) {
+        let m = message.view_of()
+        for field in read_fields(m)? {
+            if field.number == 1 && field.kind == BYTES { t.to_client.push_bytes(m[field.from..field.end]) }
+        }
+    }
+}

@@ -1,0 +1,576 @@
+namespace buildkit
+
+fn from_hex(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.enc.hex_decode_vec(text.replace(" ", "")) ?? []) }
+
+fn show(fields: Vec<Named>) -> str {
+    let out = ""
+    for f in fields { out.push("${f.name.clone().into_str_lossy()}=${f.value.clone().into_str_lossy()};") }
+    out
+}
+
+test "fields are read like in the standard's examples" {
+    let r = FieldReader.new()
+    // C.4, with codes for letters.
+    assert show(r.read(from_hex("8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff").view_of())?) == ":method=GET;:scheme=http;:path=/;:authority=www.example.com;"
+    assert show(r.read(from_hex("8286 84be 5886 a8eb 1064 9cbf").view_of())?) == ":method=GET;:scheme=http;:path=/;:authority=www.example.com;cache-control=no-cache;"
+    let last = ":method=GET;:scheme=https;:path=/index.html;:authority=www.example.com;custom-key=custom-value;"
+    assert show(r.read(from_hex("8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf").view_of())?) == last
+    assert r.size == 164
+}
+
+test "older fields make room for new ones" {
+    let r = FieldReader.new()
+    // C.2.1 to C.2.4, in a list with room for one field.
+    assert show(r.read(from_hex("3f 21 400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572 040c 2f73 616d 706c 652f 7061 7468 1008 7061 7373 776f 7264 0673 6563 7265 74 82").view_of())?)
+        == "custom-key=custom-header;:path=/sample/path;password=secret;:method=GET;"
+    assert r.limit == 64 && r.size == 55 && r.recent.len() == 1
+    let _ = r.read(from_hex("4001 6101 62").view_of())?
+    assert r.recent.len() == 1 && r.size == 34
+    for bad in ["80", "bf", "c0", "40", "4001", "0001 6185 ff", "ffff ffff ffff", "3fff ffff 7f", "0001 6181 00"] {
+        let fresh = FieldReader.new()
+        assert (try fresh.read(from_hex(bad).view_of())) is .Err(_)
+    }
+}
+
+test "what we pack can be read" {
+    let long = "x".repeat(300)
+    let b = std.bytes.Bytes.new()
+    push_named(mut b, "a", "")
+    push_named(mut b, "bc", long)
+    let r = FieldReader.new()
+    assert show(r.read(b.view_of())?) == "a=;bc=$long;"
+}
+
+fn text_field(number: u64, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, number, text)
+    out
+}
+
+test "messages are read and written" {
+    let m = std.bytes.Bytes.new()
+    push_number_field(mut m, 1, 300)
+    push_field(mut m, 2, "text")
+    push_number_field(mut m, 1000, 0xffffffffffffffff)
+    let all = read_fields(m.view_of())?
+    assert all.len() == 3 && all[1].number == 2 && m.view_range(all[1].from, all[1].end) == b"text" && all[2].number == 1000 && all[2].end == m.len()
+    for bad in ["08", "0a02 61", "0a ffff ffff ffff ffff ff01", "0b", "09 0000", "ff"] { assert (try read_fields(from_hex(bad).view_of())) is .Err(_) }
+    for size in [0u64, 5, 6, 200, 20000] {
+        let filled = m.clone()
+        push_filler(mut filled, size)
+        assert filled.len() == m.len() + size && read_fields(filled.view_of())?.len() == (if size == 0 { 3 } else { 4 })
+    }
+}
+
+fn depot() -> Depot { Depot { address: "127.0.0.1:41/key" } }
+
+test "names in the depot stand for others" {
+    let name = depot().name(oci.Reference.parse("localhost:5000/a/b:1")?)
+    assert name == "127.0.0.1:41/key/localhost__5000/a/b:1"
+    assert read_name("localhost__5000/a/b", "1") == .Some("localhost:5000/a/b:1")
+    assert read_name("docker.io/library/a", "latest") == .Some("docker.io/library/a:latest")
+    assert read_name("vial.untagged/image", "1") is .None && read_name("a", "1") is .None
+}
+
+test "people only see names they know" {
+    let d = depot()
+    assert d.clean("pushing manifest for 127.0.0.1:41/key/docker.io/library/a:1@sha256:00") == "naming to docker.io/library/a:1"
+    assert d.clean("pushing manifest for 127.0.0.1:41/key/vial.untagged/image:9@sha256:00") == "storing sha256:00"
+    assert d.clean("127.0.0.1:41/key/localhost__5000/a:1,b.c/d:2") == "localhost:5000/a:1,b.c/d:2"
+    assert d.clean("127.0.0.1:41/key/vial.untagged/image:9") == ""
+    assert d.clean("failed to push 127.0.0.1:41/key/docker.io/library/a:1: no") == "failed to push docker.io/library/a:1: no"
+    assert d.clean("nothing here") == "nothing here"
+}
+
+/// The parts of a request, with a line for each.
+fn show_solve(m: [u8]) -> Vec<str> fails { Malformed } {
+    let out: Vec<str> = []
+    for f in read_fields(m)? {
+        let content = m[f.from..f.end]
+        match f.number {
+            13 => {
+                let e = read_exporter(content)?
+                let line = e.kind.clone()
+                for (key, value) in e.attributes { line.push(" $key=$value") }
+                out.push(line)
+            }
+            12 => {
+                for rule in read_fields(content)? {
+                    if rule.number != 2 { continue }
+                    let r = content[rule.from..rule.end]
+                    let line = "rule"
+                    for part in read_fields(r)? {
+                        if part.kind != BYTES { continue }
+                        let p = r[part.from..part.end]
+                        let first = read_fields(p)?[0]
+                        line.push(" ${std.bytes.to_str(p[first.from..first.end]) ?? ""}")
+                    }
+                    out.push(line)
+                }
+            }
+            7 => {
+                let (key, value) = read_entry(content)?
+                out.push("$key: $value")
+            }
+            _ => out.push("${f.number}=${std.bytes.to_str(content) ?? ""}")
+        }
+    }
+    out
+}
+
+fn moby(attributes: Vec<(str, str)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    Exporter { kind: "moby", attributes: attributes.clone() }.push(mut out)
+    out
+}
+
+test "images go to the depot" {
+    let named = moby([("name", "docker.io/library/a:1,b.c:5/d:2"), ("other", "x")])
+    assert show_solve(rewrite_solve(named.view_of(), depot(), [], "7")?.view_of())?
+        == ["image other=x name=127.0.0.1:41/key/docker.io/library/a:1,127.0.0.1:41/key/b.c__5/d:2 push=true compression=uncompressed"]
+    assert show_solve(rewrite_solve(moby([]).view_of(), depot(), [], "7")?.view_of())? == ["image name=127.0.0.1:41/key/vial.untagged/image:7 push=true compression=uncompressed"]
+    // One that's published too has to be packed.
+    assert show_solve(rewrite_solve(moby([("name", "b.c/d:2"), ("push", "true")]).view_of(), depot(), [], "7")?.view_of())?
+        == ["image name=127.0.0.1:41/key/b.c/d:2,b.c/d:2 push=true compression=gzip force-compression=true"]
+}
+
+test "other results stay as they are, and old requests work" {
+    let m = text_field(1, "ref")
+    Exporter { kind: "local", attributes: [("dest", "/x")] }.push(mut m)
+    assert rewrite_solve(m.view_of(), depot(), [], "7")?.view_of() == m.view_of()
+    let old = text_field(3, "moby")
+    push_entry(mut old, 4, "name", "docker.io/library/a:1")
+    assert show_solve(rewrite_solve(old.view_of(), depot(), [], "7")?.view_of())? == ["image name=127.0.0.1:41/key/docker.io/library/a:1 push=true compression=uncompressed"]
+    let none = text_field(1, "ref")
+    assert show_solve(rewrite_solve(none.view_of(), depot(), [], "7")?.view_of())? == ["1=ref"]
+}
+
+test "builds start from local images, unless they shouldn't" {
+    let local = [Local { name: "docker.io/library/a:1", origin: "docker.io/library/a@sha256:00", platforms: [oci.Platform.ours()], digest: "" }]
+    let rule = "rule docker-image://docker.io/library/a:1 docker-image://127.0.0.1:41/key/docker.io/library/a:1"
+    for (key, value, takes) in [("image-resolve-mode", "local", true), ("image-resolve-mode", "pull", false), ("platform", "linux/arm64", true)] {
+        let m = std.bytes.Bytes.new()
+        push_entry(mut m, 7, key, value)
+        let got = show_solve(rewrite_solve(m.view_of(), depot(), local, "7")?.view_of())?
+        assert got == (if takes { ["$key: $value", rule.clone()] } else { ["$key: $value"] })
+    }
+    let outside = "rule docker-image://docker.io/library/a:1 docker-image://docker.io/library/a@sha256:00"
+    for both in ["linux/amd64", "linux/arm64, linux/amd64"] {
+        let m = std.bytes.Bytes.new()
+        push_entry(mut m, 7, "platform", both)
+        assert show_solve(rewrite_solve(m.view_of(), depot(), local, "7")?.view_of())? == ["platform: $both", outside.clone()]
+    }
+    let published = moby([("name", "b.c/d:2"), ("push", "true")])
+    let got = show_solve(rewrite_solve(published.view_of(), depot(), local, "7")?.view_of())?
+    assert got[1] == outside
+    // An older frontend asks for what it was told that the name stands for.
+    local[0].digest = "sha256:11"
+    let plain = text_field(1, "ref")
+    assert show_solve(rewrite_solve(plain.view_of(), depot(), local, "7")?.view_of())?
+        == ["1=ref", rule.clone(), "rule docker-image://docker.io/library/a:1@sha256:11 docker-image://127.0.0.1:41/key/docker.io/library/a:1@sha256:11"]
+    assert show_solve(rewrite_solve(published.view_of(), depot(), local, "7")?.view_of())?.len() == 2
+    local[0].digest = ""
+    local[0].origin = ""
+    assert show_solve(rewrite_solve(published.view_of(), depot(), local, "7")?.view_of())?[1] == rule
+}
+
+test "answers keep their length" {
+    let status = std.bytes.Bytes.new()
+    push_field(mut status, 1, "pushing manifest for 127.0.0.1:41/key/docker.io/library/a:1@sha256:00")
+    push_field(mut status, 2, "sha256:11")
+    push_number_field(mut status, 4, 5)
+    let m = std.bytes.Bytes.new()
+    push_field(mut m, 2, status.view_of())
+    push_field(mut m, 3, "127.0.0.1:41/key/ is what a program wrote")
+    let clean = clean_answer(m.view_of(), .Status, depot())?
+    assert clean.len() == m.len()
+    let fields = read_fields(clean.view_of())?
+    assert fields.len() == 3 && fields[2].number == FILLER
+    let inner = clean.view_range(fields[0].from, fields[0].end)
+    let first = read_fields(inner)?[0]
+    assert inner[first.from..first.end] == b"naming to docker.io/library/a:1" && inner[inner.len - 2..] == b"\x20\x05"
+    let answer = std.bytes.Bytes.new()
+    push_entry(mut answer, 1, "image.name", "127.0.0.1:41/key/docker.io/library/a:1")
+    push_entry(mut answer, 1, "digest", "sha256:00")
+    let changed = clean_answer(answer.view_of(), .Solve, depot())?
+    let parts = read_fields(changed.view_of())?
+    assert changed.len() == answer.len() && read_entry(changed.view_range(parts[0].from, parts[0].end))? == ("image.name", "docker.io/library/a:1")
+}
+
+test "a record of how it was built is only for images that leave" {
+    for (push, kept) in [("true", true), ("false", false)] {
+        let m = std.bytes.Bytes.new()
+        push_entry(mut m, 7, "attest:provenance", "mode=min,inline-only=true")
+        m.push_bytes(moby([("name", "b.c/d:2"), ("push", push.clone())]).view_of())
+        let got = show_solve(rewrite_solve(m.view_of(), depot(), [], "7")?.view_of())?
+        assert got.len() == (if kept { 2 } else { 1 }) && got[0].starts_with(if kept { "attest" } else { "image" })
+    }
+    let asked = std.bytes.Bytes.new()
+    push_entry(mut asked, 7, "attest:provenance", "mode=max")
+    asked.push_bytes(moby([]).view_of())
+    assert show_solve(rewrite_solve(asked.view_of(), depot(), [], "7")?.view_of())?[0] == "attest:provenance: mode=max"
+}
+
+/// The frames in `b`: their kind, call, whether it's the last one, and how much is in them.
+fn show_frames(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while first_frame(b[at..]) is .Some(f) {
+        out.push("${f.kind}/${f.call}${if f.flags & LAST != 0 { "." } else { "" }} ${f.size}")
+        at += FRAME_HEAD + f.size
+    }
+    out
+}
+
+fn request_frame(id: u32, path: str) -> std.bytes.Bytes {
+    let head = std.bytes.Bytes.new()
+    push_named(mut head, ":path", path)
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out, HEADERS, HEAD_ENDS, id, head.view_of())
+    out
+}
+
+fn message(m: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_u32_be(m.len.to_u32())
+    out.push_bytes(m)
+    out
+}
+
+test "requests to build are changed on their way" {
+    let g = Gate.new(depot())
+    let hello = std.bytes.Bytes.new()
+    hello.push_str(GREETING)
+    push_frame(mut hello, SETTINGS, 0, 0, [])
+    hello.push_bytes(request_frame(1, "$CONTROL/Solve").view_of())
+    // It arrives in pieces.
+    for n in 0..hello.len() { g.hear_client(hello.view_range(n, n + 1))? }
+    assert g.to_builder.view_of() == hello.view_of() && g.to_client.is_empty()
+    g.to_builder.clear()
+    let asked = message(moby([("name", "docker.io/library/a:1")]).view_of())
+    let half = asked.len() / 2
+    let data = std.bytes.Bytes.new()
+    push_frame(mut data, DATA, 0, 1, asked.view_range(0, half))
+    g.hear_client(data.view_of())?
+    assert g.next_solve() is .None && g.to_builder.is_empty() && show_frames(g.to_client.view_of()) == ["8/0 4", "8/1 4"]
+    g.to_client.clear()
+    data.clear()
+    push_frame(mut data, DATA, LAST, 1, asked.view_range(half, asked.len()))
+    // Another call doesn't wait for it.
+    data.push_bytes(request_frame(3, "$CONTROL/Info").view_of())
+    push_frame(mut data, DATA, LAST, 3, b"12345")
+    g.hear_client(data.view_of())?
+    assert show_frames(g.to_builder.view_of())[1..] == ["0/3. 5"]
+    g.to_builder.clear()
+    let (id, whole) = g.next_solve() ?? fail Malformed {}
+    assert id == 1 && whole.view_of() == asked.view_of() && g.next_solve() is .None
+    g.send_solve(id, whole, [], "7")?
+    let frame = first_frame(g.to_builder.view_of()) ?? fail Malformed {}
+    assert frame.call == 1 && frame.flags == LAST && frame.size + FRAME_HEAD == g.to_builder.len()
+    assert show_solve(g.to_builder.view_range(FRAME_HEAD + 5, g.to_builder.len()))? == ["image name=127.0.0.1:41/key/docker.io/library/a:1 push=true compression=uncompressed"]
+}
+
+test "long requests wait until there's room" {
+    let g = Gate.new(depot())
+    g.greeting = 0
+    g.hear_client(request_frame(1, "$CONTROL/Solve").view_of())?
+    let long = message(text_field(1, "x".repeat(100000)).view_of())
+    let at: u64 = 0
+    while at < long.len() {
+        let to = std.num.min(at + FRAME_MAX, long.len())
+        let data = std.bytes.Bytes.new()
+        push_frame(mut data, DATA, if to == long.len() { LAST } else { 0 }, 1, long.view_range(at, to))
+        g.hear_client(data.view_of())?
+        at = to
+    }
+    g.to_builder.clear()
+    let (id, whole) = g.next_solve() ?? fail Malformed {}
+    g.send_solve(id, whole, [], "7")?
+    assert show_frames(g.to_builder.view_of()) == ["0/1 16384", "0/1 16384", "0/1 16384"]
+    // What comes after it stays behind it, but not what's about the connection.
+    g.hear_client(request_frame(3, "/other").view_of())?
+    let ping = std.bytes.Bytes.new()
+    push_frame(mut ping, PING, 0, 0, b"12345678")
+    g.hear_client(ping.view_of())?
+    assert show_frames(g.to_builder.view_of())[3..] == ["6/0 8"]
+    let more = std.bytes.Bytes.new()
+    push_more_room(mut more, 0, 100000)
+    g.hear_builder(more.view_of())?
+    assert show_frames(g.to_builder.view_of()).len() == 4
+    more.clear()
+    push_more_room(mut more, 1, 100000)
+    g.hear_builder(more.view_of())?
+    let all = show_frames(g.to_builder.view_of())
+    assert all[4..7] == ["0/1 16384", "0/1 16384", "0/1 16384"] && all[7].starts_with("0/1. ") && all[8].starts_with("1/3") && all.len() == 9
+    // The room is only for us.
+    assert g.to_client.view_of().len % 13 == 0
+}
+
+test "a call that's given up leaves nothing behind" {
+    let g = Gate.new(depot())
+    g.greeting = 0
+    g.room = 0
+    g.hear_client(request_frame(1, "$CONTROL/Solve").view_of())?
+    let data = std.bytes.Bytes.new()
+    push_frame(mut data, DATA, LAST, 1, message(text_field(1, "ref").view_of()).view_of())
+    g.hear_client(data.view_of())?
+    let (id, whole) = g.next_solve() ?? fail Malformed {}
+    g.to_builder.clear()
+    g.send_solve(id, whole, [], "7")?
+    assert g.to_builder.is_empty()
+    let reset = std.bytes.Bytes.new()
+    push_frame(mut reset, RESET, 0, 1, b"1234")
+    g.hear_client(reset.view_of())?
+    assert g.to_builder.view_of() == reset.view_of() && g.calls.is_empty()
+}
+
+test "what BuildKit reports has the names that people know" {
+    let g = Gate.new(depot())
+    g.greeting = 0
+    g.hear_client(request_frame(5, "$CONTROL/Status").view_of())?
+    let status = text_field(2, "127.0.0.1:41/key/docker.io/library/a:1")
+    let answer = std.bytes.Bytes.new()
+    push_field(mut answer, 2, status.view_of())
+    let whole = message(answer.view_of())
+    // Two messages, in frames that don't end where they do.
+    let both = whole.clone()
+    both.push_bytes(whole.view_of())
+    let sent = std.bytes.Bytes.new()
+    push_frame(mut sent, DATA, 0, 5, both.view_range(0, 7))
+    push_frame(mut sent, DATA, LAST, 5, both.view_range(7, both.len()))
+    g.hear_builder(sent.view_of())?
+    assert show_frames(g.to_client.view_of()) == ["0/5 ${both.len()}", "0/5. 0"] && g.calls.is_empty()
+    let got = g.to_client.view_range(FRAME_HEAD, FRAME_HEAD + both.len())
+    assert std.bytes.find(got, 0, got.len, "41/key") == got.len && std.bytes.find(got, 0, got.len, "docker.io/library/a:1") < got.len
+}
+
+test "a session keeps to the room that it's given" {
+    let t = Tunnel.new([])
+    let sent = std.bytes.Bytes.new()
+    push_more_room(mut sent, 0, 10000000)
+    for room in [100000u32, 300000, 200000] {
+        let settings = std.bytes.Bytes.new()
+        settings.push_u16_be(4)
+        settings.push_u32_be(room)
+        push_frame(mut sent, SETTINGS, 0, 0, settings.view_of())
+    }
+    t.hear_builder(sent.view_of())?
+    assert t.talk.call_room == 200000
+    t.talk.to_builder.clear()
+    t.hear_client("z".repeat(500000))
+    let used: u64 = 0
+    let at: u64 = 0
+    while first_frame(t.talk.to_builder.view_range(at, t.talk.to_builder.len())) is .Some(f) {
+        used += f.size
+        at += FRAME_HEAD + f.size
+    }
+    assert used == 200000
+}
+
+test "a session goes through a call" {
+    let t = Tunnel.new([("x-docker-expose-session-uuid", "id")])
+    assert (std.bytes.to_str(t.talk.to_builder.view_range(0, GREETING.len())) ?? "") == GREETING
+    let frames = show_frames(t.talk.to_builder.view_range(GREETING.len(), t.talk.to_builder.len()))
+    assert frames.len() == 3 && frames[0] == "4/0 12" && frames[1] == "8/0 4" && frames[2].starts_with("1/1 ")
+    t.talk.to_builder.clear()
+    let long = "y".repeat(80000)
+    t.hear_client(long)
+    t.talk.finish()
+    // The rest waits for more room.
+    assert show_frames(t.talk.to_builder.view_of()).len() == 5 && t.talk.waiting.len() == 80000 + 5 * 8 - FIRST_ROOM.cast_unsigned()
+    let sent = std.bytes.Bytes.new()
+    push_more_room(mut sent, 0, 100000)
+    push_more_room(mut sent, 1, 100000)
+    let one = message(text_field(1, "hello").view_of())
+    push_frame(mut sent, DATA, 0, 1, one.view_range(0, 3))
+    push_frame(mut sent, DATA, 0, 1, one.view_range(3, one.len()))
+    push_frame(mut sent, PING, 0, 0, b"12345678")
+    t.hear_builder(sent.view_of())?
+    assert t.to_client.view_of() == b"hello" && t.talk.waiting.is_empty() && !t.talk.over
+    let all = show_frames(t.talk.to_builder.view_of())
+    assert all.len() == 8 && all[6] == "0/1. 0" && all[7] == "6/0. 8"
+    // Everything the client sent is in there.
+    let other = Talk.new("Session", [])
+    other.hear(t.talk.to_builder.view_of())?
+    let got = std.bytes.Bytes.new()
+    while other.next() is .Some(m) {
+        for field in read_fields(m.view_of())? { got.push_bytes(m.view_range(field.from, field.end)) }
+    }
+    assert got.into_str_lossy() == long
+    sent.clear()
+    push_frame(mut sent, HEADERS, LAST | HEAD_ENDS, 1, [])
+    t.hear_builder(sent.view_of())?
+    assert t.talk.over
+}
+
+/// The fields that start or end an answer.
+fn answer_head(flags: u8, fields: [(str, str)]) -> std.bytes.Bytes {
+    let head = std.bytes.Bytes.new()
+    for (name, value) in fields { push_named(mut head, name, value) }
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out, HEADERS, flags | HEAD_ENDS, 1, head.view_of())
+    out
+}
+
+test "a call that works" {
+    let t = Talk.new("DiskUsage", [])
+    t.send(b"what")
+    t.finish()
+    assert t.unsent() == t.to_builder.len()
+    let sent = answer_head(0, [(":status", "200"), ("content-type", "application/grpc")])
+    push_frame(mut sent, DATA, 0, 1, message(b"one").view_of())
+    push_frame(mut sent, DATA, 0, 1, message(b"two").view_of())
+    sent.push_bytes(answer_head(LAST, [("grpc-status", "0"), ("grpc-message", "")]).view_of())
+    for b in sent.view_of() { t.hear([b])? }
+    assert t.over && t.failure() is .None
+    assert t.next() is .Some(m) && m.view_of() == b"one"
+    assert t.next() is .Some(m) && m.view_of() == b"two"
+    assert t.next() is .None
+}
+
+test "calls that don't work" {
+    let t = Talk.new("Solve", [])
+    t.hear(answer_head(LAST, [(":status", "200"), ("grpc-status", "2"), ("grpc-message", "exit code: 1%25, caf%C3%A9 %")]).view_of())?
+    assert t.over && t.failure() == .Some("exit code: 1%, café %")
+    // It crashed, or somebody ended it.
+    let cut = Talk.new("Solve", [])
+    let sent = std.bytes.Bytes.new()
+    push_frame(mut sent, RESET, 0, 1, b"\x00\x00\x00\x08")
+    cut.hear(sent.view_of())?
+    assert cut.over && cut.failure() == .Some("BuildKit stopped answering")
+    // A message that would never fit.
+    let odd = Talk.new("Solve", [])
+    sent.clear()
+    push_frame(mut sent, DATA, 0, 1, b"\x00\xff\xff\xff\xff")
+    assert (try odd.hear(sent.view_of())) is .Err(_)
+}
+
+/// A time in the form of messages.
+fn time(seconds: u64, rest: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_number_field(mut out, 1, seconds)
+    push_number_field(mut out, 2, rest)
+    out
+}
+
+test "what BuildKit keeps" {
+    let one = text_field(1, "abc")
+    one.push_bytes(text_field(12, "p1").view_of())
+    one.push_bytes(text_field(12, "p2").view_of())
+    one.push_bytes(text_field(9, "mount / from exec").view_of())
+    one.push_bytes(text_field(10, "regular").view_of())
+    for (number, value) in [(3u64, 1u64), (4, 1234567), (8, 3), (11, 1), (2, 1)] { push_number_field(mut one, number, value) }
+    push_field(mut one, 6, time(1766534400, 5).view_of())
+    let whole = std.bytes.Bytes.new()
+    push_field(mut whole, 1, one.view_of())
+    // The size of this one isn't known.
+    let two = text_field(1, "def")
+    push_number_field(mut two, 4, std.u64.MAX)
+    push_field(mut whole, 1, two.view_of())
+    let got = read_usage(whole.view_of())?
+    assert got.len() == 2
+    assert got[0] == Kept {
+        id: "abc", parents: ["p1", "p2"], kind: "regular", about: "mount / from exec", in_use: true, shared: true, size: 1234567
+        created: .Some(1766534400000000005), last_used: .None, uses: 3
+    }
+    assert got[1].id == "def" && got[1].size == 0 && !got[1].in_use
+    for n in 1..one.len() { let _ = try read_kept(one.view_range(0, n)) }
+    assert read_time(time(std.u64.MAX, 0).view_of())? == 0
+}
+
+test "what to clear" {
+    let nothing: Clearing = std.Default.default()
+    assert nothing.request().is_empty()
+    let c = Clearing { filter: "type==regular,shared", all: true, keep_ns: 3600000000000, reserved: 1, at_most: 0, leave_free: 2 }
+    let m = c.request()
+    let got: Vec<u64> = []
+    for f in read_fields(m.view_of())? { got.push(f.number) }
+    assert got == [1, 2, 3, 4, 6]
+}
+
+test "an order for a build" {
+    let o = Order.new("s1")
+    o.session = "s2"
+    o.options.push(("target", "app"))
+    o.result_options.push(("name", "docker.io/library/app:1"))
+    o.shares_network = true
+    o.remembers = true
+    let m = o.request(depot(), [])?
+    let numbers: Vec<u64> = []
+    let texts: Vec<str> = []
+    for f in read_fields(m.view_of())? {
+        numbers.push(f.number)
+        if f.number is 1 | 5 | 6 | 9 { texts.push(read_text(m.view_range(f.from, f.end))?) }
+        if f.number == 13 { assert read_exporter(m.view_range(f.from, f.end))?.kind == "image" }
+    }
+    assert numbers == [1, 5, 6, 7, 8, 9, 13]
+    assert texts == ["s1", "s2", "dockerfile.v0", "network.host"]
+    // Without a result, there's nothing to say about it.
+    let quiet = Order.new("s1")
+    quiet.result = ""
+    let left = quiet.request(depot(), [])?
+    for f in read_fields(left.view_of())? { assert f.number is 1 | 6 }
+}
+
+test "how a build is going" {
+    let step = text_field(1, "sha256:aa")
+    step.push_bytes(text_field(3, "[build 2/3] RUN make").view_of())
+    push_number_field(mut step, 4, 1)
+    push_field(mut step, 5, time(1, 2).view_of())
+    let output = text_field(1, "sha256:aa")
+    push_number_field(mut output, 3, 2)
+    output.push_bytes(text_field(4, "oh no\n").view_of())
+    let m = std.bytes.Bytes.new()
+    push_field(mut m, 1, step.view_of())
+    push_field(mut m, 3, output.view_of())
+    push_field(mut m, 2, b"\x0a\x01x")
+    let p = read_progress(m.view_of())?
+    assert p.steps.len() == 1 && p.output.len() == 1
+    assert p.steps[0].name == "[build 2/3] RUN make" && p.steps[0].started && p.steps[0].cached
+    assert p.output[0].errors && p.output[0].text.view_of() == b"oh no\n"
+    for n in 1..m.len() { let _ = try read_progress(m.view_range(0, n)) }
+    let result = std.bytes.Bytes.new()
+    push_entry(mut result, 1, "containerimage.digest", "sha256:bb")
+    assert (read_result(result.view_of())?.get("containerimage.digest") ?? "") == "sha256:bb"
+}
+
+/// A question on the connection of a session.
+fn question(call: u32, path: str, m: [u8]) -> std.bytes.Bytes {
+    let out = request_frame(call, path)
+    push_frame(mut out, DATA, LAST, call, message(m).view_of())
+    out
+}
+
+test "questions during a build" {
+    let a = Attendant.new([Identity { host: "ghcr.io", name: "me", secret: "word" }, Identity { host: "registry-1.docker.io", name: "", secret: "token" }])
+    let sent = std.bytes.Bytes.new()
+    sent.push_str(GREETING)
+    push_frame(mut sent, SETTINGS, 0, 0, [])
+    sent.push_bytes(question(1, CREDENTIALS, text_field(1, "ghcr.io").view_of()).view_of())
+    sent.push_bytes(question(3, CREDENTIALS, text_field(1, "registry-1.docker.io").view_of()).view_of())
+    sent.push_bytes(question(5, CREDENTIALS, text_field(1, "quay.io").view_of()).view_of())
+    sent.push_bytes(question(7, HEALTH, []).view_of())
+    sent.push_bytes(question(9, "/moby.filesync.v1.Auth/FetchToken", []).view_of())
+    // However it arrives, it comes to the same.
+    let whole = Attendant.new([])
+    std.mem.swap(mut whole.logins, mut a.logins)
+    for n in 0..sent.len() { whole.hear(sent.view_range(n, n + 1))? }
+    let answers: Vec<str> = []
+    let reader = FieldReader.new()
+    let rest = whole.to_builder.view_of()
+    while first_frame(rest) is .Some(f) {
+        let content = rest[FRAME_HEAD..FRAME_HEAD + f.size]
+        if f.kind == DATA {
+            let said = ""
+            for part in read_fields(content[5..])? { said.push(if part.kind == BYTES { "${part.number}=${read_text(content[5..][part.from..part.end])?} " } else { "${part.number} " }) }
+            answers.push("${f.call}: $said")
+        } else if f.kind == HEADERS && f.flags & LAST != 0 {
+            for field in reader.read(content)? { if field.name.view_of() == b"grpc-status" { answers.push("${f.call} ends with ${field.value.to_str()?}") } }
+        }
+        rest = rest[FRAME_HEAD + f.size..]
+    }
+    assert answers == [
+        "1: 1=me 2=word ", "1 ends with 0", "3: 2=token ", "3 ends with 0", "5: ", "5 ends with 0", "7: 1 ", "7 ends with 0", "9 ends with 12"
+    ]
+}

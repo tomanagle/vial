@@ -1,0 +1,388 @@
+namespace buildkit
+
+// Stands between the `docker` command and BuildKit, and changes what they say to each other where that's
+// needed. They speak gRPC, which is messages in HTTP/2. Everything else goes through as it is.
+
+pub struct Gate {
+    depot: Depot
+    /// What arrived and isn't a whole frame yet.
+    from_client: std.bytes.Bytes
+    from_builder: std.bytes.Bytes
+    /// What's to be sent.
+    pub to_client: std.bytes.Bytes
+    pub to_builder: std.bytes.Bytes
+
+    /// Connections start with some bytes that aren't a frame. This many are still to come.
+    greeting: u64
+    /// Both ends remember the fields of earlier requests, so we have to look at all of them.
+    memory: FieldReader
+    /// The start of a request, as far as it arrived.
+    head: std.bytes.Bytes
+    calls: Vec<Call>
+
+    /// How much more the builder is willing to take, for all calls together and at first for each.
+    room: i64
+    first_room: i64
+    /// Frames that wait for that, with their call.
+    waiting: std.VecDeque<(u32, std.bytes.Bytes)>
+    /// How much we took from the client without telling it.
+    taken: u64
+}
+
+/// A request that we have to look at.
+priv struct Call {
+    id: u32
+    what: Answer
+    /// The request, as far as it arrived.
+    asked: std.bytes.Bytes
+    /// All of the request is there.
+    complete: bool
+    room: i64
+    /// The start of a message in the answer.
+    said: std.bytes.Bytes
+    /// This much of the answer goes through as it is.
+    plain: u64
+}
+
+// Kinds of frames.
+const DATA: u8 = 0
+const HEADERS: u8 = 1
+const RESET: u8 = 3
+const SETTINGS: u8 = 4
+const PING: u8 = 6
+const GO_AWAY: u8 = 7
+const MORE_ROOM: u8 = 8
+const CONTINUATION: u8 = 9
+
+// Their flags. The first one means something else for settings and pings.
+const LAST: u8 = 1
+const ACKNOWLEDGED: u8 = 1
+const HEAD_ENDS: u8 = 4
+const PADDED: u8 = 8
+const WEIGHTED: u8 = 32
+
+const FRAME_HEAD: u64 = 9
+/// The most that everyone takes in a frame, and at first in all.
+const FRAME_MAX: u64 = 16384
+const FIRST_ROOM: i64 = 65535
+const GREETING: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+/// Longer messages go through as they are. The builder can't send all of one while we hold on to it.
+const EDIT_MAX: u64 = 16000
+
+const CONTROL: str = "/moby.buildkit.v1.Control"
+
+pub fn Gate.new(move depot: Depot) -> Gate {
+    let empty = std.bytes.Bytes.new()
+    Gate {
+        depot, from_client: empty.clone(), from_builder: empty.clone(), to_client: empty.clone(), to_builder: empty.clone(), greeting: GREETING.len()
+        memory: FieldReader.new(), head: empty, calls: [], room: FIRST_ROOM, first_room: FIRST_ROOM, waiting: std.VecDeque.new(), taken: 0
+    }
+}
+
+@derive(Copy)
+struct Frame { kind: u8, flags: u8, call: u32, size: u64 }
+
+/// The first frame, if all of it is there.
+fn first_frame(b: [u8]) -> Option<Frame> {
+    if b.len < FRAME_HEAD { return .None }
+    let f = Frame { kind: b[3], flags: b[4], call: std.bytes.load_u32_be(b, 5) & 0x7fffffff, size: std.bytes.load_u32_be(b, 0).to_u64() >> 8 }
+    if b.len - FRAME_HEAD < f.size { .None } else { .Some(f) }
+}
+
+fn push_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, call: u32, content: [u8]) {
+    out.push_u24_be(content.len.to_u32())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(call)
+    out.push_bytes(content)
+}
+
+fn push_more_room(mut out: std.bytes.Bytes, call: u32, size: u64) {
+    if size == 0 { return }
+    let content = std.bytes.Bytes.new()
+    content.push_u32_be(size.to_u32())
+    push_frame(mut out, MORE_ROOM, 0, call, content.view_of())
+}
+
+/// What's in a frame between the padding, if it has any, and the weight, if it's a request.
+priv fn inside(f: Frame, content: [u8]) -> [u8] fails { Malformed } {
+    let from: u64 = 0
+    let to = content.len
+    if f.flags & PADDED != 0 {
+        if content.len == 0 || content[0].to_u64() >= content.len { fail Malformed {} }
+        to -= content[0].to_u64()
+        from = 1
+    }
+    if f.kind == HEADERS && f.flags & WEIGHTED != 0 { from += 5 }
+    if from > to { fail Malformed {} }
+    content[from..to]
+}
+
+/// Takes what the client sent.
+pub fn Gate.hear_client(mut g: Gate, bytes: [u8]) fails { Malformed } {
+    let rest = bytes
+    if g.greeting > 0 {
+        let n = std.num.min(g.greeting, bytes.len)
+        g.to_builder.push_bytes(bytes[0..n])
+        g.greeting -= n
+        rest = bytes[n..]
+    }
+    g.from_client.push_bytes(rest)
+    let input = std.mem.take(mut g.from_client)
+    let at: u64 = 0
+    while first_frame(input.view_range(at, input.len())) is .Some(f) {
+        let end = at + FRAME_HEAD + f.size
+        g.client_frame(f, input.view_range(at, end))?
+        at = end
+    }
+    input.consume(at)
+    if input.len() > FRAME_HEAD + 0xffffff { fail Malformed {} }
+    g.from_client = input
+}
+
+priv fn Gate.client_frame(mut g: Gate, f: Frame, whole: [u8]) fails { Malformed } {
+    let content = whole[FRAME_HEAD..]
+    match f.kind {
+        HEADERS | CONTINUATION => {
+            g.head.push_bytes(if f.kind == HEADERS { inside(f, content)? } else { content })
+            if g.head.len() > 1048576 { fail Malformed {} }
+            if f.flags & HEAD_ENDS != 0 {
+                let fields = g.memory.read(g.head.view_of())?
+                g.head.clear()
+                for n in fields {
+                    if n.name.view_of() == b":path" { g.begin(f.call, n.value.to_str() ?? "") }
+                }
+            }
+        }
+        DATA => {
+            // The request is changed once all of it is there. Meanwhile, the client may send more.
+            if g.find_solve(f.call) is .Some(n) {
+                g.calls[n].asked.push_bytes(inside(f, content)?)
+                if g.calls[n].asked.len() > SOLVE_MAX { fail Malformed {} }
+                g.calls[n].complete = f.flags & LAST != 0
+                push_more_room(mut g.to_client, 0, f.size)
+                if !g.calls[n].complete { push_more_room(mut g.to_client, f.call, f.size) }
+                return
+            }
+        }
+        RESET => {
+            if g.find_solve(f.call) is .Some(_) { g.forget_waiting(f.call) }
+            g.end_call(f.call)
+        }
+        _ => {}
+    }
+    g.pass(f, whole)
+}
+
+/// BuildKit doesn't take longer ones either.
+const SOLVE_MAX: u64 = 16777216
+
+priv fn Gate.begin(mut g: Gate, id: u32, path: str) {
+    let what: Answer = match path.strip_prefix(CONTROL) ?? "" {
+        "/Solve" => .Solve
+        "/Status" => .Status
+        _ => return
+    }
+    let empty = std.bytes.Bytes.new()
+    g.calls.push(Call { id, what, asked: empty.clone(), complete: false, room: g.first_room, said: empty, plain: 0 })
+}
+
+priv fn Gate.find_solve(g: Gate, id: u32) -> Option<u64> {
+    let n = g.find_call(id) ?? return .None
+    if g.calls[n].what == .Solve { .Some(n) } else { .None }
+}
+
+priv fn Gate.find_call(g: Gate, id: u32) -> Option<u64> {
+    for n in 0..g.calls.len() {
+        if g.calls[n].id == id { return .Some(n) }
+    }
+    .None
+}
+
+/// Drops what the builder hasn't got of a request that the client no longer wants.
+priv fn Gate.forget_waiting(mut g: Gate, id: u32) {
+    let left: std.VecDeque<(u32, std.bytes.Bytes)> = std.VecDeque.new()
+    while g.waiting.pop_front() is .Some((call, frame)) {
+        if call != id { left.push_back((call, frame)) }
+    }
+    g.waiting = left
+}
+
+priv fn Gate.end_call(mut g: Gate, id: u32) { g.calls.retain { c => c.id != id } }
+
+/// The next request to build something, for `answer_solve`. It's `.None` when there's none.
+pub fn Gate.next_solve(mut g: Gate) -> Option<(u32, std.bytes.Bytes)> {
+    for n in 0..g.calls.len() {
+        if g.calls[n].what != .Solve || !g.calls[n].complete { continue }
+        g.calls[n].complete = false
+        return .Some((g.calls[n].id, std.mem.take(mut g.calls[n].asked)))
+    }
+    .None
+}
+
+/// Passes a request on, with what's needed for it.
+pub fn Gate.send_solve(mut g: Gate, id: u32, asked: std.bytes.Bytes, local: [Local], serial: str) fails { Malformed } {
+    let b = asked.view_of()
+    let out = std.bytes.Bytes.new()
+    // A byte that says whether it's compressed, and the length.
+    if b.len >= 5 && b[0] == 0 && std.bytes.load_u32_be(b, 1).to_u64() == b.len - 5 {
+        let changed = rewrite_solve(b[5..], g.depot, local, serial)?
+        out.push_byte(0)
+        out.push_u32_be(changed.len().to_u32())
+        out.push_bytes(changed.view_of())
+    } else {
+        out.push_bytes(b)
+    }
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + FRAME_MAX, out.len())
+        let frame = std.bytes.Bytes.new()
+        push_frame(mut frame, DATA, if end == out.len() { LAST } else { 0 }, id, out.view_range(at, end))
+        g.waiting.push_back((id, frame))
+        at = end
+        if at == out.len() { break }
+    }
+    g.go_on()
+}
+
+/// Sends a frame to the builder, after those that were first.
+priv fn Gate.pass(mut g: Gate, f: Frame, whole: [u8]) {
+    // What's about the connection as a whole doesn't have to wait.
+    if g.waiting.is_empty() && f.kind != DATA || f.call == 0 {
+        g.to_builder.push_bytes(whole)
+        return
+    }
+    let frame = std.bytes.Bytes.new()
+    frame.push_bytes(whole)
+    g.waiting.push_back((f.call, frame))
+    g.go_on()
+}
+
+/// Sends what the builder has room for.
+priv fn Gate.go_on(mut g: Gate) {
+    while g.waiting.pop_front() is .Some((id, frame)) {
+        if frame.byte(3) == DATA {
+            let size = (frame.len() - FRAME_HEAD).cast_signed()
+            let solve = g.find_solve(id)
+            let fits = g.room >= size && (solve is .None || g.calls[solve ?? 0].room >= size)
+            if !fits {
+                g.waiting.push_front((id, frame))
+                break
+            }
+            g.room -= size
+            if solve is .Some(n) { g.calls[n].room -= size } else { g.taken += size.cast_unsigned() }
+        }
+        g.to_builder.push_bytes(frame.view_of())
+    }
+    if g.taken >= FRAME_MAX {
+        push_more_room(mut g.to_client, 0, g.taken)
+        g.taken = 0
+    }
+}
+
+/// Takes what the builder sent.
+pub fn Gate.hear_builder(mut g: Gate, bytes: [u8]) fails { Malformed } {
+    g.from_builder.push_bytes(bytes)
+    let input = std.mem.take(mut g.from_builder)
+    let at: u64 = 0
+    while first_frame(input.view_range(at, input.len())) is .Some(f) {
+        let end = at + FRAME_HEAD + f.size
+        g.builder_frame(f, input.view_range(at, end))?
+        at = end
+    }
+    input.consume(at)
+    g.from_builder = input
+}
+
+priv fn Gate.builder_frame(mut g: Gate, f: Frame, whole: [u8]) fails { Malformed } {
+    let content = whole[FRAME_HEAD..]
+    match f.kind {
+        SETTINGS if f.flags & ACKNOWLEDGED == 0 => {
+            if read_room(content)? is .Some(room) {
+                for c in mut g.calls { c.room += room - g.first_room }
+                g.first_room = room
+            }
+        }
+        MORE_ROOM => {
+            if content.len != 4 { fail Malformed {} }
+            let more = (std.bytes.load_u32_be(content, 0) & 0x7fffffff).to_i64()
+            if f.call == 0 {
+                g.room += more
+                g.go_on()
+                return
+            }
+            if g.find_solve(f.call) is .Some(n) {
+                g.calls[n].room += more
+                g.go_on()
+                return
+            }
+        }
+        DATA if f.flags & PADDED == 0 => {
+            if g.find_call(f.call) is .Some(n) {
+                g.calls[n].said.push_bytes(content)
+                g.edit(n, f.flags & LAST != 0)
+                if f.flags & LAST != 0 {
+                    push_frame(mut g.to_client, DATA, LAST, f.call, [])
+                    g.end_call(f.call)
+                }
+                return
+            }
+        }
+        HEADERS | RESET => {
+            if g.find_call(f.call) is .Some(n) { g.edit(n, true) }
+            if f.kind == RESET || f.flags & LAST != 0 { g.end_call(f.call) }
+        }
+        _ => {}
+    }
+    g.to_client.push_bytes(whole)
+}
+
+/// How much more a call can send at first, if the settings say so.
+fn read_room(content: [u8]) -> Option<i64> fails { Malformed } {
+    if content.len % 6 != 0 { fail Malformed {} }
+    let out: Option<i64> = .None
+    let first_room: u16 = 4
+    for n in 0..content.len / 6 {
+        if std.bytes.load_u16_be(content, n * 6) == first_room { out = .Some((std.bytes.load_u32_be(content, n * 6 + 2) & 0x7fffffff).to_i64()) }
+    }
+    out
+}
+
+/// Changes the messages of an answer that are all there, and sends them on. When it's `over`, nothing
+/// can stay behind.
+priv fn Gate.edit(mut g: Gate, n: u64, over: bool) {
+    let said = std.mem.take(mut g.calls[n].said)
+    let at: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(said.len())
+    while at < said.len() {
+        let b = said.view_range(at, said.len())
+        if g.calls[n].plain > 0 || over && b.len < 5 {
+            let size = if over { b.len } else { std.num.min(g.calls[n].plain, b.len) }
+            out.push_bytes(b[0..size])
+            g.calls[n].plain = g.calls[n].plain.saturating_sub(size)
+            at += size
+            continue
+        }
+        if b.len < 5 { break }
+        let size = std.bytes.load_u32_be(b, 1).to_u64() + 5
+        if size > EDIT_MAX || b[0] != 0 || over && b.len < size {
+            g.calls[n].plain = size
+            continue
+        }
+        if b.len < size { break }
+        let clean = try clean_answer(b[5..size], g.calls[n].what, g.depot)
+        out.push_bytes(b[0..5])
+        // If we don't understand it, someone else may.
+        if clean is .Ok(c) { out.push_bytes(c.view_of()) } else { out.push_bytes(b[5..size]) }
+        at += size
+    }
+    said.consume(at)
+    let id = g.calls[n].id
+    g.calls[n].said = said
+    let from: u64 = 0
+    while from < out.len() {
+        let to = std.num.min(from + FRAME_MAX, out.len())
+        push_frame(mut g.to_client, DATA, 0, id, out.view_range(from, to))
+        from = to
+    }
+}

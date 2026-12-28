@@ -1,0 +1,134 @@
+namespace buildkit
+
+/// Answers BuildKit's questions during a build, on a connection that goes the other way: it asks, and this
+/// is the server. All it ever answers is who to be at a registry.
+pub struct Attendant {
+    logins: Vec<Identity>
+    from_builder: std.bytes.Bytes
+    pub to_builder: std.bytes.Bytes
+    /// This many bytes at the start aren't frames, and are still to come.
+    greeting: u64
+    memory: FieldReader
+    head: std.bytes.Bytes
+    questions: Vec<Question>
+}
+
+/// Who to be at a registry. With a token, there's no name.
+pub struct Identity { pub host: str, pub name: str, pub secret: str }
+
+priv struct Question { call: u32, path: str, asked: std.bytes.Bytes }
+
+const CREDENTIALS: str = "/moby.filesync.v1.Auth/Credentials"
+const HEALTH: str = "/grpc.health.v1.Health/Check"
+/// Nobody asks such long questions.
+const QUESTION_MAX: u64 = 1048576
+
+pub fn Attendant.new(move logins: Vec<Identity>) -> Attendant {
+    let empty = std.bytes.Bytes.new()
+    let a = Attendant { logins, from_builder: empty.clone(), to_builder: empty.clone(), greeting: GREETING.len(), memory: FieldReader.new(), head: empty, questions: [] }
+    push_frame(mut a.to_builder, SETTINGS, 0, 0, [])
+    a
+}
+
+/// What to say about the session, for `Tunnel.new`.
+pub fn Attendant.about(serial: str) -> Vec<(str, str)> {
+    [("x-docker-expose-session-uuid", serial.clone()), ("x-docker-expose-session-name", "vial"), ("x-docker-expose-session-grpc-method", CREDENTIALS)]
+}
+
+/// Takes what BuildKit sent.
+pub fn Attendant.hear(mut a: Attendant, bytes: [u8]) fails { Malformed } {
+    let skipped = std.num.min(a.greeting, bytes.len)
+    a.greeting -= skipped
+    a.from_builder.push_bytes(bytes[skipped..])
+    let input = std.mem.take(mut a.from_builder)
+    let at: u64 = 0
+    while first_frame(input.view_range(at, input.len())) is .Some(f) {
+        let end = at + FRAME_HEAD + f.size
+        a.take_frame(f, input.view_range(at + FRAME_HEAD, end))?
+        at = end
+    }
+    input.consume(at)
+    if input.len() > QUESTION_MAX { fail Malformed {} }
+    a.from_builder = input
+}
+
+priv fn Attendant.take_frame(mut a: Attendant, f: Frame, content: [u8]) fails { Malformed } {
+    match f.kind {
+        SETTINGS if f.flags & ACKNOWLEDGED == 0 => push_frame(mut a.to_builder, SETTINGS, ACKNOWLEDGED, 0, [])
+        PING if f.flags & ACKNOWLEDGED == 0 => push_frame(mut a.to_builder, PING, ACKNOWLEDGED, 0, content)
+        HEADERS | CONTINUATION => {
+            a.head.push_bytes(if f.kind == HEADERS { inside(f, content)? } else { content })
+            if a.head.len() > QUESTION_MAX { fail Malformed {} }
+            if f.flags & HEAD_ENDS != 0 {
+                let head = std.mem.take(mut a.head)
+                for field in a.memory.read(head.view_of())? {
+                    if field.name.view_of() == b":path" { a.questions.push(Question { call: f.call, path: field.value.clone().into_str_lossy(), asked: std.bytes.Bytes.new() }) }
+                }
+            }
+        }
+        DATA => {
+            push_more_room(mut a.to_builder, 0, f.size)
+            for q in mut a.questions {
+                if q.call != f.call { continue }
+                q.asked.push_bytes(inside(f, content)?)
+                if q.asked.len() > QUESTION_MAX { fail Malformed {} }
+            }
+        }
+        RESET => a.questions.retain { q => q.call != f.call }
+        _ => {}
+    }
+    if (f.kind == DATA || f.kind == HEADERS) && f.flags & LAST != 0 { a.answer(f.call)? }
+}
+
+priv fn Attendant.answer(mut a: Attendant, call: u32) fails { Malformed } {
+    let n: u64 = 0
+    while n < a.questions.len() && a.questions[n].call != call { n += 1 }
+    if n == a.questions.len() { return }
+    let q = a.questions.remove(n) ?? return
+    let message: Option<std.bytes.Bytes> = match q.path {
+        p if p == CREDENTIALS => .Some(a.credentials(q.asked.view_of())?)
+        p if p == HEALTH => {
+            // It's fine.
+            let fine = std.bytes.Bytes.new()
+            push_number_field(mut fine, 1, 1)
+            .Some(fine)
+        }
+        _ => .None
+    }
+    let head = std.bytes.Bytes.new()
+    push_named(mut head, ":status", "200")
+    push_named(mut head, "content-type", "application/grpc")
+    let end = std.bytes.Bytes.new()
+    if message is .Some(m) {
+        push_frame(mut a.to_builder, HEADERS, HEAD_ENDS, call, head.view_of())
+        let data = std.bytes.Bytes.new()
+        data.push_byte(0)
+        data.push_u32_be(m.len().to_u32())
+        data.push_bytes(m.view_of())
+        push_frame(mut a.to_builder, DATA, 0, call, data.view_of())
+        push_named(mut end, "grpc-status", "0")
+    } else {
+        // Nobody here does that.
+        end.push_bytes(head.view_of())
+        push_named(mut end, "grpc-status", "12")
+    }
+    push_frame(mut a.to_builder, HEADERS, HEAD_ENDS | LAST, call, end.view_of())
+}
+
+priv fn Attendant.credentials(a: Attendant, asked: [u8]) -> std.bytes.Bytes fails { Malformed } {
+    if asked.len < 5 || asked[0] != 0 || std.bytes.load_u32_be(asked, 1).to_u64() != asked.len - 5 { fail Malformed {} }
+    let m = asked[5..]
+    let host = ""
+    for f in read_fields(m)? {
+        if f.number == 1 && f.kind == BYTES { host = read_text(m[f.from..f.end])? }
+    }
+    let out = std.bytes.Bytes.new()
+    for who in a.logins {
+        if who.host != host { continue }
+        if !who.name.is_empty() { push_field(mut out, 1, who.name) }
+        push_field(mut out, 2, who.secret)
+        break
+    }
+    // Without anything in it, that's nobody in particular.
+    out
+}

@@ -1,0 +1,235 @@
+namespace buildkit
+
+// The requests that start a build, and what comes back about it. Docker's own BuildKit can put images
+// straight into Docker's store, and `docker` asks for that. The one that everyone can get puts them in
+// registries, so we ask for that instead, and point it at ours.
+
+/// An image that builds can start from.
+pub struct Local {
+    /// Its full name, with a tag.
+    pub name: str
+    /// Where everyone else can get exactly this one, or empty if it was built here.
+    pub origin: str
+    /// The kinds of computer that we have it for.
+    pub platforms: Vec<oci.Platform>
+    /// The checksum of what its name stands for in the depot.
+    pub digest: str
+}
+
+/// Changes a request to build something. `local` is what's in the depot. `serial` is for an image without a
+/// name.
+pub fn rewrite_solve(request: [u8], depot: Depot, local: [Local], serial: str) -> std.bytes.Bytes fails { Malformed } {
+    let fields = read_fields(request)?
+    let out = std.bytes.Bytes.with_capacity(request.len + 1024)
+    // Older clients only know of one result.
+    let old = Exporter { kind: "", attributes: [] }
+    let results: u64 = 0
+    let takes_local = true
+    // What to build for, if that isn't up to BuildKit.
+    let platforms: Vec<oci.Platform> = []
+    let changed = std.bytes.Bytes.new()
+    let record = std.bytes.Bytes.new()
+    // Whether some result is for others, or isn't an image for us.
+    let (leaves, other) = (false, false)
+    for f in fields {
+        let content = request[f.from..f.end]
+        match f.number {
+            3 if f.kind == BYTES => old.kind = std.bytes.to_str(content) ?? fail Malformed {}
+            4 if f.kind == BYTES => old.attributes.push(read_entry(content)?)
+            13 if f.kind == BYTES => {
+                let e = read_exporter(content)?
+                results += 1
+                leaves = leaves || e.leaves()
+                other = other || e.kind != INTO_DOCKER
+                if e.kind == INTO_DOCKER { e.finish(depot, serial).push(mut changed) } else { changed.push_bytes(request[f.start..f.end]) }
+            }
+            7 if f.kind == BYTES => {
+                let (key, value) = read_entry(content)?
+                if key == "image-resolve-mode" && value == "pull" { takes_local = false }
+                if key == "platform" {
+                    for p in value.split(",") { platforms.push(oci.Platform.parse(p.trim()) ?? continue) }
+                }
+                // Clients ask for a record of how it was built where that's no trouble. In Docker's own
+                // store it is, and it would have names in it that only we know.
+                if key == "attest:provenance" && value.contains("inline-only=true") {
+                    push_field(mut record, 7, content)
+                } else {
+                    out.push_bytes(request[f.start..f.end])
+                }
+            }
+            _ => out.push_bytes(request[f.start..f.end])
+        }
+    }
+    if results == 0 {
+        leaves = old.leaves()
+        other = old.kind != INTO_DOCKER
+    }
+    if leaves || other { out.push_bytes(record.view_of()) }
+    if results == 0 && !old.kind.is_empty() { (if old.kind == INTO_DOCKER { old.finish(depot, serial) } else { old }).push(mut changed) }
+    out.push_bytes(changed.view_of())
+    if takes_local { push_policy(mut out, depot, local, platforms, if leaves { .Origin } else { .Depot }) }
+    out
+}
+
+/// The kind of result that only Docker's own BuildKit has.
+const INTO_DOCKER: str = "moby"
+
+/// What to do with a result.
+@derive(Eq)
+struct Exporter { kind: str, attributes: Vec<(str, str)> }
+
+priv fn read_exporter(m: [u8]) -> Exporter fails { Malformed } {
+    let e = Exporter { kind: "", attributes: [] }
+    for f in read_fields(m)? {
+        if f.kind != BYTES { continue }
+        let content = m[f.from..f.end]
+        if f.number == 1 { e.kind = std.bytes.to_str(content) ?? fail Malformed {} } else if f.number == 2 { e.attributes.push(read_entry(content)?) }
+    }
+    e
+}
+
+fn Exporter.push(e: Exporter, mut out: std.bytes.Bytes) {
+    let m = std.bytes.Bytes.new()
+    push_field(mut m, 1, e.kind)
+    for (key, value) in e.attributes { push_entry(mut m, 2, key, value) }
+    push_field(mut out, 13, m.view_of())
+}
+
+/// Whether others get the image, so its layers should be the same as elsewhere.
+priv fn Exporter.leaves(e: Exporter) -> bool { e.is_published() || e.kind is "image" | "oci" }
+
+priv fn Exporter.is_published(e: Exporter) -> bool {
+    for (key, value) in e.attributes {
+        if key == "push" && value != "false" && value != "0" { return true }
+    }
+    false
+}
+
+/// Has the image go to the depot, and also to where the person wants it.
+priv fn Exporter.finish(e: Exporter, depot: Depot, serial: str) -> Exporter {
+    let out = Exporter { kind: "image", attributes: [] }
+    let names: Vec<str> = []
+    let publishes = e.is_published()
+    let packs = false
+    for (key, value) in e.attributes {
+        match key {
+            "name" => {
+                for name in value.split(",") {
+                    if !name.trim().is_empty() { names.push(name.trim()) }
+                }
+            }
+            "push" => {}
+            _ => {
+                if key == "compression" { packs = true }
+                out.attributes.push((key.clone(), value.clone()))
+            }
+        }
+    }
+    let to: Vec<str> = []
+    for name in names {
+        // BuildKit says what's wrong with it.
+        let r = oci.Reference.parse(name) ?? {
+            to.push(name.clone())
+            continue
+        }
+        to.push(depot.name(r))
+    }
+    if to.is_empty() { to.push(depot.untagged(serial)) }
+    if publishes {
+        for name in names { to.push(name.clone()) }
+    }
+    let all = ""
+    for name in to { all.push("${if all.is_empty() { "" } else { "," }}$name") }
+    out.attributes.push(("name", all))
+    out.attributes.push(("push", "true"))
+    // An image that stays here only goes from one place on the disk to another. For one that leaves, layers
+    // that already came or went that way need packing too.
+    if !packs {
+        out.attributes.push(("compression", if publishes { "gzip" } else { "uncompressed" }))
+        if publishes { out.attributes.push(("force-compression", "true")) }
+    }
+    out
+}
+
+/// Where builds should get the images that they start from.
+@derive(Copy, Eq)
+priv enum Source {
+    /// The depot is fastest, but it only has layers that aren't packed.
+    Depot
+    /// The result shares its first layers with images that are where it goes, so they have to be the same.
+    Origin
+}
+
+/// Whether we have it for all of these. BuildKit has the person's permission to get the rest.
+priv fn Local.has_all(l: Local, platforms: [oci.Platform]) -> bool {
+    for p in platforms {
+        if p.choose(l.platforms) is .None { return false }
+    }
+    true
+}
+
+/// Has builds that start from an image of ours get that one. Other names lead where they always do.
+priv fn push_policy(mut out: std.bytes.Bytes, depot: Depot, local: [Local], platforms: [oci.Platform], from: Source) {
+    let policy = std.bytes.Bytes.new()
+    push_number_field(mut policy, 1, 1)
+    let (convert, exact): (u64, u64) = (2, 1)
+    let count: u64 = 0
+    for l in local {
+        let r = oci.Reference.parse(l.name) ?? continue
+        if r.tag.is_empty() { continue }
+        let outside = !l.origin.is_empty() && (from == .Origin || !l.has_all(platforms))
+        let rules: Vec<(str, str)> = [(l.name.clone(), if outside { l.origin.clone() } else { depot.name(r) })]
+        // Older Dockerfile frontends (`# syntax=docker/dockerfile:1.4`) ask what the name stands for, and then
+        // want that from where the name leads without us.
+        if !outside && !l.digest.is_empty() { rules.push(("${l.name}@${l.digest}", "${depot.name(r)}@${l.digest}")) }
+        for (name, place) in rules {
+            let which = std.bytes.Bytes.new()
+            push_field(mut which, 1, "docker-image://$name")
+            push_number_field(mut which, 2, exact)
+            let to = std.bytes.Bytes.new()
+            push_field(mut to, 1, "docker-image://$place")
+            let rule = std.bytes.Bytes.new()
+            push_number_field(mut rule, 1, convert)
+            push_field(mut rule, 2, which.view_of())
+            push_field(mut rule, 3, to.view_of())
+            push_field(mut policy, 2, rule.view_of())
+            count += 1
+        }
+    }
+    // When there's a policy already, this adds to it.
+    if count > 0 { push_field(mut out, 12, policy.view_of()) }
+}
+
+/// Which of the two answers with names in them it is.
+@derive(Copy, Eq)
+enum Answer { Solve, Status }
+
+/// Changes an answer to have the names that people know. It stays as long as it was.
+fn clean_answer(m: [u8], what: Answer, depot: Depot) -> std.bytes.Bytes fails { Malformed } {
+    let out = std.bytes.Bytes.with_capacity(m.len)
+    if std.bytes.find(m, 0, m.len, depot.address) == m.len {
+        out.push_bytes(m)
+        return out
+    }
+    for f in read_fields(m)? {
+        // The rest of a status is what programs wrote.
+        if f.kind != BYTES || f.number > (if what == .Solve { 1 } else { 2 }) {
+            out.push_bytes(m[f.start..f.end])
+            continue
+        }
+        let content = m[f.from..f.end]
+        let inner = std.bytes.Bytes.new()
+        for g in read_fields(content)? {
+            let part = content[g.from..g.end]
+            if g.kind != BYTES || std.bytes.find(part, 0, part.len, depot.address) == part.len {
+                inner.push_bytes(content[g.start..g.end])
+                continue
+            }
+            push_field(mut inner, g.number, depot.clean(std.bytes.to_str(part) ?? fail Malformed {}))
+        }
+        push_field(mut out, f.number, inner.view_of())
+    }
+    if out.len() > m.len || m.len - out.len() < FILLER_MIN && out.len() != m.len { fail Malformed {} }
+    push_filler(mut out, m.len - out.len())
+    out
+}
