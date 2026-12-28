@@ -1,0 +1,60 @@
+namespace client
+
+// What the Mac app and the menu bar item have in common: they start other parts of Vial, wherever those are installed.
+
+/// The folder of `bin` and `libexec`. This program is in one of those, or in `Vial.app` next to them.
+priv fn installed_in() -> str needs { std.sys.Fs, std.sys.Process } {
+    let link = std.sys.Process.self_path() ?? return "/"
+    let place = std.path.parent(std.sys.Fs.resolve(link) ?? link) ?? "/"
+    for _ in 0..4 {
+        place = std.path.parent(place) ?? "/"
+        if std.sys.Fs.exists("$place/bin/vial") ?? false { return place }
+    }
+    "/"
+}
+
+/// Where the `vial` command is.
+pub fn find_vial() -> str needs { std.sys.Fs, std.sys.Process } { "${installed_in()}/bin/vial" }
+
+/// Where the program in the menu bar is. macOS hides the items of a program whose file is called `menubar`.
+pub fn find_menu() -> str needs { std.sys.Fs, std.sys.Process } { "${installed_in()}/libexec/VialMenu.app/Contents/MacOS/VialMenu" }
+
+/// The command that starts Vial. `docker` is often in a folder that only the user's shell knows about.
+pub fn start_words(program: str, shell: str) -> Vec<str> { [shell.clone(), "-l", "-c", "exec ${quoted(program)} start"] }
+
+/// The shell of whoever uses this Mac.
+pub fn login_shell() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh" }
+
+/// Returns why it didn't work.
+pub fn start_vial() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } { run_on_mac(start_words(find_vial(), login_shell())) }
+
+/// Opens the window, or brings it to the front. Returns why it didn't work.
+pub fn open_app(home: Home) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let app = "${installed_in()}/Vial.app"
+    if !(std.sys.Fs.exists(app) ?? false) { return .Some("$app is missing; install Vial again") }
+    // Programs that macOS opens don't get our variables.
+    if std.sys.Env.var_non_empty("VIAL_HOME") is .None { return run_on_mac(["/usr/bin/open", app]) }
+    run_on_mac(["/usr/bin/open", "--env", "VIAL_HOME=${home.path}", app])
+}
+
+/// How everything is at the moment, and what Vial needs for it.
+pub fn look_once(home: Home) -> Option<(Overview, apple.Cost)> needs { std.sys.Fs, std.sys.Poll, std.os.Libc, apple.Processes } {
+    let answer = ask(home.docker_socket(), "/vial/overview") ?? return .None
+    let seen = oci.read_json<Overview>(answer) ?? return .None
+    let fd = std.os.unix_connect(home.docker_socket()) ?? return .None
+    let service = apple.peer_of(fd.borrow().raw_fd()) ?? 0
+    std.sys.Fs.close_quiet(move fd)
+    .Some((seen, apple.cost_of(service) ?? std.Default.default()))
+}
+
+/// How many containers run, and how many are asleep.
+pub fn Overview.count(o: Overview) -> (u64, u64) {
+    let (up, asleep): (u64, u64) = (0, 0)
+    for p in o.projects {
+        for c in p.containers {
+            if c.state != "running" { continue }
+            if p.facts.state == "asleep" { asleep += 1 } else { up += 1 }
+        }
+    }
+    (up, asleep)
+}

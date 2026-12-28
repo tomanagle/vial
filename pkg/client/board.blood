@@ -1,0 +1,631 @@
+namespace client
+
+// What `vial ui` and the Mac app know and show. Nothing here talks to the engine, a terminal or a window: `keeper` does the
+// first, and whoever uses this does the rest.
+
+/// The engine's answer to `/vial/overview`.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+pub struct Overview { time: u64, cpus: u64, projects: Vec<ProjectView> }
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+pub struct ProjectView { key: str, composed: bool, facts: ProjectFacts, containers: Vec<ContainerView> }
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+pub struct ProjectFacts { name: str, state: str, sleeps_after: u64, idle: u64, needed: str }
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+pub struct ContainerView {
+    id: str
+    name: str
+    service: str
+    image: str
+    image_id: str
+    agent: str
+    folder: str
+    volumes: Vec<str>
+    state: str
+    health: str
+    exit_code: i64
+    since: i64
+    worked: u64
+    memory: u64
+    ports: Vec<str>
+    networks: Vec<str>
+    terminal: bool
+}
+
+@derive(Copy, Eq)
+pub enum Page { Containers, Images, Volumes, Machines }
+
+@derive(Copy, Eq)
+pub enum Tab { Logs, Stats, Shell }
+
+/// A line in the list of containers.
+@derive(Copy)
+pub struct Row {
+    project: u64
+    /// `WHOLE` for the project itself.
+    container: u64
+}
+
+pub const WHOLE: u64 = std.u64.MAX
+
+/// How much of a log we keep, in lines and in bytes.
+pub const LOG_LINES: u64 = 5000
+pub const LOG_BYTES: u64 = 2000000
+
+/// A line of a log. `time` is when it was written, on this Mac's clock, such as `14:02:07`.
+pub struct Line { time: str, text: str }
+
+/// A container's log, as far as we've read it.
+@derive(Default)
+pub struct Log {
+    /// Which one it is. What comes later from another one doesn't count.
+    run: u64
+    lines: Vec<Line>
+    /// How many there ever were, with those that we've forgotten.
+    total: u64
+    size: u64
+    /// A line that hasn't ended yet, and pieces that aren't complete.
+    open: Vec<u8>
+    held: std.bytes.Bytes
+    /// How many lines at the end are out of sight, because someone looks at older ones.
+    back: u64
+    ended: bool
+    /// Why there is none, if there's something to say about that.
+    trouble: str
+}
+
+pub struct Shell {
+    run: u64
+    /// Empty when there's none.
+    container: str
+    term: vt.Terminal
+    /// What people type goes there.
+    typing: bool
+    /// Why it ended.
+    over: str
+}
+
+/// A table of images or volumes.
+@derive(Default)
+pub struct Table { all: Vec<Thing>, chosen: u64, known: bool }
+
+/// An image or a volume. `size` is in bytes, and -1 if it isn't on our disk.
+pub struct Thing { id: str, name: str, size: i64 }
+
+/// The Linux machines, sorted by their names.
+@derive(Default)
+pub struct Machines { all: Vec<Machine>, chosen: u64, known: bool }
+
+pub struct Board {
+    seen: Overview
+    /// Why there's nothing to show, or that the engine doesn't answer.
+    trouble: str
+    /// How much of a processor each container uses, in thousandths.
+    busy: Map<str, u64>
+    cost: apple.Cost
+    /// The same for all of Vial.
+    cost_busy: u64
+    page: Page
+    tab: Tab
+    /// The project's key, or the container's number.
+    chosen: str
+    /// The container whose log we read, or an empty text.
+    following: str
+    log: Log
+    shell: Shell
+    images: Table
+    volumes: Table
+    machines: Machines
+    /// Where browsers find containers and machines, and when we last asked. Only with `wants_names`, or while machines are shown.
+    names: DomainsView
+    names_at: u64
+    wants_names: bool
+    /// What the last thing did that someone asked for, and until when to show it.
+    said: str
+    said_until: u64
+    failed: bool
+    /// Containers and projects that something is happening to.
+    waiting: Vec<str>
+    runs: u64
+    /// How far this Mac's clock is ahead of UTC, in seconds.
+    offset: i64
+    /// How much room the right side had when it was last drawn.
+    room: (u16, u16)
+    wishes: Vec<Wish>
+}
+
+/// What we want from the engine.
+pub enum Wish {
+    /// Reads a container's log from now on. `framed` means that it comes in pieces that say where they're from.
+    Follow { run: u64, id: str, framed: bool }
+    Unfollow
+    /// Has something happen to a project or a container, which is called `name`.
+    Change { what: str, name: str, path: str, verb: str }
+    Images
+    Volumes
+    Machines
+    Names
+    Open { run: u64, id: str, rows: u16, columns: u16 }
+    Type { bytes: Vec<u8> }
+    Resize { rows: u16, columns: u16 }
+    Close
+    /// Runs a program on the Mac until it ends. If it fails, what it said is shown, and otherwise `done`.
+    Run { what: str, words: Vec<str>, done: str }
+    /// Runs a command in a window of the terminal that this Mac uses.
+    InTerminal { words: Vec<str> }
+    /// While nobody can see what we show, there's no need to ask how everything is.
+    Pause { on: bool }
+    Quit
+}
+
+/// What we hear, from the engine or from someone who clicks.
+pub enum News {
+    Seen { overview: Overview, cost: apple.Cost }
+    Trouble { why: str }
+    Logged { run: u64, bytes: Vec<u8> }
+    LogEnded { run: u64, trouble: str }
+    Changed { what: str, said: str, failed: bool }
+    Images { all: Vec<Thing> }
+    Volumes { all: Vec<Thing> }
+    Machines { all: Vec<Machine> }
+    Names { view: DomainsView }
+    Wrote { run: u64, bytes: Vec<u8> }
+    Left { run: u64, why: str }
+    Choose { row: u64 }
+    Turn { page: Page }
+    Show { tab: Tab }
+}
+
+pub fn Board.new() -> Board {
+    Board {
+        seen: std.Default.default(), trouble: "", busy: Map.new(), cost: apple.Cost { memory: 0, worked: 0 }, cost_busy: 0, page: .Containers, tab: .Logs, chosen: ""
+        following: "", log: std.Default.default(), shell: Shell { run: 0, container: "", term: vt.Terminal.new(24, 80), typing: false, over: "" }
+        images: std.Default.default(), volumes: std.Default.default(), machines: std.Default.default(), names: std.Default.default(), names_at: 0, wants_names: false
+        said: "", said_until: 0, failed: false, waiting: [], runs: 0, offset: 0, room: (80, 24), wishes: []
+    }
+}
+
+/// Projects first, each with its containers. Then those that aren't in one.
+pub fn Board.rows(b: Board) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for p in 0..b.seen.projects.len() {
+        if !b.seen.projects[p].composed { continue }
+        out.push(Row { project: p, container: WHOLE })
+        for c in 0..b.seen.projects[p].containers.len() { out.push(Row { project: p, container: c }) }
+    }
+    for p in 0..b.seen.projects.len() {
+        if b.seen.projects[p].composed { continue }
+        for c in 0..b.seen.projects[p].containers.len() { out.push(Row { project: p, container: c }) }
+    }
+    out
+}
+
+pub fn Board.key_of(b: Board, r: Row) -> str {
+    let p = b.seen.projects[r.project]
+    if r.container == WHOLE { p.key.clone() } else { p.containers[r.container].id.clone() }
+}
+
+pub fn Board.chosen_row(b: Board) -> Option<Row> {
+    for r in b.rows() {
+        if b.key_of(r) == b.chosen { return .Some(r) }
+    }
+    .None
+}
+
+/// `running`, `asleep`, `stopped`, or what else `docker ps` says.
+pub fn Board.state_of(b: Board, r: Row) -> str {
+    let p = b.seen.projects[r.project]
+    let asleep = p.facts.state == "asleep"
+    if r.container == WHOLE { return p.facts.state.clone() }
+    match p.containers[r.container].state {
+        "running" => if asleep { "asleep" } else { "running" }
+        "created" | "exited" => "stopped"
+        other => other.clone()
+    }
+}
+
+/// In thousandths of a processor.
+pub fn Board.busy_of(b: Board, r: Row) -> u64 {
+    let all: u64 = 0
+    for c in b.containers_of(r) { all += b.busy.get(c.id) ?? 0 }
+    all
+}
+
+pub fn Board.memory_of(b: Board, r: Row) -> u64 {
+    let all: u64 = 0
+    for c in b.containers_of(r) { all += c.memory }
+    all
+}
+
+priv fn Board.containers_of(b: Board, r: Row) -> Vec<ContainerView> {
+    let p = b.seen.projects[r.project]
+    if r.container == WHOLE { p.containers.clone() } else { [p.containers[r.container].clone()] }
+}
+
+/// Takes in what the engine saw.
+pub fn Board.see(mut b: Board, move new: Overview, cost: apple.Cost) {
+    let passed = new.time.saturating_sub(b.seen.time)
+    let first = b.seen.time == 0
+    let before: Map<str, u64> = Map.new()
+    for p in b.seen.projects {
+        for c in p.containers { before.insert(c.id.clone(), c.worked) }
+    }
+    b.busy = Map.new()
+    for p in new.projects {
+        for c in p.containers {
+            // One that started again began to count from 0.
+            let was = before.get(c.id) ?? continue
+            b.busy.insert(c.id.clone(), share(c.worked.saturating_sub(was), passed))
+        }
+    }
+    b.cost_busy = if first || b.cost.worked == 0 { 0 } else { share(cost.worked.saturating_sub(b.cost.worked), passed) }
+    b.cost = cost
+    let old = b.place()
+    let changed = running(b.seen) != running(new)
+    b.seen = new
+    b.trouble = ""
+    if b.page == .Machines { b.wishes.push(.Machines) }
+    // A program can take a while until it listens.
+    if (b.wants_names || b.page == .Machines) && (changed || b.names_at == 0 || b.seen.time.saturating_sub(b.names_at) >= NAMES_EVERY) {
+        b.names_at = b.seen.time
+        b.wishes.push(.Names)
+    }
+    if b.chosen_row() is .None {
+        // What was chosen is gone, so take what's there now.
+        let rows = b.rows()
+        if rows.is_empty() { b.choose_key("") } else { b.choose(std.num.min(old, rows.len() - 1)) }
+    } else {
+        b.follow()
+    }
+}
+
+/// How often to ask for names, in nanoseconds.
+const NAMES_EVERY: u64 = 5 * SECOND
+
+/// The containers that run, to see whether that changed.
+priv fn running(o: Overview) -> str {
+    let out = ""
+    for p in o.projects { for c in p.containers { if c.state == "running" { out.push(c.id) } } }
+    out
+}
+
+priv fn share(worked: u64, passed: u64) -> u64 { if passed == 0 { 0 } else { worked.saturating_mul(1000) / passed } }
+
+/// Which line is chosen.
+pub fn Board.place(b: Board) -> u64 {
+    let rows = b.rows()
+    for n in 0..rows.len() {
+        if b.key_of(rows[n]) == b.chosen { return n }
+    }
+    0
+}
+
+pub fn Board.choose(mut b: Board, n: u64) {
+    let rows = b.rows()
+    if n < rows.len() { b.choose_key(b.key_of(rows[n])) }
+}
+
+priv fn Board.choose_key(mut b: Board, key: str) {
+    if key == b.chosen { return }
+    b.chosen = key.clone()
+    b.shell.typing = false
+    b.follow()
+}
+
+/// Reads the log of what's chosen, if that can be seen. Nothing else, so that it costs nothing.
+pub fn Board.follow(mut b: Board) {
+    if b.page != .Containers || b.tab != .Logs { return b.stop_following() }
+    let c = b.chosen_container() ?? return b.stop_following()
+    let runs = c.state is "running" | "paused"
+    if b.following == c.id && !(b.log.ended && runs) { return }
+    b.runs += 1
+    b.following = c.id.clone()
+    b.log = std.Default.default()
+    b.log.run = b.runs
+    b.wishes.push(.Follow { run: b.runs, id: c.id.clone(), framed: !c.terminal })
+}
+
+priv fn Board.stop_following(mut b: Board) {
+    if b.following.is_empty() { return }
+    b.following = ""
+    b.wishes.push(.Unfollow)
+}
+
+pub fn Board.chosen_container(b: Board) -> Option<ContainerView> {
+    let r = b.chosen_row() ?? return .None
+    if r.container == WHOLE { .None } else { .Some(b.seen.projects[r.project].containers[r.container].clone()) }
+}
+
+pub fn Board.turn_to(mut b: Board, page: Page) {
+    b.page = page
+    b.shell.typing = false
+    if page == .Images { b.wishes.push(.Images) }
+    if page == .Volumes { b.wishes.push(.Volumes) }
+    if page == .Machines {
+        b.names_at = b.seen.time
+        b.wishes.push(.Machines)
+        b.wishes.push(.Names)
+    }
+    b.follow()
+}
+
+pub fn Board.show(mut b: Board, tab: Tab) {
+    b.tab = tab
+    b.shell.typing = false
+    b.follow()
+}
+
+/// Up or down in what's shown, by this many lines.
+pub fn Board.move_by(mut b: Board, by: i64) {
+    match b.page {
+        .Containers => {
+            let rows = b.rows().len()
+            if rows > 0 { b.choose(moved(b.place(), by, rows)) }
+        }
+        .Images => b.images.chosen = moved(b.images.chosen, by, b.images.all.len())
+        .Volumes => b.volumes.chosen = moved(b.volumes.chosen, by, b.volumes.all.len())
+        .Machines => b.machines.chosen = moved(b.machines.chosen, by, b.machines.all.len())
+    }
+}
+
+priv fn moved(at: u64, by: i64, of: u64) -> u64 {
+    if of == 0 { return 0 }
+    std.num.clamp(at.cast_signed().saturating_add(by), 0, of.cast_signed() - 1).cast_unsigned()
+}
+
+/// Older or newer lines of the log.
+pub fn Board.look_back(mut b: Board, by: i64) {
+    b.log.back = std.num.clamp(b.log.back.cast_signed().saturating_add(by), 0, b.log.lines.len().cast_signed()).cast_unsigned()
+}
+
+/// Chooses something in the list that's shown.
+pub fn Board.pick(mut b: Board, n: u64) {
+    match b.page {
+        .Containers => b.choose(n)
+        .Images => if n < b.images.all.len() { b.images.chosen = n }
+        .Volumes => if n < b.volumes.all.len() { b.volumes.chosen = n }
+        .Machines => if n < b.machines.all.len() { b.machines.chosen = n }
+    }
+}
+
+/// What pressing `s` would do, such as `sleep` or `wake`, and to which project. `.None` when it can't.
+pub fn Board.rest_action(b: Board) -> Option<(str, str)> {
+    if b.page != .Containers { return .None }
+    let r = b.chosen_row() ?? return .None
+    let p = b.seen.projects[r.project]
+    match p.facts.state {
+        "asleep" => .Some(("wake", p.facts.name.clone()))
+        "running" => .Some(("sleep", p.facts.name.clone()))
+        _ => .None
+    }
+}
+
+/// The same for `x`, which starts or stops a container or a machine.
+pub fn Board.run_action(b: Board) -> Option<(str, str)> {
+    if b.page == .Machines {
+        if b.machines.all.is_empty() { return .None }
+        let m = b.machines.all[b.machines.chosen]
+        return .Some((if m.words() == "off" { "start" } else { "stop" }, m.name()))
+    }
+    if b.page != .Containers { return .None }
+    let c = b.chosen_container() ?? return .None
+    .Some((if c.state is "running" | "paused" | "restarting" { "stop" } else { "start" }, c.name.clone()))
+}
+
+pub fn Board.rest(mut b: Board) {
+    let (verb, name) = b.rest_action() ?? return
+    let r = b.chosen_row() ?? return
+    let key = b.seen.projects[r.project].key.clone()
+    b.change(key.clone(), name, "/vial/projects/$key/${if verb == "sleep" { "sleep" } else { "wake" }}", verb)
+}
+
+pub fn Board.run_or_stop(mut b: Board) {
+    let (verb, name) = b.run_action() ?? return
+    if b.page == .Machines {
+        let id = b.machines.all[b.machines.chosen].id.clone()
+        return b.change(id, name, "$MACHINES/$id/$verb", verb)
+    }
+    let c = b.chosen_container() ?? return
+    b.change(c.id.clone(), name, "/containers/${c.id}/${if verb == "stop" { "stop" } else { "start" }}", verb)
+}
+
+priv fn Board.change(mut b: Board, what: str, name: str, path: str, verb: str) {
+    if b.waiting.contains(what) { return }
+    b.waiting.push(what.clone())
+    b.wishes.push(.Change { what: what.clone(), name: name.clone(), path: path.clone(), verb: verb.clone() })
+}
+
+pub fn Board.say(mut b: Board, text: str, failed: bool, now: u64) {
+    b.said = text.clone()
+    b.said_until = now + (if failed { 10000000000 } else { 4000000000 })
+    b.failed = failed
+}
+
+/// Starts typing into the shell of the chosen container, and opens one first if it has none.
+pub fn Board.enter_shell(mut b: Board) {
+    if b.page != .Containers || b.tab != .Shell { return }
+    let c = b.chosen_container() ?? return
+    if c.state != "running" { return }
+    if b.shell.container != c.id || !b.shell.over.is_empty() {
+        b.runs += 1
+        let (columns, rows) = b.room
+        b.shell = Shell { run: b.runs, container: c.id.clone(), term: vt.Terminal.new(rows.to_u64(), columns.to_u64()), typing: true, over: "" }
+        b.wishes.push(.Open { run: b.runs, id: c.id.clone(), rows, columns })
+    }
+    b.shell.typing = true
+}
+
+/// Sends what someone typed, as a terminal would.
+pub fn Board.type_in(mut b: Board, move what: Vec<u8>) {
+    if !what.is_empty() { b.wishes.push(.Type { bytes: what }) }
+}
+
+/// The right side has this much room now.
+pub fn Board.fit(mut b: Board, columns: u16, rows: u16) {
+    if columns < 2 || rows < 2 || b.room == (columns, rows) { return }
+    b.room = (columns, rows)
+    if b.shell.container.is_empty() || !b.shell.over.is_empty() { return }
+    b.shell.term.resize(rows.to_u64(), columns.to_u64())
+    b.wishes.push(.Resize { rows, columns })
+}
+
+/// Takes in some news. Returns whether there's something else to show.
+pub fn Board.hear(mut b: Board, move news: News, now: u64) -> bool {
+    match news {
+        .Seen { overview, cost } => b.see(overview.clone(), cost)
+        .Trouble { why } => {
+            b.trouble = why.clone()
+            b.following = ""
+        }
+        .Logged { run, bytes } => {
+            if run != b.log.run { return false }
+            b.log.add(bytes.view_of(), b.framed(), b.offset)
+        }
+        .LogEnded { run, trouble } => {
+            if run != b.log.run { return false }
+            b.log.ended = true
+            b.log.trouble = trouble.clone()
+        }
+        .Changed { what, said, failed } => {
+            b.waiting.retain { w => w != what }
+            b.say(said, failed, now)
+            if b.page == .Machines { b.wishes.push(.Machines) }
+        }
+        .Images { all } => b.images.fill(all.clone())
+        .Volumes { all } => b.volumes.fill(all.clone())
+        .Machines { all } => {
+            b.machines.known = true
+            b.machines.chosen = if all.is_empty() { 0 } else { std.num.min(b.machines.chosen, all.len() - 1) }
+            b.machines.all = all.clone()
+        }
+        .Names { view } => b.names = view.clone()
+        .Wrote { run, bytes } => {
+            if run != b.shell.run { return false }
+            b.shell.term.feed(bytes.view_of())
+            // Programs ask the terminal where the cursor is, for example.
+            let events: Vec<vt.Event> = []
+            b.shell.term.drain_events(mut events)
+            for e in events { if e is .Reply(answer) { b.wishes.push(.Type { bytes: answer.clone().into_vec() }) } }
+        }
+        .Left { run, why } => {
+            if run != b.shell.run { return false }
+            b.shell.over = why.clone()
+            b.shell.typing = false
+        }
+        .Choose { row } => b.pick(row)
+        .Turn { page } => b.turn_to(page)
+        .Show { tab } => b.show(tab)
+    }
+    true
+}
+
+/// Whether the log that we read comes in pieces that say where they're from.
+priv fn Board.framed(b: Board) -> bool {
+    for p in b.seen.projects {
+        for c in p.containers {
+            if c.id == b.following { return !c.terminal }
+        }
+    }
+    true
+}
+
+priv fn Table.fill(mut t: Table, move all: Vec<Thing>) {
+    t.known = true
+    t.chosen = if all.is_empty() { 0 } else { std.num.min(t.chosen, all.len() - 1) }
+    t.all = all
+}
+
+/// Takes in more of a log. Without a terminal, each piece starts with 8 bytes: where it's from, and its size.
+pub fn Log.add(mut l: Log, bytes: [u8], framed: bool, offset: i64) {
+    let before = l.lines.len()
+    if framed {
+        l.held.push_bytes(bytes)
+        while l.held.len() >= 8 {
+            let size = std.bytes.load_u32_be(l.held.view_of(), 4).to_u64()
+            if l.held.len() - 8 < size { break }
+            let part = l.held.view_range(8, 8 + size).to_vec()
+            l.held.consume(8 + size)
+            l.add_text(part.view_of(), offset)
+        }
+    } else {
+        l.add_text(bytes, offset)
+    }
+    // Who looks at older lines goes on seeing the same ones.
+    if l.back > 0 { l.back += l.lines.len() - before }
+    if l.lines.len() > LOG_LINES + LOG_LINES / 10 || l.size > LOG_BYTES + LOG_BYTES / 10 { l.forget() }
+}
+
+/// Forgets the oldest lines, so that it's not too much.
+priv fn Log.forget(mut l: Log) {
+    let first: u64 = 0
+    while l.lines.len() - first > LOG_LINES || l.size > LOG_BYTES {
+        l.size -= l.lines[first].text.len()
+        first += 1
+    }
+    let kept: Vec<Line> = []
+    for n in first..l.lines.len() { kept.push(std.mem.replace(mut l.lines[n], Line { time: "", text: "" })) }
+    l.lines = kept
+    l.back = std.num.min(l.back, l.lines.len())
+}
+
+priv fn Log.add_text(mut l: Log, text: [u8], offset: i64) {
+    for c in text {
+        if c != '\n' {
+            // A line without an end would take ever more.
+            if l.open.len() < 65536 { l.open.push(c) }
+            continue
+        }
+        let line = read_line(l.open.view_of(), offset)
+        l.size += line.text.len()
+        l.lines.push(line)
+        l.total += 1
+        l.open.clear()
+    }
+}
+
+/// A line starts with its time and a space.
+pub fn read_line(line: [u8], offset: i64) -> Line {
+    let end = std.num.min(line.len, 40)
+    for n in 0..end {
+        if line[n] != ' ' { continue }
+        let word = std.text.from_utf8_lossy(line[0..n])
+        let at = std.time.parse_rfc3339(word) ?? break
+        return Line { time: std.time.format_time(std.time.at_offset(at, offset).time), text: clean(line[n + 1..line.len]) }
+    }
+    Line { time: "", text: clean(line) }
+}
+
+/// A line as people would see it: without colours, and with what a program wrote over it last.
+pub fn clean(line: [u8]) -> str {
+    let end = line.len
+    while end > 0 && line[end - 1] == '\r' { end -= 1 }
+    let start = end
+    while start > 0 && line[start - 1] != '\r' { start -= 1 }
+    terminal.sanitize(std.text.from_utf8_lossy(line[start..end]).replace("\t", "    "))
+}
+
+/// The tab at the right or left of this one.
+pub fn next_tab(t: Tab, right: bool) -> Tab {
+    match t {
+        .Logs => if right { .Stats } else { .Logs }
+        .Stats => if right { .Shell } else { .Logs }
+        .Shell => if right { .Shell } else { .Stats }
+    }
+}
+
+/// How far this Mac's clock is ahead of UTC, in seconds. That's a number of quarter hours everywhere.
+pub fn clock_offset() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let here = std.time.local(now) ?? return 0
+    for quarters in -48i64..57 {
+        let there = std.time.at_offset(now, quarters * 900)
+        if std.time.format_date(there.date) == std.time.format_date(here.date) && std.time.format_time(there.time) == std.time.format_time(here.time) { return quarters * 900 }
+    }
+    0
+}

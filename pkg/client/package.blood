@@ -1,0 +1,11 @@
+Package {
+    name: "client"
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "apple", allow_ffi: true }
+        Dep { name: "http1" }
+        Dep { name: "oci" }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "vt", source: .Blood, caps: [.Env] }
+    ]
+}

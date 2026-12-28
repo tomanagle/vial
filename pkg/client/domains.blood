@@ -1,0 +1,42 @@
+namespace client
+
+// The names of containers, such as `web.vial.local`.
+
+@derive(std.Json, Default)
+pub struct DomainsView {
+    @std.Json(rename: "Ports")
+    ports: Vec<u16>
+    @std.Json(rename: "Missing")
+    missing: Vec<u16>
+    @std.Json(rename: "Names")
+    names: Vec<NameView>
+}
+
+@derive(std.Json)
+pub struct NameView {
+    @std.Json(rename: "Name")
+    name: str
+    @std.Json(rename: "Container")
+    container: str
+    @std.Json(rename: "Port")
+    port: u16
+    @std.Json(rename: "Why")
+    why: str
+    @std.Json(rename: "Web")
+    web: bool
+}
+
+/// Where a browser gets to it, or an empty text.
+pub fn DomainsView.address(d: DomainsView, name: str) -> str {
+    for n in d.names {
+        if n.container != name || n.port == 0 || d.ports.is_empty() { continue }
+        return "http://${n.name}${if d.ports[0] == 80 { "" } else { ":${d.ports[0]}" }}"
+    }
+    ""
+}
+
+/// The same, if there's something for people to see.
+pub fn DomainsView.site(d: DomainsView, name: str) -> str {
+    for n in d.names { if n.container == name && n.web { return d.address(name) } }
+    ""
+}

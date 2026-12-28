@@ -1,0 +1,494 @@
+namespace client
+
+// The part of `vial ui` and the Mac app that talks to the engine. It has a thread of its own, so the keys always work.
+
+/// A request to the engine, and what we've read of its answer.
+priv struct Talk {
+    /// -1 when it's over, and another one can have this place.
+    fd: i32
+    what: Purpose
+    /// Not sent yet.
+    output: std.bytes.Bytes
+    held: std.bytes.Bytes
+    /// The answer's status, once it's here.
+    status: u16
+    body: http1.Body
+    content: std.bytes.Bytes
+    /// When to stop waiting, or 0.
+    until: u64
+    /// We listen for room to write.
+    pressing: bool
+    /// We don't read at the moment, because the screen can't keep up.
+    held_back: bool
+}
+
+priv enum Purpose {
+    Overview
+    Log { run: u64 }
+    Change { what: str, name: str, verb: str }
+    Images
+    Volumes
+    Machines
+    Names
+    /// Prepares a shell, starts it, and asks how it ended.
+    Prepare { run: u64, rows: u16, columns: u16 }
+    Shell { run: u64, exec: str }
+    Resize
+    Ending { run: u64 }
+}
+
+/// What happened to an answer.
+@derive(Copy)
+priv enum Got { More, Whole, Lost }
+
+priv struct Keeper {
+    home: Home
+    talks: Vec<Talk>
+    /// The service that the engine runs in.
+    service: i32
+    /// When to ask how everything is.
+    look_at: u64
+    /// Nobody can see what we'd find out.
+    paused: bool
+    /// The shell that's open, as the engine knows it.
+    exec: str
+    over: bool
+}
+
+pub const SECOND: u64 = 1000000000
+/// More than this many pieces of news wait for the screen: then we stop reading logs until it has caught up.
+pub const NEWS_MAX: u64 = 30
+/// The last lines of a log that we ask for.
+pub const TAIL: u64 = 2000
+
+/// Hands on what the board wants, and rings for the keeper.
+pub fn send_on(mut b: Board, wishes: std.sync.Channel<Wish>, bell: i32) needs { std.os.Libc } {
+    if b.wishes.is_empty() { return }
+    for w in std.mem.take(mut b.wishes) { let _ = wishes.send(w.clone()) }
+    // If there's no room, it has rung already.
+    let _ = (try std.os.Libc.write(bell, b"!")).ok()
+}
+
+/// How to tell whoever shows things that there's news.
+@derive(Copy)
+pub enum Waker {
+    Terminal { waker: terminal.Waker }
+    /// Writes to a socket.
+    Socket { fd: i32 }
+}
+
+priv fn Waker.wake(w: Waker) needs { std.os.Libc, terminal.TermWakeSys } {
+    match w {
+        .Terminal { waker } => { let _ = waker.wake() }
+        // If there's no room, it has rung already.
+        .Socket { fd } => { let _ = (try std.os.Libc.write(fd, b"!")).ok() }
+    }
+}
+
+/// Does what `wishes` says and tells `news`, until it's told to quit. Something to read at `bell` means that there's a new wish.
+pub fn keep_up(home: Home, news: std.sync.Channel<News>, wishes: std.sync.Channel<Wish>, bell: i32, screen: Waker)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process, std.os.Libc, terminal.TermWakeSys, apple.Processes }
+{
+    let poll = std.sys.Poll.open() ?? return
+    let k = Keeper { home: home.clone(), talks: [], service: 0, look_at: 0, paused: false, exec: "", over: false }
+    let _ = (try std.sys.Poll.register(mut poll, bell, std.sys.Token { raw: 0 }, .of(.Readable))).ok()
+    while !k.over { k.turn(mut poll, news, wishes, bell, screen) }
+    for n in 0..k.talks.len() { k.hang_up(mut poll, n) }
+    let _ = (try std.sys.Poll.close(mut poll)).ok()
+}
+
+priv fn Keeper.turn(mut k: Keeper, mut poll: std.sys.Poller, news: std.sync.Channel<News>, wishes: std.sync.Channel<Wish>, bell: i32, screen: Waker)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process, std.os.Libc, terminal.TermWakeSys, apple.Processes }
+{
+    let out: Vec<News> = []
+    while wishes.try_recv() is .Ok(w) { k.meet(mut poll, w, mut out) }
+    let now = std.sys.Clock.now()
+    if !k.paused && now >= k.look_at {
+        k.look_at = now + SECOND
+        k.look(mut poll, mut out)
+    }
+    k.give_up(mut poll, now, mut out)
+    k.hold_back(mut poll, news.len() > NEWS_MAX)
+    tell(mut out, news, screen)
+    if k.over { return }
+
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.wait(mut poll, mut events, k.time_left())) is .Err(_) { return }
+    for e in events {
+        if e.token.raw == 0 {
+            let rings: [u8; 64] = [0; 64]
+            let _ = (try std.os.Libc.read(bell, mut rings)).ok()
+            continue
+        }
+        let n = e.token.raw - 1
+        if n >= k.talks.len() || k.talks[n].fd < 0 { continue }
+        if e.writable { k.press(mut poll, n) }
+        if e.readable || e.hangup || e.error { k.read(mut poll, n, mut out) }
+    }
+    tell(mut out, news, screen)
+}
+
+/// Until when to wait for something to happen.
+priv fn Keeper.time_left(k: Keeper) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !k.paused { return .Some(k.look_at.saturating_sub(now)) }
+    // Answers that don't come still have to be given up.
+    let next: Option<u64> = .None
+    for t in k.talks { if t.fd >= 0 && t.until > 0 { next = .Some(std.num.min(next ?? std.u64.MAX, t.until.saturating_sub(now))) } }
+    next
+}
+
+priv fn tell(mut out: Vec<News>, news: std.sync.Channel<News>, screen: Waker) needs { std.os.Libc, terminal.TermWakeSys } {
+    if out.is_empty() { return }
+    for n in std.mem.take(mut out) { let _ = news.send(n.clone()) }
+    screen.wake()
+}
+
+/// Asks how everything is, unless the last question is still open.
+priv fn Keeper.look(mut k: Keeper, mut poll: std.sys.Poller, mut out: Vec<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc, apple.Processes } {
+    if k.find({ p => p is .Overview }) is .Some(_) { return }
+    if !k.ask(mut poll, .Overview, "GET", "/vial/overview", "") {
+        out.push(.Trouble { why: if k.home.is_running() { NO_ANSWER } else { NOT_RUNNING } })
+    }
+}
+
+pub const NO_ANSWER: str = "Vial doesn't answer"
+pub const NOT_RUNNING: str = "Vial isn't running"
+
+priv fn Keeper.meet(mut k: Keeper, mut poll: std.sys.Poller, w: Wish, mut out: Vec<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process, std.os.Libc, apple.Processes } {
+    match w {
+        .Quit => k.over = true
+        .Follow { run, id } => {
+            k.drop_logs(mut poll)
+            let path = "/containers/$id/logs?follow=1&stdout=1&stderr=1&timestamps=1&tail=$TAIL"
+            if !k.ask(mut poll, .Log { run }, "GET", path, "") { out.push(.LogEnded { run, trouble: NO_ANSWER }) }
+        }
+        .Unfollow => k.drop_logs(mut poll)
+        .Change { what, name, path, verb } => {
+            if !k.ask(mut poll, .Change { what: what.clone(), name: name.clone(), verb: verb.clone() }, "POST", path, "") {
+                out.push(.Changed { what: what.clone(), said: NO_ANSWER, failed: true })
+            }
+        }
+        .Images => { let _ = k.ask(mut poll, .Images, "GET", "/images/json", "") }
+        .Volumes => { let _ = k.ask(mut poll, .Volumes, "GET", "/system/df?type=volume&verbose=1", "") }
+        // Once a second, so one that's still open is enough.
+        .Machines => if k.find({ p => p is .Machines }) is .None { let _ = k.ask(mut poll, .Machines, "GET", "$MACHINES/json?all=1", "") }
+        .Names => if k.find({ p => p is .Names }) is .None { let _ = k.ask(mut poll, .Names, "GET", "/vial/domains", "") }
+        .Open { run, id, rows, columns } => {
+            k.close_shell(mut poll)
+            let how = std.json.encode(NewShell {
+                cmd: ["/bin/sh", "-c", "command -v bash >/dev/null && exec bash; exec sh"], attach_stdin: true, attach_stdout: true, attach_stderr: true
+                tty: true, env: ["TERM=xterm-256color"]
+            })
+            if !k.ask(mut poll, .Prepare { run, rows, columns }, "POST", "/containers/$id/exec", how) { out.push(.Left { run, why: NO_ANSWER }) }
+        }
+        .Type { bytes } => {
+            let n = k.find({ p => p is .Shell { .. } }) ?? return
+            k.talks[n].output.push_bytes(bytes.view_of())
+            k.press(mut poll, n)
+        }
+        .Resize { rows, columns } => {
+            if !k.exec.is_empty() { let _ = k.ask(mut poll, .Resize, "POST", "/exec/${k.exec}/resize?h=$rows&w=$columns", "") }
+        }
+        .Close => k.close_shell(mut poll)
+        // Nothing else goes on meanwhile. These are short, and while Vial starts there's nobody to talk to.
+        .Run { what, words, done } => {
+            match run_on_mac(words) {
+                .None => out.push(.Changed { what: what.clone(), said: done.clone(), failed: false })
+                .Some(trouble) => out.push(.Changed { what: what.clone(), said: trouble, failed: true })
+            }
+            k.look_at = 0
+        }
+        .Pause { on } => {
+            k.paused = on
+            k.look_at = 0
+        }
+        .InTerminal { words } => if (try open_in_terminal(k.home, words)) is .Err(p) { out.push(.Changed { what: "", said: p.why, failed: true }) }
+    }
+}
+
+/// macOS opens files that end in `.command` with whichever terminal someone prefers.
+pub fn open_in_terminal(home: Home, words: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let file = "${home.run()}/${if words.len() > 3 { "machine-${words[3]}" } else { "vial" }}.command"
+    let line = std.text.join([quoted(w) for w in words], " ")
+    std.sys.Fs.make_dir_all(home.run()) ?? fail problem("could not make ${home.run()}")
+    std.sys.Fs.write(file, std.bytes.of_str("#!/bin/sh\nexport VIAL_HOME=${quoted(home.path)}\nclear\nexec $line\n")) ?? fail problem("could not write $file")
+    if run_on_mac(["/bin/chmod", "700", file.clone()]) is .Some(why) { fail problem(why) }
+    if run_on_mac(["/usr/bin/open", file.clone()]) is .Some(why) { fail problem(why) }
+}
+
+/// A word that a shell takes as it is.
+pub fn quoted(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+/// Returns what a program said if it failed.
+pub fn run_on_mac(words: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command(words[0])
+    for n in 1..words.len() { std.sys.arg(mut command, words[n]) }
+    let got = std.sys.Process.run_status(command) ?? return .Some("Could not run ${words[0]}")
+    if got.status is .Code { code: 0 } { return .None }
+    let said = (if got.stderr.trim().is_empty() { got.stdout } else { got.stderr }).trim().strip_prefix("vial: ") ?? got.stderr.trim()
+    .Some(if said.is_empty() { "${words[0]} failed" } else { terminal.sanitize(said.replace("\n", " ")) })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct NewShell { cmd: Vec<str>, attach_stdin: bool, attach_stdout: bool, attach_stderr: bool, tty: bool, env: Vec<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+pub struct Made { id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+pub struct Ended { exit_code: Option<i64> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Image { id: str, repo_tags: Option<Vec<str>>, size: i64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct DiskUse { volume_usage: Option<VolumesUse> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct VolumesUse { items: Option<Vec<Volume>> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Volume { name: str, usage_data: Option<Usage> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Usage { size: i64 }
+
+priv fn Keeper.find(k: Keeper, which: |Purpose| -> bool) -> Option<u64> {
+    for n in 0..k.talks.len() {
+        if k.talks[n].fd >= 0 && which(k.talks[n].what) { return .Some(n) }
+    }
+    .None
+}
+
+/// Closing the connection of a log is how to stop it.
+priv fn Keeper.drop_logs(mut k: Keeper, mut poll: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+    while k.find({ p => p is .Log { .. } }) is .Some(n) { k.hang_up(mut poll, n) }
+}
+
+/// Without a terminal, the program in the shell ends by itself.
+priv fn Keeper.close_shell(mut k: Keeper, mut poll: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+    k.exec = ""
+    while k.find({ p => p is .Shell { .. } | .Prepare { .. } | .Ending { .. } }) is .Some(n) { k.hang_up(mut poll, n) }
+}
+
+/// Starts a request with a connection of its own. Returns whether anyone takes it.
+priv fn Keeper.ask(mut k: Keeper, mut poll: std.sys.Poller, what: Purpose, method: str, path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc, apple.Processes } {
+    let fd = std.os.unix_connect_nonblocking(k.home.docker_socket()) ?? return false
+    let n: u64 = 0
+    while n < k.talks.len() && k.talks[n].fd >= 0 { n += 1 }
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: n + 1 }, .of(.Readable))) is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        return false
+    }
+    if what is .Overview { k.service = apple.peer_of(fd.borrow().raw_fd()) ?? k.service }
+    let output = std.bytes.Bytes.new()
+    let shell = what is .Shell { .. }
+    let fields: Vec<(str, str)> = [("Host", "vial"), ("Content-Length", "${content.len()}")]
+    if !content.is_empty() { fields.push(("Content-Type", "application/json")) }
+    fields.push(("Connection", if shell { "Upgrade" } else { "close" }))
+    if shell { fields.push(("Upgrade", "tcp")) }
+    http1.push_request(mut output, method, path, fields)
+    output.push_str(content)
+    // Logs and shells stay open. Falling asleep, and stopping a container that doesn't want to, take a while.
+    let patience = match what {
+        .Log { .. } | .Shell { .. } => 0
+        .Change { .. } => SLEEPS_WITHIN
+        .Overview => 5 * SECOND
+        _ => 60 * SECOND
+    }
+    let t = Talk {
+        fd: std.os.into_raw(move fd), what: what.clone(), output, held: std.bytes.Bytes.new(), status: 0, body: .Rest, content: std.bytes.Bytes.new()
+        until: if patience == 0 { 0 } else { std.sys.Clock.now() + patience }, pressing: false, held_back: false
+    }
+    if n < k.talks.len() { k.talks[n] = t } else { k.talks.push(t) }
+    k.press(mut poll, n)
+    true
+}
+
+/// Sends as much as the engine takes, and hears about room for the rest.
+priv fn Keeper.press(mut k: Keeper, mut poll: std.sys.Poller, n: u64) needs { std.sys.Poll, std.os.Libc } {
+    while !k.talks[n].output.is_empty() {
+        let size = std.os.Libc.write(k.talks[n].fd, k.talks[n].output.view_of()) ?? break
+        k.talks[n].output.consume(size.cast_unsigned())
+    }
+    let more = !k.talks[n].output.is_empty()
+    if k.talks[n].pressing == more { return }
+    k.talks[n].pressing = more
+    k.talks[n].listen(mut poll, n)
+}
+
+priv fn Talk.listen(t: Talk, mut poll: std.sys.Poller, n: u64) needs { std.sys.Poll } {
+    let interest = std.sys.Interest.empty()
+    if !t.held_back { interest = interest.with(.Readable) }
+    if t.pressing { interest = interest.with(.Writable) }
+    let _ = (try std.sys.Poll.modify(mut poll, t.fd, std.sys.Token { raw: n + 1 }, interest)).ok()
+}
+
+/// Logs can come faster than the screen shows them. Then they wait in the engine.
+priv fn Keeper.hold_back(mut k: Keeper, mut poll: std.sys.Poller, much: bool) needs { std.sys.Poll } {
+    for n in 0..k.talks.len() {
+        // A program in a shell goes on when nobody looks, so its output has to go somewhere.
+        let hold = match k.talks[n].what {
+            .Log { .. } => much || k.paused
+            .Shell { .. } => much
+            _ => false
+        }
+        if k.talks[n].fd < 0 || k.talks[n].held_back == hold { continue }
+        k.talks[n].held_back = hold
+        k.talks[n].listen(mut poll, n)
+    }
+}
+
+priv fn Keeper.hang_up(mut k: Keeper, mut poll: std.sys.Poller, n: u64) needs { std.sys.Fs, std.sys.Poll } {
+    if k.talks[n].fd < 0 { return }
+    let _ = (try std.sys.Poll.deregister(mut poll, k.talks[n].fd)).ok()
+    std.sys.Fs.close_quiet(std.os.from_raw(k.talks[n].fd))
+    k.talks[n].fd = -1
+}
+
+priv fn Keeper.give_up(mut k: Keeper, mut poll: std.sys.Poller, now: u64, mut out: Vec<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc, apple.Processes } {
+    for n in 0..k.talks.len() {
+        if k.talks[n].fd >= 0 && k.talks[n].until > 0 && now >= k.talks[n].until { k.finish(mut poll, n, false, mut out) }
+    }
+}
+
+priv fn Keeper.read(mut k: Keeper, mut poll: std.sys.Poller, n: u64, mut out: Vec<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc, apple.Processes } {
+    let got = k.talks[n].take_in()
+    // What came belongs to something that lasts, so it goes on right away.
+    if k.talks[n].status >= 101 && k.talks[n].status < 300 && !k.talks[n].content.is_empty() {
+        match k.talks[n].what {
+            .Log { run } => out.push(.Logged { run, bytes: std.mem.take(mut k.talks[n].content).into_vec() })
+            .Shell { run, .. } => out.push(.Wrote { run, bytes: std.mem.take(mut k.talks[n].content).into_vec() })
+            _ => {}
+        }
+    }
+    match got {
+        .More => {}
+        .Whole => k.finish(mut poll, n, true, mut out)
+        .Lost => k.finish(mut poll, n, false, mut out)
+    }
+}
+
+/// Reads once from the connection.
+priv fn Talk.take_in(mut t: Talk) -> Got needs { std.sys.Fs } {
+    let part = std.bytes.Bytes.with_capacity(65536)
+    let fd = std.os.from_raw(t.fd)
+    let got = try std.sys.Fs.read_some(fd, mut part)
+    let _ = std.os.into_raw(move fd)
+    let ended = match got {
+        .Ok(n) => n == 0
+        .Err(e) => if e.kind is .WouldBlock { return .More } else { true }
+    }
+    t.held.push_bytes(part.view_of())
+    if t.status == 0 {
+        let size = http1.head_size(t.held.view_of()) ?? return if ended { .Lost } else { .More }
+        let head = http1.Response.parse(t.held.view_range(0, size)) ?? return .Lost
+        t.held.consume(size)
+        t.status = head.status
+        // After an upgrade, everything that follows is the program's.
+        t.body = if head.status == 101 { .Rest } else { head.body("GET") ?? return .Lost }
+    }
+    let used = t.body.take(t.held.view_of(), mut t.content) ?? return .Lost
+    t.held.consume(used)
+    if t.body.is_done() { return .Whole }
+    if !ended { return .More }
+    if t.body is .Rest { .Whole } else { .Lost }
+}
+
+/// The answer is here, or there won't be one.
+priv fn Keeper.finish(mut k: Keeper, mut poll: std.sys.Poller, n: u64, whole: bool, mut out: Vec<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.os.Libc, apple.Processes } {
+    k.hang_up(mut poll, n)
+    let t = k.talks[n].clone()
+    k.talks[n].content = std.bytes.Bytes.new()
+    let good = whole && t.status < 300
+    let trouble = if good { "" } else if !whole || t.content.is_empty() { NO_ANSWER } else { read_trouble(t.content.view_of()) }
+    match t.what {
+        .Overview => {
+            let seen: Option<Overview> = if good { (try oci.read_json<Overview>(t.content.view_of())).ok() } else { .None }
+            match move seen {
+                .Some(overview) => out.push(.Seen { overview, cost: apple.cost_of(k.service) ?? std.Default.default() })
+                .None => out.push(.Trouble { why: if k.home.is_running() { trouble } else { NOT_RUNNING } })
+            }
+        }
+        .Log { run } => out.push(.LogEnded { run, trouble: if t.status >= 300 { trouble } else { "" } })
+        .Change { what, name, verb } => {
+            // Docker says 304 for a container that is that way already.
+            let fine = good || t.status == 304
+            out.push(.Changed { what: what.clone(), said: if fine { done_words(verb, name) } else { "Could not $verb $name: $trouble" }, failed: !fine })
+            k.look_at = 0
+        }
+        .Images => if good { out.push(.Images { all: read_images(t.content.view_of()) }) }
+        .Volumes => if good { out.push(.Volumes { all: read_volumes(t.content.view_of()) }) }
+        .Machines => if good && (try read_machines(t.content.view_of())) is .Ok(all) { out.push(.Machines { all }) }
+        .Names => if good && (try oci.read_json<DomainsView>(t.content.view_of())) is .Ok(view) { out.push(.Names { view }) }
+        .Prepare { run, rows, columns } => {
+            let made: Option<Made> = if good { (try oci.read_json<Made>(t.content.view_of())).ok() } else { .None }
+            let id = match move made {
+                .Some(m) => m.id
+                .None => return out.push(.Left { run, why: "$trouble." })
+            }
+            k.exec = id.clone()
+            let how = "{\"Tty\":true,\"ConsoleSize\":[$rows,$columns]}"
+            if !k.ask(mut poll, .Shell { run, exec: id.clone() }, "POST", "/exec/$id/start", how) { out.push(.Left { run, why: "$NO_ANSWER." }) }
+        }
+        .Shell { run, exec } => {
+            k.exec = ""
+            if t.status >= 300 { return out.push(.Left { run, why: "$trouble." }) }
+            if !k.ask(mut poll, .Ending { run }, "GET", "/exec/$exec/json", "") { out.push(.Left { run, why: "The shell ended." }) }
+        }
+        .Ending { run } => {
+            let code: Option<i64> = if good { (oci.read_json<Ended>(t.content.view_of()) ?? Ended { exit_code: .None }).exit_code } else { .None }
+            out.push(.Left { run, why: if (code ?? 0) == 0 { "The shell ended." } else { "The shell ended with exit code ${code ?? 0}." } })
+        }
+        .Resize => {}
+    }
+}
+
+pub fn read_trouble(answer: [u8]) -> str {
+    let m: Message = oci.read_json<Message>(answer) ?? return NO_ANSWER
+    m.message
+}
+
+/// What to say after something worked.
+pub fn done_words(verb: str, name: str) -> str {
+    match verb {
+        "sleep" => "$name is asleep. It wakes up when something needs it."
+        "wake" => "$name is awake."
+        "stop" => "$name has stopped."
+        _ => "$name runs."
+    }
+}
+
+/// Reads the answer to `/images/json`.
+pub fn read_images(answer: [u8]) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    for i in oci.read_json<Vec<Image>>(answer) ?? [] {
+        let tags = i.repo_tags ?? []
+        // An image without a name is what's left of one after building it again.
+        let name = if tags.is_empty() { "(no name) ${std.text.get_view(i.id, 7, 19) ?? ""}" } else { std.text.join(tags, ", ") }
+        out.push(Thing { id: i.id.clone(), name, size: i.size })
+    }
+    // Those without a name come last.
+    out.sort_by { a, b => "${a.name.starts_with("(")} ${a.name}".cmp("${b.name.starts_with("(")} ${b.name}") }
+    out
+}
+
+/// Reads the answer to `/system/df` about volumes.
+pub fn read_volumes(answer: [u8]) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    let use = (oci.read_json<DiskUse>(answer) ?? return out).volume_usage ?? return out
+    for v in use.items ?? [] {
+        out.push(Thing { id: v.name.clone(), name: v.name.clone(), size: match v.usage_data { .Some(u) => u.size, .None => -1 } })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}

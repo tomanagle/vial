@@ -1,0 +1,58 @@
+namespace client
+
+// How everything that shows containers says things.
+
+/// Compose calls a container `shop-web-1`. Inside `shop`, that's `web`, unless there are several.
+pub fn short_name(c: ContainerView, project: str) -> str {
+    if c.name == "$project-${c.service}-1" { c.service.clone() } else { c.name.strip_prefix("$project-") ?? c.name.clone() }
+}
+
+/// `localhost:8080 → 80` for each port.
+pub fn port_words(ports: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for p in ports {
+        let pair = p.split_once(":") ?? continue
+        out.push("localhost:${pair.before} → ${pair.after}")
+    }
+    std.text.join(out, ", ")
+}
+
+/// The containers that use an image or a volume, such as `shop / db`.
+pub fn Board.users_of(b: Board, thing: Thing) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in b.seen.projects {
+        for c in p.containers {
+            if c.image_id != thing.id && !c.volumes.contains(thing.id) { continue }
+            out.push(if p.composed { "${p.facts.name} / ${short_name(c, p.facts.name)}" } else { c.name.clone() })
+        }
+    }
+    out
+}
+
+/// How much of a processor something uses, from thousandths. Two busy ones are 200%, as in `docker stats`.
+pub fn percent(share: u64) -> str {
+    if share > 0 && share < 100 { return "${share / 10}.${share % 10}%" }
+    "${share / 10}%"
+}
+
+/// Memory, as Activity Monitor counts it.
+pub fn memory_words(bytes: u64) -> str { amount(bytes, 1024) }
+
+/// Space on a disk, as `docker images` and the Finder count it.
+pub fn size_words(bytes: u64) -> str { amount(bytes, 1000) }
+
+priv fn amount(bytes: u64, step: u64) -> str {
+    let mega = step * step
+    if bytes >= 1000 * mega {
+        let tenths = bytes / (mega * step / 10)
+        return "${tenths / 10}.${tenths % 10} GB"
+    }
+    if bytes >= mega { return "${bytes / mega} MB" }
+    "${(bytes + step - 1) / step} KB"
+}
+
+/// Such as `15 minutes`, from seconds.
+pub fn time_words(seconds: u64) -> str {
+    let (n, unit) = if seconds >= 3600 && seconds % 3600 == 0 { (seconds / 3600, "hour") } else if seconds >= 60 && seconds % 60 == 0 { (seconds / 60, "minute") } else { (seconds, "second") }
+    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+}

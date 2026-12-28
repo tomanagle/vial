@@ -1,0 +1,63 @@
+namespace client
+
+test "everything is in one folder" {
+    let h = Home { path: "/Users/me/.vial" }
+    assert h.docker_socket() == "/Users/me/.vial/run/docker.sock" && h.stop_socket() == "/Users/me/.vial/run/stop.sock"
+    assert h.disk() == "/Users/me/.vial/data.img"
+}
+
+test "names of projects" {
+    for name in ["shop", "shop-db-1", "My_shop.2"] { assert is_name(name) }
+    for bad in ["", ".", "../x", "a/b", "a b", "a%20", "ä"] { assert !is_name(bad) }
+}
+
+test "a log in pieces" {
+    let log: Log = std.Default.default()
+    let all = std.bytes.Bytes.new()
+    for (from, text) in [(1u8, "2026-12-26T01:02:03.5Z one\n2026-12-26T01:02:04Z t"), (2u8, "wo\nold\rnew\r\n\u{1b}[31mred\u{1b}[0m\n")] {
+        all.push_bytes([from, 0, 0, 0])
+        all.push_u32_be(text.len().to_u32())
+        all.push_str(text)
+    }
+    // Whatever way the bytes are cut.
+    for size in 1u64..all.len() + 1 {
+        log = std.Default.default()
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.num.min(at + size, all.len())
+            log.add(all.view_range(at, end), true, 36000)
+            at = end
+        }
+        assert log.lines.len() == 4 && log.lines[0].time == "11:02:03" && log.lines[0].text == "one" && log.lines[1].text == "two"
+        assert log.lines[2].time == "" && log.lines[2].text == "new" && log.lines[3].text == "red"
+    }
+}
+
+test "numbers in words" {
+    assert percent(0) == "0%" && percent(5) == "0.5%" && percent(99) == "9.9%" && percent(100) == "10%" && percent(1534) == "153%"
+    assert memory_words(0) == "0 KB" && memory_words(1) == "1 KB" && memory_words(30 * 1048576) == "30 MB" && memory_words(1610612736) == "1.5 GB"
+    assert size_words(1500000000) == "1.5 GB" && size_words(999000000) == "999 MB"
+    assert time_words(1) == "1 second" && time_words(900) == "15 minutes" && time_words(3600) == "1 hour" && time_words(5400) == "90 minutes" && time_words(61) == "61 seconds"
+}
+
+test "words for a shell" {
+    assert quoted("/a b/it's") == "'/a b/it'\\''s'"
+    let words = start_words("/Applications/My Vial/bin/vial", "/bin/zsh")
+    assert words.len() == 4 && words[0] == "/bin/zsh" && words[1] == "-l" && words[3] == "exec '/Applications/My Vial/bin/vial' start"
+}
+
+priv fn view_of(state: str, containers: Vec<str>) -> ProjectView {
+    let list: Vec<ContainerView> = []
+    for s in containers {
+        let c: ContainerView = std.Default.default()
+        c.state = s.clone()
+        list.push(move c)
+    }
+    ProjectView { key: "", composed: true, facts: ProjectFacts { name: "", state: state.clone(), sleeps_after: 0, idle: 0, needed: "" }, containers: list }
+}
+
+test "how many run and how many are asleep" {
+    let o = Overview { time: 1, cpus: 1, projects: [view_of("running", ["running", "exited"]), view_of("asleep", ["running", "running", "exited"]), view_of("stopped", ["exited", "created"])] }
+    let (up, asleep) = o.count()
+    assert up == 1 && asleep == 2
+}

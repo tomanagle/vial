@@ -1,0 +1,152 @@
+namespace client
+
+/// Why something didn't work, for the person who asked for it.
+pub struct Problem { why: str }
+
+pub fn problem(why: str) -> Problem { Problem { why: why.clone() } }
+
+/// The folder where Vial keeps everything: `~/.vial`, or what `VIAL_HOME` says.
+pub struct Home { path: str }
+
+pub fn Home.find() -> Home needs { std.sys.Env } fails { Problem } {
+    let path = std.sys.Env.var_non_empty("VIAL_HOME") ?? {
+        let user = std.sys.home_dir() ?? fail problem("could not find your home folder; set VIAL_HOME")
+        "$user/.vial"
+    }
+    if !path.starts_with("/") { fail problem("VIAL_HOME must be a whole path, such as /Users/me/.vial") }
+    // macOS allows 104 bytes for the path of a socket, with the byte that ends it.
+    if path.len() > 104 - 1 - "/run/docker.sock".len() { fail problem("$path is too long for a socket in it; set VIAL_HOME to a shorter path") }
+    Home { path }
+}
+
+/// The disk with images and containers. Whoever uses it has it locked.
+pub fn Home.disk(h: Home) -> str { "${h.path}/data.img" }
+pub fn Home.run(h: Home) -> str { "${h.path}/run" }
+pub fn Home.docker_socket(h: Home) -> str { "${h.path}/run/docker.sock" }
+pub fn Home.stop_socket(h: Home) -> str { "${h.path}/run/stop.sock" }
+/// Where `domains` reaches containers.
+pub fn Home.deliver_socket(h: Home) -> str { "${h.path}/run/deliver.sock" }
+/// The certificate that vouches for local domains.
+pub fn Home.authority(h: Home) -> str { "${h.path}/domains/ca.pem" }
+/// What Linux and the service said since the last start.
+pub fn Home.log(h: Home) -> str { "${h.path}/run/viald.log" }
+/// The `docker` command and its plugins, if we had to get them.
+pub fn Home.programs(h: Home) -> str { "${h.path}/bin" }
+
+/// Whether a VM is using the disk.
+pub fn Home.is_running(h: Home) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(h.disk(), .Read) ?? return false
+    let got = try std.sys.Fs.lock(fd, .SharedNonBlocking)
+    std.sys.Fs.close_quiet(move fd)
+    got is .Err(_)
+}
+
+/// Where the parts are that Vial starts. They're next to this program, wherever it's installed.
+pub struct Bundle { service: str, fetch: str, resolve: str, domains: str, kernel: str, root: str, disk: str, graphics: str }
+
+pub fn Bundle.find() -> Bundle needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let link = std.sys.Process.self_path() ?? fail problem("could not find out where Vial is installed")
+    // Package managers put a link to it somewhere else.
+    let program = std.sys.Fs.resolve(link) ?? link
+    let folder = std.path.parent(std.path.parent(program) ?? "/") ?? "/"
+    let b = Bundle {
+        service: "$folder/libexec/viald", fetch: "$folder/libexec/fetch", resolve: "$folder/libexec/resolve", domains: "$folder/libexec/domains"
+        kernel: "$folder/share/vial/kernel", root: "$folder/share/vial/root.erofs", disk: "$folder/share/vial/data.ext4"
+        graphics: "$folder/libexec/graphics"
+    }
+    check_part(b.service)?
+    check_part(b.fetch)?
+    check_part(b.resolve)?
+    check_part(b.domains)?
+    check_part(b.kernel)?
+    check_part(b.root)?
+    check_part(b.disk)?
+    check_part("${b.graphics}/virgl_render_server")?
+    b
+}
+
+priv fn check_part(path: str) needs { std.sys.Fs } fails { Problem } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail problem("$path is missing; install Vial again") }
+}
+
+/// Asks the engine for something, and returns the answer's body. `.None` when nobody answers in time.
+pub fn ask(socket: str, path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
+    let (status, body) = request(socket, "GET", path, PATIENCE) ?? return .None
+    if status == 200 { .Some(body) } else { .None }
+}
+
+/// The same for any request, with the answer's status. `patience` is for each part of the answer.
+pub fn request(socket: str, method: str, path: str, patience: u64) -> Option<(u16, std.bytes.Bytes)> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
+    send(socket, method, path, "", patience)
+}
+
+/// The same with something to say, which is JSON.
+pub fn send(socket: str, method: str, path: str, content: str, patience: u64) -> Option<(u16, std.bytes.Bytes)> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
+    let fd = std.os.unix_connect(socket) ?? return .None
+    let got = try talk(fd, method, path, content, patience)
+    std.sys.Fs.close_quiet(move fd)
+    got.ok()
+}
+
+priv fn talk(fd: std.os.Fd, method: str, path: str, content: str, patience: u64) -> (u16, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let nonsense = std.sys.io(.Invalid, "")
+    let request = std.bytes.Bytes.new()
+    http1.push_request(mut request, method, path, [("Host", "vial"), ("Connection", "close"), ("Content-Type", "application/json"), ("Content-Length", "${content.len()}")])
+    request.push_str(content)
+    std.sys.Fs.write_all(fd, request.view_of())?
+    let held = std.bytes.Bytes.new()
+    let size: u64 = 0
+    while size == 0 {
+        read_more(fd, mut held, patience)?
+        size = http1.head_size(held.view_of()) ?? 0
+    }
+    let head = http1.Response.parse(held.view_range(0, size)) ?? fail nonsense
+    held.consume(size)
+    let body = head.body(method) ?? fail nonsense
+    let out = std.bytes.Bytes.new()
+    loop {
+        let used = body.take(held.view_of(), mut out) ?? fail nonsense
+        held.consume(used)
+        if body.is_done() { return (head.status, out) }
+        read_more(fd, mut held, patience)?
+    }
+}
+
+pub const PATIENCE: u64 = 2000000000
+
+priv fn read_more(fd: std.os.Fd, mut held: std.bytes.Bytes, patience: u64) needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    if !can_read(fd, patience)? { fail std.sys.io(.TimedOut, "") }
+    let part = std.bytes.Bytes.with_capacity(65536)
+    if std.sys.Fs.read_some(fd, mut part)? == 0 { fail std.sys.io(.UnexpectedEof, "") }
+    held.push_bytes(part.view_of())
+}
+
+/// Waits until there's something to read, or the other side is gone.
+pub fn can_read(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let got = try {
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, .of(.Readable))?
+        std.sys.Poll.wait(mut p, mut events, .Some(ns))?
+    }
+    let _ = (try std.sys.Poll.close(mut p)).ok()
+    match got {
+        .Ok(n) => n > 0
+        .Err(e) => fail e
+    }
+}
+
+/// What `docker` hears as well when something doesn't work.
+@derive(std.Json)
+pub struct Message { message: str }
+
+/// Falling asleep can take this long: a health check has 30 seconds, unless it's told otherwise.
+pub const SLEEPS_WITHIN: u64 = 120000000000
+
+/// Whether Docker would let a project or container be called this. It becomes part of a path.
+pub fn is_name(name: str) -> bool {
+    let odd = std.text.find_byte_from(name, 0) { c =>
+        !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.')
+    }
+    !name.is_empty() && odd is .None && name.byte(0) != '.'
+}

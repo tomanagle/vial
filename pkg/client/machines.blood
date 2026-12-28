@@ -1,0 +1,67 @@
+namespace client
+
+// Linux machines, as the engine has them.
+
+pub const MACHINES: str = "/vial/machines/containers"
+pub const NOBODY_ANSWERS: str = "Vial doesn't answer. Its log is"
+
+/// What the engine says about a machine.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+pub struct Machine { id: str, names: Vec<str>, image: str, state: str, labels: Map<str, str>, ports: Vec<MachinePort> }
+
+/// A port that's also there on the Mac.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+pub struct MachinePort { private_port: u16 }
+
+pub fn Machine.name(m: Machine) -> str { (m.names.get(0) ?? "").replace("/", "") }
+
+/// `running`, `starting again` or `off`.
+pub fn Machine.words(m: Machine) -> str {
+    match m.state {
+        "running" => "running"
+        "restarting" => "starting again"
+        _ => "off"
+    }
+}
+
+/// The distribution, such as `Ubuntu 26.04` for `ubuntu:26.04`.
+pub fn Machine.system(m: Machine) -> str {
+    let parts = m.image.split("/")
+    let last = parts[parts.len() - 1].replace(":latest", "").replace(":", " ")
+    let first = std.text.get_view(last, 0, 1) ?? return last
+    "${std.text.upper(first)}${last[1..last.len()]}"
+}
+
+/// Where the engine has a machine. The name becomes a part of the path, so it can't be just anything.
+pub fn Home.machine(h: Home, name: str) -> str fails { Problem } {
+    if !is_name(name) { fail problem("No such machine: $name") }
+    "$MACHINES/$name"
+}
+
+/// Asks the engine for something, and fails with its words if that didn't work.
+pub fn Home.demand(h: Home, method: str, path: str, content: str, patience: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Poll, std.os.Libc } fails { Problem } {
+    let (status, answer) = send(h.docker_socket(), method, path, content, patience) ?? fail problem("$NOBODY_ANSWERS ${h.log()}")
+    if status >= 400 { fail problem((oci.read_json<Message>(answer) ?? fail problem("Vial's answer makes no sense. Its log is ${h.log()}")).message) }
+    answer
+}
+
+/// All of them, sorted by their names.
+pub fn Home.machines(h: Home) -> Vec<Machine> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } fails { Problem } {
+    read_machines(h.demand("GET", "$MACHINES/json?all=1", "", PATIENCE)?) ?? fail problem("Vial's answer makes no sense. Its log is ${h.log()}")
+}
+
+/// Reads the engine's answer about machines, and sorts them by their names.
+pub fn read_machines(answer: [u8]) -> Vec<Machine> fails { Problem } {
+    let all = oci.read_json<Vec<Machine>>(answer) ?? fail problem("Vial's answer makes no sense")
+    all.sort_by { a, b => a.name().cmp(b.name()) }
+    all
+}
+
+/// The services of a machine have a minute to end.
+pub const CHANGES_WITHIN: u64 = 90 * SECOND
+
+pub fn Home.change_machine(h: Home, name: str, how: str) needs { std.sys.Fs, std.sys.Poll, std.os.Libc } fails { Problem } {
+    let _ = h.demand("POST", "${h.machine(name)?}/$how", "", CHANGES_WITHIN)?
+}
