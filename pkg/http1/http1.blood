@@ -1,0 +1,280 @@
+/// HTTP/1.1 as bytes. It knows nothing about sockets, so both ends of every connection use it.
+namespace http1
+
+/// The bytes aren't HTTP, or use a part of it that nobody we talk to needs.
+@derive(Copy, Eq)
+pub struct Malformed {}
+
+/// The most that the start of a message may take. Docker puts the passwords for every registry in
+/// one field when it builds, so this is far more than a web server would allow.
+pub const HEAD_MAX: u64 = 1048576
+
+pub struct Request {
+    pub method: str
+    /// As it was sent, such as `/containers/json?all=1`.
+    pub target: str
+    pub fields: Fields
+}
+
+pub struct Response {
+    pub status: u16
+    pub fields: Fields
+}
+
+/// Names are in lower case.
+@derive(Default)
+pub struct Fields { all: Vec<(str, str)> }
+
+/// How to find the end of a message's body.
+@derive(Copy, Eq)
+pub enum Body {
+    /// This much is left.
+    Sized { left: u64 }
+    /// Pieces with their size in front. This much is left of the current one.
+    Pieces { left: u64, at: Piece }
+    /// Everything until the connection ends.
+    Rest
+}
+
+@derive(Copy, Eq)
+pub enum Piece { Size, Data, DataEnd, Trailer, Done }
+
+/// The size of the first message's head, with the empty line after it. `.None` until all of it is there.
+pub fn head_size(bytes: [u8]) -> Option<u64> {
+    let at = std.bytes.find(bytes, 0, bytes.len, b"\r\n\r\n")
+    if at < bytes.len { .Some(at + 4) } else { .None }
+}
+
+/// Reads a head of the size that `head_size` gave.
+pub fn Request.parse(head: [u8]) -> Request fails { Malformed } {
+    let (first, fields) = parse_head(head)?
+    let words = first.split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") || words[0].is_empty() || words[1].is_empty() { fail Malformed {} }
+    Request { method: words[0].clone(), target: words[1].clone(), fields }
+}
+
+pub fn Response.parse(head: [u8]) -> Response fails { Malformed } {
+    let (first, fields) = parse_head(head)?
+    let words = first.split(" ")
+    if words.len() < 2 || !words[0].starts_with("HTTP/1.") || words[1].len() != 3 { fail Malformed {} }
+    let status = std.num.parse_u16(words[1]) ?? fail Malformed {}
+    Response { status, fields }
+}
+
+priv fn parse_head(head: [u8]) -> (str, Fields) fails { Malformed } {
+    let text = std.bytes.to_str(head) ?? fail Malformed {}
+    let lines = text.split("\r\n")
+    let fields = Fields { all: [] }
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { break }
+        let at = lines[i].find(":") ?? fail Malformed {}
+        let name = lines[i][0..at]
+        // A name with a space at its end has been used to sneak messages past others.
+        if name.is_empty() || name.trim().len() != name.len() { fail Malformed {} }
+        fields.all.push((lower(name), lines[i][at + 1..lines[i].len()].trim()))
+    }
+    (lines[0].clone(), fields)
+}
+
+/// The value of a field, by its name in lower case.
+pub fn Fields.get(f: Fields, name: str) -> Option<str> {
+    for (n, value) in f.all {
+        if n == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// How many there are with this name.
+pub fn Fields.count(f: Fields, name: str) -> u64 {
+    let n: u64 = 0
+    for (known, _) in f.all { if known == name { n += 1 } }
+    n
+}
+
+/// The fields whose names start like this.
+pub fn Fields.starting(f: Fields, start: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in f.all {
+        if name.starts_with(start) { out.push((name.clone(), value.clone())) }
+    }
+    out
+}
+
+/// Whether a field that lists words has this one, in any case.
+pub fn Fields.lists(f: Fields, name: str, word: str) -> bool {
+    for (known, value) in f.all {
+        if known != name { continue }
+        for w in value.split(",") { if lower(w.trim()) == word { return true } }
+    }
+    false
+}
+
+/// English letters only, as in the names of fields.
+fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() { let _ = out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.into_str_lossy()
+}
+
+pub fn Request.body(r: Request) -> Body fails { Malformed } {
+    match framing(r.fields)? {
+        .Some(body) => body
+        .None => Body.Sized { left: 0 }
+    }
+}
+
+/// `asked` is the method of the request that this answers.
+pub fn Response.body(r: Response, asked: str) -> Body fails { Malformed } {
+    if asked == "HEAD" || r.status < 200 || r.status == 204 || r.status == 304 { return .Sized { left: 0 } }
+    framing(r.fields)? ?? Body.Rest
+}
+
+priv fn framing(f: Fields) -> Option<Body> fails { Malformed } {
+    // Someone else may go by the other one, and then see an end where there's none.
+    if f.count("transfer-encoding") > 1 || f.count("content-length") > 1 { fail Malformed {} }
+    let coding = f.get("transfer-encoding")
+    let size = f.get("content-length")
+    if coding is .Some(c) {
+        // Two ways to find the end can disagree.
+        if size is .Some(_) || lower(c) != "chunked" { fail Malformed {} }
+        return .Some(.Pieces { left: 0, at: .Size })
+    }
+    match size {
+        .Some(n) => .Some(.Sized { left: std.num.parse_u64(n) ?? fail Malformed {} })
+        .None => .None
+    }
+}
+
+pub fn Body.is_done(b: Body) -> bool { b is .Sized { left: 0 } || b is .Pieces { at: .Done, .. } }
+
+/// Moves what `input` has of the body to `out`, and returns how much of `input` that took. It stops
+/// at the body's end. Call it again when there's more.
+pub fn Body.take(mut b: Body, input: [u8], mut out: std.bytes.Bytes) -> u64 fails { Malformed } {
+    match b {
+        .Rest => {
+            out.push_bytes(input)
+            input.len
+        }
+        .Sized { left } => {
+            let n = std.num.min(left, input.len)
+            out.push_bytes(input[0..n])
+            b = .Sized { left: left - n }
+            n
+        }
+        .Pieces { left, at } => take_pieces(mut b, left, at, input, mut out)?
+    }
+}
+
+priv fn take_pieces(mut b: Body, before: u64, was: Piece, input: [u8], mut out: std.bytes.Bytes) -> u64 fails { Malformed } {
+    let left = before
+    let at = was
+    let used: u64 = 0
+    loop {
+        match at {
+            .Done => break
+            .Data => {
+                let n = std.num.min(left, input.len - used)
+                out.push_bytes(input[used..used + n])
+                used += n
+                left -= n
+                if left > 0 { break }
+                at = .DataEnd
+            }
+            _ => {
+                let end = std.bytes.find(input, used, input.len, b"\r\n")
+                if end == input.len {
+                    // Sizes and trailers are short lines.
+                    if input.len - used > LINE_MAX { fail Malformed {} }
+                    break
+                }
+                let line = input[used..end]
+                used = end + 2
+                match at {
+                    .Size => {
+                        left = parse_size(line)?
+                        at = if left == 0 { .Trailer } else { .Data }
+                    }
+                    .DataEnd => {
+                        if line.len != 0 { fail Malformed {} }
+                        at = .Size
+                    }
+                    _ => if line.len == 0 { at = .Done }
+                }
+            }
+        }
+    }
+    b = .Pieces { left, at }
+    used
+}
+
+const LINE_MAX: u64 = 8192
+
+/// Hexadecimal, with things nobody uses after a semicolon.
+priv fn parse_size(line: [u8]) -> u64 fails { Malformed } {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for c in line {
+        if c == ';' || c == ' ' { break }
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            fail Malformed {}
+        }
+        digits += 1
+        if digits > 15 { fail Malformed {} }
+        size = size * 16 + digit.to_u64()
+    }
+    if digits == 0 { fail Malformed {} }
+    size
+}
+
+pub fn push_request(mut out: std.bytes.Bytes, method: str, target: str, fields: [(str, str)]) {
+    out.push_str("$method $target HTTP/1.1\r\n")
+    push_fields(mut out, fields)
+}
+
+pub fn push_response(mut out: std.bytes.Bytes, status: u16, fields: [(str, str)]) {
+    out.push_str("HTTP/1.1 $status ${reason(status)}\r\n")
+    push_fields(mut out, fields)
+}
+
+priv fn push_fields(mut out: std.bytes.Bytes, fields: [(str, str)]) {
+    for (name, value) in fields {
+        // A line break in a value would start another field.
+        out.push_str("$name: ${value.replace("\r", " ").replace("\n", " ")}\r\n")
+    }
+    out.push_str("\r\n")
+}
+
+/// Adds one piece of a body that's sent as it's made. Nothing at all would end it, so that's left out.
+pub fn push_piece(mut out: std.bytes.Bytes, bytes: [u8]) {
+    if bytes.len == 0 { return }
+    out.push_hex(bytes.len, 1, .Lower)
+    out.push_str("\r\n")
+    out.push_bytes(bytes)
+    out.push_str("\r\n")
+}
+
+pub fn push_last_piece(mut out: std.bytes.Bytes) { out.push_str("0\r\n\r\n") }
+
+pub fn reason(status: u16) -> str {
+    match status {
+        100 => "Continue"
+        101 => "UPGRADED"
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        _ => "Status $status"
+    }
+}

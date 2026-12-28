@@ -1,0 +1,92 @@
+namespace http1
+
+fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+/// Takes a whole body, `step` bytes at a time. Returns it with what came after.
+fn take_all(first: Body, input: str, step: u64) -> (str, u64) fails { Malformed } {
+    let body = first
+    let out = std.bytes.Bytes.new()
+    let held = std.bytes.Bytes.new()
+    let fed: u64 = 0
+    while fed < input.len() && !body.is_done() {
+        let n = std.num.min(step, input.len() - fed)
+        held.push_bytes(bytes_of(input).view_range(fed, fed + n))
+        fed += n
+        let used = body.take(held.view_of(), mut out)?
+        held.consume(used)
+    }
+    if !(body is .Rest) && !body.is_done() { fail Malformed {} }
+    (out.to_str() ?? "?", held.len() + input.len() - fed)
+}
+
+test "a request comes apart" {
+    let raw = bytes_of("POST /v1.56/containers/create?name=web HTTP/1.1\r\nHost: x\r\nContent-Length:  12 \r\nConnection: keep-alive, Upgrade\r\n\r\nrest")
+    let size = head_size(raw.view_of()) ?? 0
+    assert raw.view_range(size, raw.len()) == b"rest"
+    let r = Request.parse(raw.view_range(0, size))?
+    assert r.method == "POST" && r.target == "/v1.56/containers/create?name=web"
+    assert r.fields.get("content-length") == .Some("12") && r.fields.get("Content-Length") == .None
+    assert r.fields.lists("connection", "upgrade") && !r.fields.lists("connection", "close")
+    assert r.body()? == Body.Sized { left: 12 }
+}
+
+test "half a head isn't one yet" { assert head_size(b"GET / HTTP/1.1\r\nHost: x\r\n") is .None }
+
+test "heads that aren't HTTP are refused" {
+    for bad in ["\r\n\r\n", "GET /\r\n\r\n", "GET / HTTP/2\r\n\r\n", "GET / HTTP/1.1\r\nHost\r\n\r\n", "GET / HTTP/1.1\r\nHost : x\r\n\r\n", "GET /a b HTTP/1.1\r\n\r\n"] {
+        assert (try Request.parse(bytes_of(bad).view_of())) is .Err(_)
+    }
+    assert (try Response.parse(b"HTTP/1.1 abc\r\n\r\n")) is .Err(_)
+}
+
+test "two ways to find the end of a body are one too many" {
+    let r = Request.parse(b"POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    assert (try r.body()) is .Err(_)
+}
+
+test "bodies end where they should, however they arrive" {
+    let pieces = Body.Pieces { left: 0, at: .Size }
+    for step in [1u64, 2, 3, 7, 100] {
+        assert take_all(.Sized { left: 5 }, "hello, world", step)? == ("hello", 7)
+        assert take_all(pieces, "5\r\nhello\r\nB;x=y\r\n big, world\r\n0\r\n\r\nnext", step)? == ("hello big, world", 4)
+        assert take_all(pieces, "1\r\na\r\n0\r\nDigest: x\r\n\r\n", step)? == ("a", 0)
+        assert take_all(.Rest, "all of it", step)? == ("all of it", 0)
+    }
+}
+
+test "broken pieces are refused" {
+    let pieces = Body.Pieces { left: 0, at: .Size }
+    for bad in ["x\r\n", "\r\n", "3\r\nabcd\r\n", "ffffffffffffffff\r\n", "-1\r\n"] { assert (try take_all(pieces, bad, 100)) is .Err(_) }
+}
+
+test "answers without a body have none, whatever they say" {
+    let r = Response.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")?
+    assert r.status == 200 && r.body("GET")? == Body.Sized { left: 9 } && r.body("HEAD")?.is_done()
+    assert Response.parse(b"HTTP/1.1 204 No Content\r\n\r\n")?.body("GET")?.is_done()
+    assert Response.parse(b"HTTP/1.1 200\r\n\r\n")?.body("GET")? == Body.Rest
+}
+
+test "what we write can be read back" {
+    let out = std.bytes.Bytes.new()
+    push_response(mut out, 200, [("Transfer-Encoding", "chunked"), ("X", "a\r\nSet-Cookie: b")])
+    let r = Response.parse(out.view_of())?
+    assert r.fields.get("set-cookie") is .None && r.fields.get("x") == .Some("a  Set-Cookie: b")
+    let body = std.bytes.Bytes.new()
+    push_piece(mut body, b"")
+    push_piece(mut body, b"0123456789abcdef!")
+    push_last_piece(mut body)
+    assert take_all(r.body("GET")?, body.to_str()?, 100)? == ("0123456789abcdef!", 0)
+}
+
+test "a target comes apart, and an encoded slash stays in its part" {
+    let t = Target.parse("/images/create?fromImage=docker.io%2Flibrary%2Falpine&tag=3.25&all=1&quiet&note=a+b&off=False")?
+    assert t.path == ["images", "create"]
+    assert t.value("fromImage") == "docker.io/library/alpine" && t.value("tag") == "3.25" && t.value("missing") == ""
+    assert t.is_on("all") && !t.is_on("quiet") && !t.is_on("off") && !t.is_on("missing") && t.value("note") == "a b"
+    assert Target.parse("/images/a%2Fb+c/json")?.path == ["images", "a/b+c", "json"]
+    assert (try Target.parse("http://x/")) is .Err(_) && (try Target.parse("/%zz")) is .Err(_)
+}

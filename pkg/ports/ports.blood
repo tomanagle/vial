@@ -1,0 +1,45 @@
+/// The vsock ports that the Mac and the VM know each other's services by, and addresses that every
+/// container can count on. An address is a plain number, with its first part in the highest bits.
+namespace ports
+
+/// In the VM: Docker's API, over plain HTTP.
+pub const DOCKER: u32 = 2375
+/// In the VM: a connection here asks it to stop. It closes once every container has ended.
+pub const STOP: u32 = 2376
+/// In the VM: connections to the ports that containers publish. Each starts with a line that says
+/// where it goes, such as `tcp 172.17.0.2 80`.
+pub const DELIVER: u32 = 2377
+/// The same for datagrams.
+pub const DELIVER_LETTERS: u32 = 2378
+
+/// On the Mac: downloads. See `apps/fetch`.
+pub const FETCH: u32 = 3128
+/// On the Mac: its network. See `pkg/virtio/network.blood`.
+pub const NETWORK: u32 = 3129
+/// On the Mac: looks up names. See `apps/resolve`.
+pub const RESOLVE: u32 = 3130
+/// On the Mac: answers for local domains. See `apps/domains`.
+pub const DOMAINS: u32 = 3131
+
+/// 192.0.0.53, the VM's name server.
+pub const NAMES: u32 = 0xc0000035
+/// 127.0.0.11, where many containers look for a name server. Programs expect it there because it's
+/// Docker's, too. Linux changes it to `NAMES_BEHIND` on the way, and back in the answers.
+pub const NAMES_IN_CONTAINERS: u32 = 0x7f00000b
+/// 192.0.0.52, the same name server for those who don't ask it by its real address. Linux couldn't
+/// tell the answers apart otherwise. The two addresses differ only in their last bit.
+pub const NAMES_BEHIND: u32 = 0xc0000034
+/// 192.0.0.254, which stands for the Mac. Programs know it as `host.docker.internal`.
+pub const MAC: u32 = 0xc00000fe
+
+/// 127.0.0.1, which stands for the network that containers with `--network host` share when the Mac
+/// delivers something.
+pub const HOST_NETWORK: u32 = 0x7f000001
+/// 127.1.0.0. This plus the number of a container stands for its 127.0.0.1, which only the agent can get to.
+pub const INSIDE: u32 = 0x7f010000
+
+/// The group of the VM's network links that containers are behind.
+pub const CONTAINERS_GROUP: u32 = 7
+/// The groups of the links to containers that sleep and wake together. Each project has a number of its own
+/// from here on.
+pub const PROJECT_GROUPS: u32 = 1000

@@ -1,0 +1,55 @@
+namespace http1
+
+/// A request's target, taken apart and decoded.
+pub struct Target {
+    /// Between the slashes: `/containers/web/json` has three. An encoded slash doesn't separate.
+    pub path: Vec<str>
+    pub query: Vec<(str, str)>
+}
+
+pub fn Target.parse(text: str) -> Target fails { Malformed } {
+    let at = text.find("?") ?? text.len()
+    if !text.starts_with("/") { fail Malformed {} }
+    let path: Vec<str> = []
+    for part in text[1..at].clone().split("/") { path.push(decode(part, false)?) }
+    let query: Vec<(str, str)> = []
+    if at < text.len() {
+        for pair in text[at + 1..text.len()].clone().split("&") {
+            if pair.is_empty() { continue }
+            let equals = pair.find("=") ?? pair.len()
+            let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()], true)? } else { "" }
+            query.push((decode(pair[0..equals], true)?, value))
+        }
+    }
+    Target { path, query }
+}
+
+priv fn decode(text: str, spaces: bool) -> str fails { Malformed } {
+    let out = ""
+    let got = if spaces { try std.enc.push_percent_decode_form(mut out, text) } else { try std.enc.push_percent_decode(mut out, text) }
+    if got is .Err(_) { fail Malformed {} }
+    out
+}
+
+/// The first value given for `name`, which is empty when there's none.
+pub fn Target.value(t: Target, name: str) -> str {
+    for (n, v) in t.query {
+        if n == name { return v.clone() }
+    }
+    ""
+}
+
+/// All of the values of something that can come several times.
+pub fn Target.values(t: Target, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, v) in t.query { if n == name { out.push(v.clone()) } }
+    out
+}
+
+/// Whether the target turns `name` on, by the rules that Docker uses.
+pub fn Target.is_on(t: Target, name: str) -> bool {
+    match lower(t.value(name).trim()) {
+        "" | "0" | "no" | "false" | "none" => false
+        _ => true
+    }
+}
