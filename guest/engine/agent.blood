@@ -117,7 +117,7 @@ const ON_HOST: u64 = 0xfffffffe
 struct NetworkReport { name: str, subnet: str, gateway: str, internal: bool }
 
 @derive(std.Json)
-struct MemberReport { container: u64, network: u64, ip: str, names: Vec<str>, asks_others: bool, links: Vec<LinkReport>, inside: str }
+struct MemberReport { container: u64, network: u64, ip: str, ip6: str, names: Vec<str>, asks_others: bool, links: Vec<LinkReport>, inside: str }
 
 /// What only this container calls another one.
 @derive(std.Json)
@@ -139,7 +139,7 @@ fn Engine.tell_agent(mut e: Engine) needs { std.sys.Host, linux.Sys } {
             let names = if s.name == DEFAULT { [] } else { e.containers[c].names_on(p) }
             let links: Vec<LinkReport> = []
             for (name, _, ip) in e.linked(c, i) { links.push(LinkReport { name: name.clone(), ip: linux.show_ip(ip) }) }
-            report.members.push(MemberReport { container: c, network: at, ip: linux.show_ip(p.ip), names, asks_others: !e.containers[c].terms.dns.is_empty(), links, inside: if e.containers[c].saved.machine { e.network_path(e.containers[c].net) } else { "" } })
+            report.members.push(MemberReport { container: c, network: at, ip: linux.show_ip(p.ip), ip6: p.ip6.clone(), names, asks_others: !e.containers[c].terms.dns.is_empty(), links, inside: if e.containers[c].saved.machine { e.network_path(e.containers[c].net) } else { "" } })
         }
     }
     e.agent.output.push_str(std.json.encode(report))

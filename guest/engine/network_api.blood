@@ -56,14 +56,10 @@ struct AddressRange {
 
 /// The options that nobody should think are in effect.
 fn NetworkSetup.unsupported(n: NetworkSetup) -> Option<str> {
-    if n.ipv6 || !(n.ipv4 ?? true) { return .Some("IPv6 networks (--ipv6)") }
+    if !(n.ipv4 ?? true) { return .Some("IPv6-only networks") }
     if n.scope == "swarm" || n.ingress { return .Some("networks for swarms") }
     if n.config_only { return .Some("networks that are only a config (--config-only)") }
     if !(n.ipam.driver is "" | "default") { return .Some("the address driver ${n.ipam.driver} (--ipam-driver)") }
-    if n.ipam.config.len() > 1 { return .Some("networks with several subnets") }
-    for c in n.ipam.config {
-        if c.subnet.contains(":") { return .Some("IPv6 networks") }
-    }
     if (n.options.get("com.docker.network.bridge.enable_icc") ?? "true") == "false" { return .Some("networks that keep their containers apart (enable_icc)") }
     if (n.options.get("com.docker.network.bridge.gateway_mode_ipv4") ?? "nat") != "nat" { return .Some("other gateway modes than nat") }
     .None
@@ -166,12 +162,12 @@ fn Engine.endpoint_facts(e: Engine, c: Container, p: Endpoint) -> EndpointFacts 
     let has_address = p.is_live() && p.ip != 0
     let named = !is_predefined(p.network) && !p.network_id.is_empty()
     EndpointFacts {
-        ipam_config: some_if(!p.wanted_ip.is_empty(), WantedAddress { ipv4_address: p.wanted_ip.clone(), ipv6_address: "" }), links: some_if(named && !p.links.is_empty(), p.links.clone())
+        ipam_config: some_if(!p.wanted_ip.is_empty() || !p.wanted_ip6.is_empty(), WantedAddress { ipv4_address: p.wanted_ip.clone(), ipv6_address: p.wanted_ip6.clone() }), links: some_if(named && !p.links.is_empty(), p.links.clone())
         aliases: some_if(!p.aliases.is_empty(), p.aliases.clone()), driver_opts: some_if(!p.options.is_empty(), p.options.clone()), gw_priority: p.priority
         network_id: p.network_id.clone(), endpoint_id: p.id.clone(), gateway: if has_address && !n.saved.internal { linux.show_ip(n.gateway) } else { "" }
         ip_address: if has_address { linux.show_ip(p.ip) } else { "" }
         mac_address: if has_address { show_hardware(p.hardware()) } else { p.wanted_hardware.clone() }, prefix: if has_address { n.block.bits } else { 0 }
-        ipv6_gateway: "", ipv6_address: "", ipv6_prefix: 0, dns_names: some_if(named, c.names_on(p))
+        ipv6_gateway: "", ipv6_address: p.ip6.clone(), ipv6_prefix: if p.ip6.is_empty() { 0 } else { 64 }, dns_names: some_if(named, c.names_on(p))
     }
 }
 
@@ -307,13 +303,17 @@ fn Engine.network_facts(e: Engine, n: u64, in_full: bool) -> NetworkFacts {
     let s = network.saved
     let has_addresses = s.driver == "bridge"
     let range = AddressRange { subnet: s.subnet.clone(), ip_range: s.range.clone(), gateway: s.gateway.clone(), auxiliary_addresses: s.reserved.clone() }
+    let ranges: Vec<AddressRange> = [range]
+    if !s.prefix6.is_empty() {
+        ranges.push(AddressRange { subnet: "${s.prefix6}/64", ip_range: "", gateway: "", auxiliary_addresses: Map.new() })
+    }
     let members: Map<str, MemberFacts> = Map.new()
     for (c, i) in e.members_of(n) {
         if !e.containers[c].saved.is_docker() { continue }
         let p = e.containers[c].saved.endpoints[i]
         members.insert(e.containers[c].saved.id.clone(), MemberFacts {
             name: e.containers[c].saved.name.clone(), endpoint_id: p.id.clone(), mac_address: if has_addresses { show_hardware(p.hardware()) } else { "" }
-            ipv4_address: if has_addresses { "${linux.show_ip(p.ip)}/${network.block.bits}" } else { "" }, ipv6_address: ""
+            ipv4_address: if has_addresses { "${linux.show_ip(p.ip)}/${network.block.bits}" } else { "" }, ipv6_address: if p.ip6.is_empty() { "" } else { "${p.ip6}/64" }
         })
     }
     let subnets: Map<str, SubnetUse> = Map.new()
@@ -324,8 +324,8 @@ fn Engine.network_facts(e: Engine, n: u64, in_full: bool) -> NetworkFacts {
         subnets.insert(s.subnet.clone(), SubnetUse { used, free: if all > used { all - used } else { 0 } })
     }
     NetworkFacts {
-        name: s.name.clone(), id: s.id.clone(), created: time_words(s.created), scope: "local", driver: s.driver.clone(), ipv4: true, ipv6: false
-        ipam: AddressFacts { driver: "default", options: some_if(has_addresses && s.name != DEFAULT, Map.new()), config: some_if(has_addresses, [range]) }
+        name: s.name.clone(), id: s.id.clone(), created: time_words(s.created), scope: "local", driver: s.driver.clone(), ipv4: true, ipv6: !s.prefix6.is_empty()
+        ipam: AddressFacts { driver: "default", options: some_if(has_addresses && s.name != DEFAULT, Map.new()), config: some_if(has_addresses, ranges) }
         internal: s.internal, attachable: s.attachable, ingress: false, config_from: ConfigSource { network: "" }, config_only: false, options: s.options.clone(), labels: s.labels.clone()
         containers: some_if(in_full, members), status: some_if(in_full, NetworkStatus { ipam: SubnetStatus { subnets } })
     }

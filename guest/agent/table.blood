@@ -28,6 +28,7 @@ struct Network {
 
 /// A container on a network. One that's on several has as many of these.
 struct Member {
+    ip6: str
     container: u64
     network: u64
     name: str
@@ -60,6 +61,8 @@ struct NetworkReport {
 
 @derive(std.Json)
 struct MemberReport {
+    @std.Json(default: true)
+    ip6: str
     container: u64
     network: u64
     ip: str
@@ -109,7 +112,7 @@ fn Table.parse(bytes: [u8]) -> Option<Table> {
         let ip = read_ip(m.ip) ?? return .None
         if m.network >= t.networks.len() { return .None }
         t.by_ip.insert(ip, t.members.len())
-        t.members.push(Member { container: m.container, network: m.network, name: m.names.get(0) ?? "", asks_others: m.asks_others, inside: m.inside.clone() })
+        t.members.push(Member { ip6: m.ip6.clone(), container: m.container, network: m.network, name: m.names.get(0) ?? "", asks_others: m.asks_others, inside: m.inside.clone() })
         for name in m.names { t.by_name.push_entry("${m.network} ${std.text.ascii_lower_str(name)}", ip) }
         for l in m.links { t.by_name.push_entry("of ${m.container} ${std.text.ascii_lower_str(l.name)}", read_ip(l.ip) ?? return .None) }
     }

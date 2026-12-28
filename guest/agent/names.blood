@@ -142,6 +142,14 @@ priv fn Agent.take_question(mut a: Agent, message: [u8], client: Client, asker: 
                     count += 1
                 }
             }
+            if q.kind == KIND_AAAA {
+                for address in all {
+                    let i = a.table.by_ip.get(address) ?? continue
+                    let ip = std.sys.Ipv6Addr.parse(a.table.members[i].ip6) ?? continue
+                    push_record(mut records, KIND_AAAA, ip.octets())
+                    count += 1
+                }
+            }
             a.reply(client, answer_to(q, 0, count, records.view_of()))
             return
         }

@@ -42,7 +42,7 @@ fn saved() -> Saved fails { std.json.Bad } {
         terms: "{}", command: ["ls", "-l"], started: 0, finished: 0, exit_code: 0, error: "", out_of_memory: false, running: false
         stopped: false, restarts: 0
         endpoints: [Endpoint {
-            network: "shop", network_id: "1", wanted_ip: "", wanted_hardware: "", aliases: ["web"], links: [], options: Map.new(), priority: 0, id: "e", ip: 0xac120002, link: "eth0"
+            network: "shop", wanted_ip6: "", ip6: "", network_id: "1", wanted_ip: "", wanted_hardware: "", aliases: ["web"], links: [], options: Map.new(), priority: 0, id: "e", ip: 0xac120002, link: "eth0"
         }]
         mounts: [], ours: false, machine: false
     }

@@ -145,6 +145,7 @@ fn Engine.load_containers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
         for p in mut saved.endpoints {
             p.id = ""
             p.ip = 0
+            p.ip6 = ""
         }
         let state: State = if saved.started > 0 { .Exited } else { .Created }
         let ours = saved.ours

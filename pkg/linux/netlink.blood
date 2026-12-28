@@ -467,3 +467,18 @@ priv fn add_listener(mut all: Vec<Listener>, l: Listener) {
     }
     all.push(l)
 }
+
+/// Enable IPv6 on this container link only. The engine allocates unique
+/// addresses on the bridge, so they may be used immediately (IFA_F_NODAD).
+pub fn add_v6(fd: i32, link: i32, name: str, ip: std.sys.Ipv6Addr) needs { Sys } fails { std.os.Errno } {
+    write_setting(HERE, "/proc/sys/net/ipv6/conf/$name/disable_ipv6", "0")?
+    let m = Message.new(NEW_ADDRESS, NLM_F_CREATE | NLM_F_REPLACE)
+    let front = std.bytes.Bytes.new()
+    front.push_byte(AF_INET6)
+    front.push_byte(64)
+    front.push_u16_le(2)
+    front.push_u32_le(link.cast_unsigned())
+    m.push(front.view_of())
+    m.add(1, ip.octets())
+    tell(fd, m)?
+}

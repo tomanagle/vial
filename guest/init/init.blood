@@ -63,7 +63,7 @@ const SETTINGS: [(str, str); 9] = [
     // Linux chooses this by the memory that it starts with, which is only a part of what it can have.
     ("fs/file-max", "9223372036854775807")
     ("kernel/pid_max", "4194304"), ("vm/overcommit_memory", "1"), ("net/core/somaxconn", "4096")
-    // What containers send to each other needn't pass the firewall, and their networks have no IPv6.
+    // What containers send to each other needn't pass the firewall, and IPv6 is opt-in per link.
     ("net/bridge/bridge-nf-call-iptables", "0"), ("net/ipv6/conf/default/disable_ipv6", "1")
 ]
 

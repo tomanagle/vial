@@ -1,0 +1,52 @@
+namespace engine
+
+// Container-to-container IPv6 stays on the bridge. The Mac gateway and
+// published ports still use the network's IPv4 address.
+fn Engine.dual_prefix(e: Engine, setup: NetworkSetup, block: Block) -> str fails { Problem } {
+    let prefix = ""
+    for range in setup.ipam.config {
+        if !range.subnet.contains(":") { continue }
+        if !setup.ipv6 { fail problem(400, "an IPv6 subnet requires --ipv6") }
+        if !prefix.is_empty() { fail problem(400, "bridge networks take one subnet per address family") }
+        if !range.ip_range.is_empty() || !range.gateway.is_empty() || !range.auxiliary_addresses.is_empty() {
+            fail problem(501, "Vial supports on-link IPv6 without a gateway, address range or reserved addresses")
+        }
+        let parts = range.subnet.split_once("/") ?? fail problem(400, "expected an IPv6 /64 subnet")
+        let ip = std.sys.Ipv6Addr.parse(parts.before) ?? fail problem(400, "invalid IPv6 subnet")
+        if parts.after != "64" || ip.lo != 0 || ip.hi == 0 || ip.hi >> 56 == 255 || ip.hi >> 54 == 1018 {
+            fail problem(400, "expected a unicast IPv6 /64 network address")
+        }
+        prefix = ip.text()
+    }
+    if !setup.ipv6 { return "" }
+    if prefix.is_empty() {
+        let ip = std.sys.Ipv6Addr { hi: 0xfd00000000000000 | block.start.to_u64(), lo: 0 }
+        prefix = ip.text()
+    }
+    for n in e.networks {
+        if !n.gone && n.saved.prefix6 == prefix { fail problem(403, "IPv6 subnet $prefix/64 is in use") }
+    }
+    prefix
+}
+
+fn Engine.pick_v6(e: Engine, n: u64, requested: str) -> str fails { Problem } {
+    let net = e.networks[n].saved
+    if net.prefix6.is_empty() && requested.is_empty() { return "" }
+    let prefix = std.sys.Ipv6Addr.parse(net.prefix6) ?? fail problem(400, "network ${net.name} has no IPv6 subnet")
+    let used: Map<u64, bool> = Map.new()
+    for (other, k) in e.members_of(n) {
+        let address = e.containers[other].saved.endpoints[k].ip6
+        let ip = std.sys.Ipv6Addr.parse(address) ?? continue
+        used.insert(ip.lo, true)
+    }
+    if !requested.is_empty() {
+        let ip = std.sys.Ipv6Addr.parse(requested) ?? fail problem(400, "invalid IPv6 address $requested")
+        if ip.hi != prefix.hi || ip.lo == 0 { fail problem(400, "$requested is outside the usable addresses in ${net.prefix6}/64") }
+        if used.contains(ip.lo) { fail problem(403, "IPv6 address $requested is in use") }
+        return ip.text()
+    }
+    let low: u64 = 2
+    while used.contains(low) { low += 1 }
+    let ip = std.sys.Ipv6Addr { hi: prefix.hi, lo: low }
+    ip.text()
+}

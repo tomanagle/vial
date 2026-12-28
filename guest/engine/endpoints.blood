@@ -10,6 +10,10 @@ struct Endpoint {
     /// Empty until the network was there.
     network_id: str
     /// What the container asked for.
+    @std.Json(default: true)
+    wanted_ip6: str
+    @std.Json(default: true)
+    ip6: str
     wanted_ip: str
     wanted_hardware: str
     /// More names that others on the network can reach it by.
@@ -117,10 +121,9 @@ priv fn Engine.same_network(e: Engine, a: str, b: str) -> bool {
 /// Checks what a container wants on a network. The network needn't be there yet.
 fn Engine.new_endpoint(e: Engine, network: str, s: EndpointSettings) -> Endpoint fails { Problem } {
     let p = Endpoint {
-        network: network.clone(), network_id: "", wanted_ip: s.ipam_config.ipv4_address.clone(), wanted_hardware: s.mac_address.clone()
+        network: network.clone(), network_id: "", wanted_ip6: s.ipam_config.ipv6_address.clone(), ip6: "", wanted_ip: s.ipam_config.ipv4_address.clone(), wanted_hardware: s.mac_address.clone()
         aliases: s.aliases.clone(), links: s.links.clone(), options: s.driver_opts.clone(), priority: s.gw_priority, id: "", ip: 0, link: ""
     }
-    if !s.ipam_config.ipv6_address.is_empty() { fail problem(501, "Vial doesn't support IPv6 addresses (--ip6) yet") }
     if !p.wanted_hardware.is_empty() && read_hardware(p.wanted_hardware) is .None { fail problem(400, "invalid MAC address: ${p.wanted_hardware}") }
     let found = try e.find_network(network)
     let name = network.clone()
@@ -130,6 +133,7 @@ fn Engine.new_endpoint(e: Engine, network: str, s: EndpointSettings) -> Endpoint
         p.network_id = e.networks[n].saved.id.clone()
     }
     let problems: Vec<str> = []
+    if !p.wanted_ip6.is_empty() && is_predefined(name) { fail problem(400, "IPv6 requires a user-defined dual-stack network") }
     if is_predefined(name) && !p.aliases.is_empty() { problems.push("network-scoped aliases are only supported for user-defined networks") }
     if !p.wanted_ip.is_empty() {
         let ip = read_ip(p.wanted_ip) ?? fail problem(400, "invalid IPv4 address: ${p.wanted_ip}")
@@ -211,7 +215,7 @@ fn come_back(here: i32) needs { linux.Sys } {
     assert got is .Ok(_)
 }
 
-/// Settings for a new network, and for links that are made in it from now on. We have no IPv6. And a container may
+/// Settings for a new network, and for links that are made in it from now on. IPv6 is opt-in per link. And a container may
 /// pass on packets of others, as with Docker, for example to have them go through a VPN.
 priv fn prepare_network() needs { linux.Sys } fails { std.os.Errno } {
     linux.write_setting(linux.HERE, "/proc/sys/net/ipv4/ip_forward", "1")?
@@ -243,9 +247,11 @@ priv fn Engine.join(mut e: Engine, c: u64, i: u64) -> u64 needs { std.sys.Host, 
         if taken { fail problem(403, "Address already in use") }
         ip
     }
+    let ip6 = e.pick_v6(n, p.wanted_ip6)?
     e.containers[c].saved.endpoints[i].network = e.networks[n].saved.name.clone()
     e.containers[c].saved.endpoints[i].network_id = e.networks[n].saved.id.clone()
     e.containers[c].saved.endpoints[i].id = random_hex(32)
+    e.containers[c].saved.endpoints[i].ip6 = ip6
     e.containers[c].saved.endpoints[i].ip = ip
     e.joined(c, i)
     n
@@ -266,6 +272,10 @@ priv fn Engine.wire(mut e: Engine, c: u64, i: u64, name: str) needs { linux.Sys 
     let routes = linux.open_netlink(linux.ROUTES)?
     let got = try {
         linux.add_address(routes, link, p.ip, n.block.bits)?
+        if !p.ip6.is_empty() {
+            let ip = std.sys.Ipv6Addr.parse(p.ip6) ?? fail std.os.Errno { code: 22 }
+            linux.add_v6(routes, link, name, ip)?
+        }
         linux.start_link(routes, link)?
     }
     let _ = linux.Sys.close(routes)
@@ -372,6 +382,7 @@ priv fn Engine.pull_out(mut e: Engine, c: u64, i: u64) needs { linux.Sys, std.sy
     e.network_event("disconnect", c, i)
     let _ = (try linux.free_link(e.routes, e.containers[c].saved.endpoints[i].far_link())).ok()
     e.containers[c].saved.endpoints[i].id = ""
+    e.containers[c].saved.endpoints[i].ip6 = ""
     e.containers[c].saved.endpoints[i].ip = 0
     e.containers[c].saved.endpoints[i].link = ""
 }

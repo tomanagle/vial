@@ -27,6 +27,8 @@ struct SavedNetwork {
     internal: bool
     attachable: bool
     subnet: str
+    @std.Json(default: true)
+    prefix6: str
     gateway: str
     /// The part of the subnet that containers get addresses from. Empty means all of it.
     range: str
@@ -108,7 +110,7 @@ fn Engine.load_networks(mut e: Engine) needs { std.sys.Host, linux.Sys } {
         }
         let _ = e.keep_network(SavedNetwork {
             id: random_hex(32), name: name.clone(), created: std.sys.Clock.wall().ns, driver: driver.clone(), internal: false, attachable: false
-            subnet: subnet.clone(), gateway: gateway.clone(), range: "", reserved: Map.new(), options, labels: Map.new()
+            prefix6: "", subnet: subnet.clone(), gateway: gateway.clone(), range: "", reserved: Map.new(), options, labels: Map.new()
         })
     }
 }
@@ -166,7 +168,14 @@ fn Engine.create_network(mut e: Engine, body: [u8]) -> u64 needs { std.sys.Host,
     for n in e.networks {
         if !n.gone && n.saved.name == name { fail problem(409, "network with name $name already exists") }
     }
-    let config = wanted.ipam.config.get(0) ?? std.Default.default()
+    let config: AddressRange = std.Default.default()
+    let found = false
+    for range in wanted.ipam.config {
+        if range.subnet.contains(":") { continue }
+        if found { fail problem(400, "bridge networks take one subnet per address family") }
+        config = range.clone()
+        found = true
+    }
     let block = if config.subnet.is_empty() { e.free_block()? } else { e.check_block(config.subnet)? }
     let gateway = block.start + 1
     if !config.gateway.is_empty() {
@@ -187,8 +196,9 @@ fn Engine.create_network(mut e: Engine, body: [u8]) -> u64 needs { std.sys.Host,
             fail problem(400, "invalid network config:\ninvalid auxiliary address $ip: parent subnet ${block.text()} doesn't contain this address")
         }
     }
+    let prefix6 = e.dual_prefix(wanted, block)?
     e.keep_network(SavedNetwork {
-        id: random_hex(32), name, created: std.sys.Clock.wall().ns, driver: "bridge", internal: wanted.internal, attachable: wanted.attachable
+        prefix6, id: random_hex(32), name, created: std.sys.Clock.wall().ns, driver: "bridge", internal: wanted.internal, attachable: wanted.attachable
         subnet: block.text(), gateway: linux.show_ip(gateway), range: config.ip_range.clone(), reserved: config.auxiliary_addresses.clone()
         options: wanted.options.clone(), labels: wanted.labels.clone()
     })
