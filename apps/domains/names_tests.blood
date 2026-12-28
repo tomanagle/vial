@@ -87,6 +87,8 @@ test "a broken first message is no trouble" {
     for _ in 0..20000 {
         let bad = bytes_of(good.view_of())
         for _ in 0..random.below(4) + 1 { bad.set(random.below(bad.len()), random.below(256).to_u8()) }
-        let _ = read_hello(bad.view_range(0, random.below(bad.len()) + 1))
+        let length = random.below(bad.len()) + 1
+        let result = read_hello(bad.view_range(0, length))
+        assert !(result is .Whole { .. }) || length >= 9 && bad.byte(0) == 22 && bad.byte(1) == 3
     }
 }
