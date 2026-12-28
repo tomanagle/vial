@@ -1,0 +1,26 @@
+Say no to helpers that share a program's memory.
+
+LeakSanitizer looks for lost memory from a process that shares the memory of the program, which it starts with
+clone(CLONE_VM | CLONE_UNTRACED). FEX can't run one: its own notes about the program are in that memory as
+well, and each of the two would change them without the other knowing. It started one anyway, which didn't get
+far, and every program with AddressSanitizer waited for it at its end for ever.
+
+Now clone fails like on a Linux without it. The programs end, and say that LeakSanitizer couldn't do its work.
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index a01fc01..895a78e 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -650,6 +650,12 @@ uint64_t CloneHandler(FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args
+     return -EINVAL;
+   }
+ 
++  // Vial: a process that shares its parent's memory would get a copy of it here. That's fine for those that only start another program, but the
++  // one that looks for lost memory (LeakSanitizer) waited forever for something that its parent writes. It handles errors.
++  if ((flags & (CLONE_VM | CLONE_THREAD | CLONE_VFORK | CLONE_UNTRACED)) == (CLONE_VM | CLONE_UNTRACED)) {
++    return -ENOSYS;
++  }
++
+   auto HasUnhandledFlags = [](FEX::HLE::clone3_args* args) -> bool {
+     constexpr uint64_t UNHANDLED_FLAGS = CLONE_NEWNS |
+                                          // CLONE_UNTRACED |

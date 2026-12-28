@@ -1,0 +1,464 @@
+Notice every change of code that has been translated.
+
+Programs that make code while they run, such as Java, .NET and Node.js, also change it while they run. FEX
+notices this because it protects the memory against writing when it translates code from it. Changes could get
+lost in three ways, and then the program ran the old code for ever:
+
+- When the program mapped the same memory once more to write to it, that mapping wasn't protected if it was
+  made after the translation. .NET does this for every change, and `dotnet new` never finished.
+- FEX read the code first and protected it afterwards. If another thread changed it in between, nobody noticed.
+- If the memory was mapped several times, FEX opened one mapping after the other for a write. In between,
+  another thread could translate the old code again.
+
+Also, a piece of code no longer counts as part of the next page of memory when it only might have reached it.
+.NET keeps data there, and each change of it threw the code away.
+
+The change in SyscallsVMATracking.cpp corrects which part of a file the end of a mapping shows after mprotect
+has split it.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index cce4d51..857ce39 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -226,6 +226,7 @@ public:
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
+   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
++  fextl::vector<uint64_t> FindTranslatedPages(uint64_t Start, uint64_t Length) override;
+   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
+     return CodeInvalidationMutex;
+   }
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 87a110c..15206b6 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -368,7 +368,8 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
+ 
+   // Dump code pages
+   static_assert(OrderedContainer<decltype(LookupCache.CodePages)>, "Non-deterministic data source");
+-  for (const auto& [PageIndex, Entrypoints] : LookupCache.CodePages) {
++  for (const auto& [PageIndex, CodePage] : LookupCache.CodePages) {
++    const auto& Entrypoints = CodePage.Entrypoints;
+     uint64_t PageAddr = (PageIndex << 12) - SourceBinary.FileStartVA;
+     ::write(fd, &PageAddr, sizeof(PageAddr));
+     uint64_t NumEntrypoints = Entrypoints.size();
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index fc0f7cd..3f5a334 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1041,7 +1041,7 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+ 
+-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
++  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1, false);
+   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+@@ -1070,6 +1070,22 @@ void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
+   }
+ }
+ 
++fextl::vector<uint64_t> ContextImpl::FindTranslatedPages(uint64_t Start, uint64_t Length) {
++  fextl::vector<uint64_t> Pages;
++  {
++    std::scoped_lock lk {CodeBufferListLock};
++    for (auto& Buffer : CodeBufferList) {
++      if (auto Strong = Buffer.lock()) {
++        Strong->LookupCache->AppendTranslatedPages(Pages, Start, Length);
++      }
++    }
++  }
++  std::ranges::sort(Pages);
++  const auto Repeated = std::ranges::unique(Pages);
++  Pages.erase(Repeated.begin(), Repeated.end());
++  return Pages;
++}
++
+ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index df8cc7d..6cd6291 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1633,13 +1633,12 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+       }
+ 
+       if (OpMinPage != CurrentCodePage) {
+-        CurrentCodePage = OpMinPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
++        EnterCodePage(OpMinPage);
+       }
+ 
++      const bool MayReachNextPage = OpMaxPage != CurrentCodePage && !BlockInfo.CodePages.contains(OpMaxPage);
+       if (OpMaxPage != CurrentCodePage) {
+-        CurrentCodePage = OpMaxPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
++        EnterCodePage(OpMaxPage);
+       }
+ 
+       LastFieldReadSize = 0;
+@@ -1652,6 +1651,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         return;
+       }
+       uint64_t OpEndAddress = OpAddress + DecodeInst->InstSize;
++      if (MayReachNextPage && BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && OpEndAddress <= OpMaxPage) {
++        // Nothing was read from the next page. It may well hold data, which would throw away this code each time it changes.
++        BlockInfo.CodePages.erase(OpMaxPage);
++        CurrentCodePage = OpMinPage;
++      }
+ 
+       DecodedMinAddress = std::min(DecodedMinAddress, OpAddress);
+       DecodedMaxAddress = std::max(DecodedMaxAddress, OpEndAddress);
+@@ -1784,7 +1788,21 @@ static std::atomic<uint32_t> EntriesDecoded {};
+ constexpr uint32_t EARLY_ENTRIES = 8000;
+ constexpr uint32_t EARLY_MAX_INST = 100;
+ 
+-void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
++void Decoder::EnterCodePage(uint64_t Page) {
++  CurrentCodePage = Page;
++  if (!BlockInfo.CodePages.insert(Page).second || !KeepsTranslation) {
++    return;
++  }
++
++  // Other threads can change the code at any time. If the page was only protected after it was read, then a change in between would be
++  // missed, and the outdated translation would stay in use.
++  if (Thread->LookupCache->AddCodePage(Page)) {
++    CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++    Thread->LookupCache->SetCodePageProtected(Page);
++  }
++}
++
++void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool KeepsTranslation) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   BlockInfo.TotalInstructionCount = 0;
+   BlockInfo.Blocks.clear();
+@@ -1831,9 +1849,9 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   // Entry is a jump target
+   BlocksToDecode = {PC};
+ 
+-  CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
+-
+-  BlockInfo.CodePages = {CurrentCodePage};
++  this->KeepsTranslation = KeepsTranslation;
++  BlockInfo.CodePages.clear();
++  EnterCodePage(PC & FEXCore::Utils::FEX_PAGE_MASK);
+ 
+   EntryBlock = true;
+   FinalInstruction = false;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index ade14bc..774a433 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -67,7 +67,8 @@ public:
+   Decoder(FEXCore::Core::InternalThreadState* Thread);
+   bool CheckIfCacheable(FEXCore::Core::InternalThreadState&, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
+ 
+-  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst);
++  // If the translation is kept then the pages are protected against writes before anything is read from them
++  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool KeepsTranslation = true);
+   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
+ 
+   const DecodedBlockInformation* GetDecodedBlockInfo() const {
+@@ -143,6 +144,9 @@ private:
+   size_t DecodedSize {};
+   uint64_t TotalInstructions {};
+   uint64_t CurrentCodePage {};
++  bool KeepsTranslation {};
++
++  void EnterCodePage(uint64_t Page);
+   bool EntryBlock {};
+   bool FinalInstruction {};
+   uint64_t MaxInst {};
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 149d125..4ec9612 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -89,7 +89,13 @@ struct GuestToHostMap {
+ 
+   fextl::robin_map<uint64_t, BlockEntry> BlockList;
+ 
+-  fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
++  struct CodePage {
++    fextl::vector<uint64_t> Entrypoints;
++    // Set once writes to the page are noticed, so that its contents can be relied on
++    bool IsProtected = false;
++  };
++
++  fextl::map<uint64_t, CodePage> CodePages;
+ 
+   GuestToHostMap();
+ 
+@@ -132,13 +138,23 @@ struct GuestToHostMap {
+     auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
+ 
+     for (auto it = lower; it != upper; it++) {
+-      for (const auto& Entry : it->second) {
++      for (const auto& Entry : it->second.Entrypoints) {
+         Erase(Entry, lk);
+       }
+     }
+     CodePages.erase(lower, upper);
+   }
+ 
++  // Appends the addresses of the pages in this range that code has been, or is just being translated from
++  void AppendTranslatedPages(fextl::vector<uint64_t>& Pages, uint64_t Start, uint64_t Length) {
++    auto lk = AcquireReadLock();
++
++    const auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
++    for (auto it = CodePages.lower_bound(Start >> 12); it != upper; it++) {
++      Pages.push_back(it->first << 12);
++    }
++  }
++
+   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
+                     const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken&) {
+     BlockLinks->insert({{GuestDestination, HostLink}, delinker});
+@@ -149,8 +165,8 @@ struct GuestToHostMap {
+ 
+     for (auto CurrentPage = Start >> 12, EndPage = (Start + Length - 1) >> 12; CurrentPage <= EndPage; CurrentPage++) {
+       auto& CodePage = CodePages[CurrentPage];
+-      rv |= CodePage.empty();
+-      CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
++      rv |= !CodePage.IsProtected;
++      CodePage.Entrypoints.insert(CodePage.Entrypoints.end(), Addresses.begin(), Addresses.end());
+     }
+ 
+     return rv;
+@@ -284,8 +300,20 @@ public:
+ 
+   GuestToHostMap* Shared = nullptr;
+ 
++  // Registers a page that is about to be read by the decoder. Returns true if it isn't known to be protected against writes yet
++  bool AddCodePage(uint64_t Page) {
++    auto lk = Shared->AcquireWriteLock();
++    return !Shared->CodePages[Page >> 12].IsProtected;
++  }
++
++  // Notes that writes to a page will be noticed from now on
++  void SetCodePageProtected(uint64_t Page) {
++    auto lk = Shared->AcquireWriteLock();
++    Shared->CodePages[Page >> 12].IsProtected = true;
++  }
++
+   // Appends a list of Block {Address} to CodePages [Start, Start + Length)
+-  // Returns true if new pages are marked as containing code
++  // Returns true if any of the pages isn't known to be protected against writes
+   bool AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length) {
+     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
+       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 7e1d307..888172a 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -146,6 +146,13 @@ public:
+   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) = 0;
+   FEX_DEFAULT_VISIBILITY virtual FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() = 0;
+ 
++  /**
++   * Finds the guest pages in a range that code has been translated from.
++   *
++   * Returns their addresses in ascending order. Each page is listed once.
++   */
++  FEX_DEFAULT_VISIBILITY virtual fextl::vector<uint64_t> FindTranslatedPages(uint64_t Start, uint64_t Length) = 0;
++
+   FEX_DEFAULT_VISIBILITY virtual void
+   ConfigureAOTGen(FEXCore::Core::InternalThreadState* Thread, fextl::set<uint64_t>* ExternalBranches, uint64_t SectionMaxAddress) = 0;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index d720866..1ab66a7 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -255,6 +255,10 @@ public:
+   void TrackShmat(FEXCore::Core::InternalThreadState* Thread, int shmid, uint64_t shmaddr, int shmflg, uint64_t Length);
+   uint64_t TrackShmdt(FEXCore::Core::InternalThreadState* Thread, uint64_t shmaddr);
+   void TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
++
++  // Write-protects the pages of a range that show memory from which code has been translated through another mapping.
++  // This must be called when shared memory was mapped or made writable, with the VMATracking mutex still held.
++  void ProtectMirroredCode(uint64_t Base, uint64_t Length);
+   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
+ 
+   void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 94bdd37..1721032 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -85,10 +85,9 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread,
+ 
+     auto FaultBase = FEXCore::AlignDown(FaultAddress, FEXCore::Utils::FEX_PAGE_SIZE);
+ 
+-    auto UnprotectRegionCallback = [](uintptr_t Start, uintptr_t Length) {
+-      auto rv = mprotect((void*)Start, Length, PROT_READ | PROT_WRITE);
+-      LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", Start, Length);
+-    };
++    // The page that was written to, at every address where it is mapped
++    fextl::vector<uint64_t> Pages;
++    fextl::vector<uint64_t> WritablePages;
+ 
+     if (Entry->second.Flags.Shared) {
+       LOGMAN_THROW_A_FMT(Entry->second.Resource, "VMA tracking error");
+@@ -98,22 +97,29 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread,
+       auto VMA = Entry->second.Resource->FirstVMA;
+       LOGMAN_THROW_A_FMT(VMA, "VMA tracking error");
+ 
+-      // Flush all mirrors, remap the page writable as needed
+       do {
+         if (VMA->Offset <= Offset && (VMA->Offset + VMA->Length) > Offset) {
+-          auto FaultBaseMirrored = Offset - VMA->Offset + VMA->Base;
+-
++          const auto FaultBaseMirrored = Offset - VMA->Offset + VMA->Base;
++          Pages.push_back(FaultBaseMirrored);
+           if (VMA->Prot.Writable) {
+-            _SyscallHandler->TM.InvalidateGuestCodeRange(Thread, FaultBaseMirrored, FEXCore::Utils::FEX_PAGE_SIZE, UnprotectRegionCallback);
+-          } else {
+-            _SyscallHandler->TM.InvalidateGuestCodeRange(Thread, FaultBaseMirrored, FEXCore::Utils::FEX_PAGE_SIZE);
++            WritablePages.push_back(FaultBaseMirrored);
+           }
+         }
+       } while ((VMA = VMA->ResourceNextVMA));
+     } else {
+-      _SyscallHandler->TM.InvalidateGuestCodeRange(Thread, FaultBase, FEXCore::Utils::FEX_PAGE_SIZE, UnprotectRegionCallback);
++      Pages.push_back(FaultBase);
++      WritablePages.push_back(FaultBase);
+     }
+ 
++    // Flush all mirrors, then remap them writable as needed. This has to be one step: If another thread could translate the code again
++    // after one mirror was flushed, the next one would be made writable without anything noticing the writes.
++    _SyscallHandler->TM.InvalidateGuestCodePages(Thread, Pages, [&WritablePages]() {
++      for (const auto Page : WritablePages) {
++        auto rv = mprotect((void*)Page, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ | PROT_WRITE);
++        LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", Page, FEXCore::Utils::FEX_PAGE_SIZE);
++      }
++    });
++
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+ 
+     auto CTX = Thread->CTX;
+@@ -196,6 +202,45 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
+   }
+ }
+ 
++void SyscallHandler::ProtectMirroredCode(uint64_t Base, uint64_t Length) {
++  if (SMCChecks != FEXCore::Config::CONFIG_SMC_MTRACK || !Length) {
++    return;
++  }
++
++  const auto Top = FEXCore::AlignUp(Base + Length, FEXCore::Utils::FEX_PAGE_SIZE);
++
++  // Find the first mapping at or after the range ends, or ::end().
++  auto Mapping = VMATracking.VMAs.lower_bound(Top);
++  while (Mapping != VMATracking.VMAs.begin()) {
++    Mapping--;
++
++    const auto& Entry = Mapping->second;
++    if (Entry.Base + Entry.Length <= Base) {
++      break;
++    }
++    if (!Entry.Flags.Shared || !Entry.Prot.Writable || !Entry.Resource) {
++      continue;
++    }
++
++    const auto OffsetBase = std::max(Entry.Base, Base) - Entry.Base + Entry.Offset;
++    const auto OffsetTop = std::min(Entry.Base + Entry.Length, Top) - Entry.Base + Entry.Offset;
++
++    for (auto VMA = Entry.Resource->FirstVMA; VMA; VMA = VMA->ResourceNextVMA) {
++      const auto MirroredBase = std::max(VMA->Offset, OffsetBase);
++      const auto MirroredTop = std::min(VMA->Offset + VMA->Length, OffsetTop);
++      if (VMA == &Entry || !VMA->Prot.Executable || MirroredBase >= MirroredTop) {
++        continue;
++      }
++
++      for (const auto Page : CTX->FindTranslatedPages(MirroredBase - VMA->Offset + VMA->Base, MirroredTop - MirroredBase)) {
++        const auto Mirror = Page - VMA->Base + VMA->Offset - Entry.Offset + Entry.Base;
++        auto rv = mprotect((void*)Mirror, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ);
++        LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", Mirror, FEXCore::Utils::FEX_PAGE_SIZE);
++      }
++    }
++  }
++}
++
+ void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+   InvalidateCodeRangeIfNecessary(Thread, Start, Length, false);
+ }
+@@ -334,6 +379,7 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
+     }
+ 
+     LateMetadata = TrackMmap(Thread, Result, length, prot, flags, fd, offset, CachedSection);
++    ProtectMirroredCode(Result, Size);
+     PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+   }
+ 
+@@ -408,6 +454,7 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
+       }
+     }
+     TrackMremap(Thread, reinterpret_cast<uint64_t>(old_address), old_size, new_size, flags, Result);
++    ProtectMirroredCode(Result, new_size);
+   }
+ 
+   InvalidateCodeRangeIfNecessaryOnRemap(Thread, reinterpret_cast<uint64_t>(old_address), Result, old_size, new_size);
+@@ -479,6 +526,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
+     }
+ 
+     TrackMprotect(Thread, addr, len, prot);
++    ProtectMirroredCode(reinterpret_cast<uint64_t>(addr), len);
+   }
+ 
+   InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
+@@ -544,6 +592,7 @@ uint64_t SyscallHandler::GuestShmat(bool Is64Bit, FEXCore::Core::InternalThreadS
+ 
+     Length = stat.shm_segsz;
+     TrackShmat(Thread, shmid, Result, shmflg, Length);
++    ProtectMirroredCode(Result, Length);
+     PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+   }
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.cpp
+index 62490bf..573ed91 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.cpp
+@@ -368,7 +368,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
+       // This will have the original VMA's protection flags.
+ 
+       // Make new VMA with new flags, insert for length of range
+-      auto NewOffset = OffsetDiff + CurrentBase;
++      auto NewOffset = OffsetDiff + Top;
+       auto NewLength = CurrentTop - Top;
+ 
+       auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+index 26c6203..765228d 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+@@ -232,21 +232,24 @@ public:
+     }
+   }
+ 
+-  void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Length,
+-                                FEXCore::Context::CodeRangeInvalidationFn after_callback) {
++  // Invalidates several pages, then calls `after_callback`. No thread can translate code in between.
++  void InvalidateGuestCodePages(FEXCore::Core::InternalThreadState* CallingThread, std::span<const uint64_t> Pages,
++                                const std::function<void()>& after_callback) {
+     std::lock_guard lk(ThreadCreationMutex);
+ 
+     // Potential deferred since Thread might not be valid.
+     // Thread object isn't valid very early in frontend's initialization.
+     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
+     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
+-    CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+-    for (auto& Thread : Threads) {
+-      CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length);
++    for (const auto Page : Pages) {
++      CTX->InvalidateCodeBuffersCodeRange(Page, FEXCore::Utils::FEX_PAGE_SIZE);
++      for (auto& Thread : Threads) {
++        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++      }
+     }
+ 
+     // Callback while holding the locks.
+-    after_callback(Start, Length);
++    after_callback();
+   }
+ 
+   const fextl::vector<FEX::HLE::ThreadStateObject*>* GetThreads() const {

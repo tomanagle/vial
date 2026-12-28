@@ -1,0 +1,110 @@
+Learn about the CPU without reading a file for each core.
+
+FEX counted the folders in /sys/devices/system/cpu, twice, and opened a file in each of them to learn the model
+of the core. That's about 80 calls with 16 cores, for every program that starts. Linux has the number in one
+file, and the kernel lets programs read the model from the CPU itself. All cores that a VM sees are the same.
+
+diff --git a/Source/Common/CPUInfo.cpp b/Source/Common/CPUInfo.cpp
+index fe7faae..5c83704 100644
+--- a/Source/Common/CPUInfo.cpp
++++ b/Source/Common/CPUInfo.cpp
+@@ -4,17 +4,44 @@
+ #include <fmt/compile.h>
+ #include <fmt/format.h>
+ 
++#include <charconv>
+ #include <cstddef>
+ #include <cstdint>
++#include <string_view>
+ #ifdef _WIN32
+ #include <thread>
+ #else
++#include <fcntl.h>
+ #include <linux/limits.h>
++#include <unistd.h>
+ #endif
+ 
+ namespace FEX::CPUInfo {
+ #ifndef _WIN32
+-uint32_t CalculateNumberOfCPUs() {
++// Vial: Linux says it in one file, such as `0-15`. Zero if it says anything else.
++static uint32_t ReadNumberOfCPUs() {
++  char Data[32];
++  const int FD = ::open("/sys/devices/system/cpu/present", O_RDONLY | O_CLOEXEC);
++  if (FD == -1) {
++    return 0;
++  }
++  const ssize_t Size = ::read(FD, Data, sizeof(Data));
++  ::close(FD);
++
++  std::string_view Text {Data, Size > 0 ? static_cast<size_t>(Size) : 0};
++  if (Text == "0\n") {
++    return 1;
++  }
++  uint32_t Last {};
++  if (!Text.starts_with("0-") || !Text.ends_with('\n')) {
++    return 0;
++  }
++  const auto End = Text.data() + Text.size() - 1;
++  const auto Result = std::from_chars(Text.data() + 2, End, Last);
++  return Result.ec == std::errc {} && Result.ptr == End ? Last + 1 : 0;
++}
++
++static uint32_t CountCPUFolders() {
+   constexpr auto parse_string = FMT_COMPILE("/sys/devices/system/cpu/cpu{}");
+   constexpr auto max_parse_size = ::fmt::formatted_size(parse_string, UINT32_MAX);
+   char Tmp[max_parse_size];
+@@ -30,6 +57,14 @@ uint32_t CalculateNumberOfCPUs() {
+ 
+   return CPUs;
+ }
++
++uint32_t CalculateNumberOfCPUs() {
++  static const uint32_t CPUs = [] {
++    const uint32_t Read = ReadNumberOfCPUs();
++    return Read ? Read : CountCPUFolders();
++  }();
++  return CPUs;
++}
+ #else
+ uint32_t CalculateNumberOfCPUs() {
+   // May not return correct number of cores if some are parked.
+diff --git a/Source/Common/HostFeatures.cpp b/Source/Common/HostFeatures.cpp
+index f95b0b7..26f4759 100644
+--- a/Source/Common/HostFeatures.cpp
++++ b/Source/Common/HostFeatures.cpp
+@@ -12,6 +12,7 @@
+ #include <FEXCore/Utils/PrctlUtils.h>
+ #include <FEXCore/Utils/StringUtils.h>
+ 
++#include <algorithm>
+ #include <charconv>
+ #include <range/v3/view/split.hpp>
+ #include <range/v3/view/transform.hpp>
+@@ -26,21 +27,11 @@ void FillMIDRInformationViaLinux(FEXCore::HostFeatures* Features) {
+   auto Cores = FEX::CPUInfo::CalculateNumberOfCPUs();
+   Features->CPUMIDRs.resize(Cores);
+ #ifdef ARCHITECTURE_arm64
+-  for (size_t i = 0; i < Cores; ++i) {
+-    std::error_code ec {};
+-    fextl::string MIDRPath = fextl::fmt::format("/sys/devices/system/cpu/cpu{}/regs/identification/midr_el1", i);
+-    std::array<char, 18> Data;
+-    // Needs to be a fixed size since depending on kernel it will try to read a full page of data and fail
+-    // Only read 18 bytes for a 64bit value prefixed with 0x
+-    if (FEXCore::FileLoading::LoadFileToBuffer(MIDRPath, Data) == sizeof(Data)) {
+-      uint64_t MIDR {};
+-      auto Results = std::from_chars(Data.data() + 2, Data.data() + sizeof(Data), MIDR, 16);
+-      if (Results.ec == std::errc()) {
+-        // Truncate to 32-bits, top 32-bits are all reserved in MIDR
+-        Features->CPUMIDRs[i] = static_cast<uint32_t>(MIDR);
+-      }
+-    }
+-  }
++  // Vial: a VM's CPUs are all the same, so it's enough to ask the one that this runs on. FEX read a file for each of them at every start.
++  uint64_t MIDR {};
++  __asm("mrs %[midr], midr_el1" : [midr] "=r"(MIDR));
++  // Truncate to 32-bits, top 32-bits are all reserved in MIDR
++  std::fill(Features->CPUMIDRs.begin(), Features->CPUMIDRs.end(), static_cast<uint32_t>(MIDR));
+ #endif
+ }
+ 

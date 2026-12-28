@@ -1,0 +1,19 @@
+Start with room for all translations.
+
+FEX started with 16 MB for its translations. When they were full, it took a buffer of twice the size, and forgot all of
+them. Node.js and Java translated a lot of code two or three times. Memory that isn't used yet costs nothing, so it now
+starts with the 128 MB that it would have ended with.
+
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index eee5023..ed8075a 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -12,7 +12,7 @@
+ #endif
+ 
+ namespace FEXCore::CPU {
+-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
++static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 128;
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+ 

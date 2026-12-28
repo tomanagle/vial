@@ -1,0 +1,84 @@
+Let Linux start other programs.
+
+When a program starts another one, FEX found out what kind of file that is and how to start it. Inside of
+containers Linux can do that itself, and knows all of the rules. FEX didn't start scripts whose interpreter is
+a script too, such as the one that starts the image of MySQL, and it did start scripts that aren't executable.
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index a7a432b..a01fc01 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -196,6 +196,17 @@ static fextl::string GetShebangInterpFilename(const fextl::string& Filename) {
+   return Interp;
+ }
+ 
++// If the application is trying to execve `/proc/self/exe` or its variants,
++// then we need to redirect this path to the true application path.
++// This is because this path is a symlink to the executing application, which is always `FEX`.
++// ex: JRE and shapez.io do this self-execution.
++static bool IsPathOfSelf(const char* pathname) {
++  char PidSelfPath[50];
++  snprintf(PidSelfPath, 50, "/proc/%i/exe", getpid());
++
++  return strcmp(pathname, "/proc/self/exe") == 0 || strcmp(pathname, "/proc/thread-self/exe") == 0 || strcmp(pathname, PidSelfPath) == 0;
++}
++
+ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname, char* const* argv, char* const* envp, ExecveAtArgs Args) {
+   auto SyscallHandler = FEX::HLE::_SyscallHandler;
+   Frame->Thread->CTX->FlushAndCloseCodeMap();
+@@ -213,6 +224,37 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
+ 
+   fextl::string ShebangInterpreter {};
+ 
++  if (!IsFDExec && RootFS.empty() && SyscallHandler->IsInterpreterInstalled()) {
++    // The kernel sees the same files as the guest, and knows to start FEX for the ones that need it. So it can do all of this
++    // itself, and does it exactly right: permissions, errors, and scripts whose interpreter is a script again.
++    fextl::string Self {};
++    if (IsPathOfSelf(pathname)) {
++      Self = SyscallHandler->Filename();
++      pathname = Self.c_str();
++    }
++
++    auto SeccompFD = SyscallHandler->SeccompEmulator.SerializeFilters(Frame);
++    const auto HasSeccomp = SeccompFD.has_value() && *SeccompFD != -1;
++    fextl::vector<const char*> EnvpArgs {};
++    if (HasSeccomp) {
++      for (auto Env = envp; Env && *Env; ++Env) {
++        EnvpArgs.emplace_back(*Env);
++      }
++      FDSeccompEnv = fextl::fmt::format("FEX_SECCOMPFD={}", *SeccompFD);
++      EnvpArgs.emplace_back(FDSeccompEnv.data());
++      EnvpArgs.emplace_back(nullptr);
++      envp = const_cast<char* const*>(EnvpArgs.data());
++    }
++
++    uint64_t Result = ::syscall(SYS_execveat, Args.dirfd, pathname, argv, envp, Args.flags);
++    if (HasSeccomp) {
++      const auto Error = errno;
++      close(*SeccompFD);
++      errno = Error;
++    }
++    SYSCALL_ERRNO();
++  }
++
+   if (IsFDExec) {
+     Type = ELFLoader::ELFContainer::GetELFType(Args.dirfd);
+ 
+@@ -235,16 +277,7 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
+       return -ENOENT;
+     }
+ 
+-    int pid = getpid();
+-
+-    char PidSelfPath[50];
+-    snprintf(PidSelfPath, 50, "/proc/%i/exe", pid);
+-
+-    if (strcmp(pathname, "/proc/self/exe") == 0 || strcmp(pathname, "/proc/thread-self/exe") == 0 || strcmp(pathname, PidSelfPath) == 0) {
+-      // If the application is trying to execve `/proc/self/exe` or its variants,
+-      // then we need to redirect this path to the true application path.
+-      // This is because this path is a symlink to the executing application, which is always `FEX`.
+-      // ex: JRE and shapez.io do this self-execution.
++    if (IsPathOfSelf(pathname)) {
+       Filename = SyscallHandler->Filename();
+     }
+ 

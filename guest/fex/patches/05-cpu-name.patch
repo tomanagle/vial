@@ -1,0 +1,17 @@
+Give the CPU a name.
+
+Linux doesn't tell which Apple CPU it runs on, so /proc/cpuinfo said "Unknown ARM CPU".
+
+diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
+index 0c37df4..7533684 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.cpp
++++ b/FEXCore/Source/Interface/Core/CPUID.cpp
+@@ -25,7 +25,7 @@ $end_info$
+ namespace FEXCore {
+ namespace ProductNames {
+ #ifdef ARCHITECTURE_arm64
+-  static const char ARM_UNKNOWN[] = "Unknown ARM CPU";
++  static const char ARM_UNKNOWN[] = "Apple Silicon";
+   static const char ARM_A57[] = "Cortex-A57";
+   static const char ARM_A72[] = "Cortex-A72";
+   static const char ARM_A73[] = "Cortex-A73";

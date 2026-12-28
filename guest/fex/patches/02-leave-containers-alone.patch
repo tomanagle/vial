@@ -1,0 +1,257 @@
+Don't use anything outside of FEX itself.
+
+FEX usually reads settings from the home folder and from /usr/share, makes folders for them, and starts a
+server that shares Intel's libraries between programs. In a container, all of that would be among the
+container's own files and processes. Containers bring their own libraries, and FEX's defaults are right for
+them. Settings in the environment, such as FEX_TSOENABLED, still work.
+
+With no folder for settings, FEX looked for some of them in the current folder of the program: a file named
+ThunksDB.json there made every program for Intel crash, and NAME.json or AppConfig/NAME.json could replace
+files that the program NAME opened. It also looked for a library of its own in the container's /usr/local.
+
+diff --git a/Source/Common/Config.cpp b/Source/Common/Config.cpp
+index 48dfef6..caf2c34 100644
+--- a/Source/Common/Config.cpp
++++ b/Source/Common/Config.cpp
+@@ -485,51 +485,8 @@ ApplicationNames GetApplicationNames(const fextl::vector<fextl::string>& Args, b
+ }
+ 
+ void LoadConfig(fextl::string ProgramName, char** const envp, const PortableInformation& PortableInfo) {
+-  const bool IsPortable = PortableInfo.IsPortable;
+-  FEX::Config::InitializeConfigs(PortableInfo);
++  // Vial: a container's files are its own. FEX would look for settings there, and make folders for them.
+   FEXCore::Config::Initialize();
+-  if (!IsPortable) {
+-    FEXCore::Config::AddLayer(CreateGlobalMainLayer());
+-  }
+-#ifdef FEX_STEAM_SUPPORT
+-  // When Steam support is compiled in, load configs from "global" which is actually the FEX-Emu depot path.
+-  constexpr bool SteamPortableConfig = true;
+-#else
+-  const bool SteamPortableConfig = !IsPortable;
+-#endif
+-
+-  FEXCore::Config::AddLayer(CreateMainLayer(nullptr, ProgramName.empty() ? std::nullopt : std::optional {ProgramName}));
+-
+-  if (!ProgramName.empty()) {
+-    if (SteamPortableConfig) {
+-      FEXCore::Config::AddLayer(CreateAppLayer(ProgramName, FEXCore::Config::LayerType::LAYER_GLOBAL_APP));
+-    }
+-    FEXCore::Config::AddLayer(CreateAppLayer(ProgramName, FEXCore::Config::LayerType::LAYER_LOCAL_APP));
+-
+-    auto SteamID = getenv("SteamAppId");
+-    if (SteamID) {
+-      // If a SteamID exists then let's search for Steam application configs as well.
+-      // We want to key off both the SteamAppId number /and/ the executable since we may not want to thunk all binaries.
+-      fextl::string SteamAppName = fextl::fmt::format("Steam_{}_{}", SteamID, ProgramName);
+-      if (SteamPortableConfig) {
+-        FEXCore::Config::AddLayer(CreateAppLayer(SteamAppName, FEXCore::Config::LayerType::LAYER_GLOBAL_STEAM_APP));
+-      }
+-      FEXCore::Config::AddLayer(CreateAppLayer(SteamAppName, FEXCore::Config::LayerType::LAYER_LOCAL_STEAM_APP));
+-    }
+-  }
+-
+-  const char* AppConfig = getenv("FEX_APP_CONFIG");
+-  if (AppConfig) {
+-    fextl::string AppConfigStr = AppConfig;
+-    if (IsPortable && FHU::Filesystem::IsRelative(AppConfig)) {
+-      AppConfigStr = PortableInfo.InterpreterPath + AppConfigStr;
+-    }
+-
+-    if (FHU::Filesystem::Exists(AppConfigStr)) {
+-      FEXCore::Config::AddLayer(CreateUserOverrideLayer(AppConfigStr, ProgramName.empty() ? std::nullopt : std::optional {ProgramName}));
+-    }
+-  }
+-
+   FEXCore::Config::AddLayer(CreateEnvironmentLayer(envp));
+   FEXCore::Config::Load();
+ }
+diff --git a/Source/Common/FEXServerClient.cpp b/Source/Common/FEXServerClient.cpp
+index fb7425b..d7f4cdc 100644
+--- a/Source/Common/FEXServerClient.cpp
++++ b/Source/Common/FEXServerClient.cpp
+@@ -245,6 +245,9 @@ void UnlinkServerSocketPath() {
+ }
+ 
+ bool SetupClient(std::string_view InterpreterPath) {
++  // Vial: the server is for systems that lack Intel's libraries, and containers bring their own.
++  return true;
++
+   ServerFD = FEXServerClient::ConnectToAndStartServer(InterpreterPath);
+   if (ServerFD == -1) {
+     return false;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+index 7172460..9ef2f8d 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+@@ -189,47 +189,8 @@ void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBO
+ 
+ FileManager::FileManager(FEXCore::Context::Context* ctx)
+   : EmuFD {ctx} {
+-  const auto& ThunkConfigFile = ThunkConfig();
+-
+-  // We try to load ThunksDB from:
+-  // - FEX global config
+-  // - FEX user config
+-  // - Defined ThunksConfig option
+-  // - Steam AppConfig Global
+-  // - AppConfig Global
+-  // - Steam AppConfig Local
+-  // - AppConfig Local
+-  // - AppConfig override
+-  // This doesn't support the classic thunks interface.
+-
+-  const auto& AppName = AppConfigName();
+-  fextl::vector<fextl::string> ConfigPaths {
+-    FEXCore::Config::GetConfigFileLocation(true),
+-    FEXCore::Config::GetConfigFileLocation(false),
+-    ThunkConfigFile,
+-  };
+-
+-  auto SteamID = getenv("SteamAppId");
+-  if (SteamID) {
+-    // If a SteamID exists then let's search for Steam application configs as well.
+-    // We want to key off both the SteamAppId number /and/ the executable since we may not want to thunk all binaries.
+-    fextl::string SteamAppName = fextl::fmt::format("Steam_{}_{}", SteamID, AppName);
+-
+-    // Steam application configs interleaved with non-steam for priority sorting.
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(SteamAppName, true));
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(AppName, true));
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(SteamAppName, false));
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(AppName, false));
+-  } else {
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(AppName, true));
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(AppName, false));
+-  }
+-
+-  const char* AppConfig = getenv("FEX_APP_CONFIG");
+-  if (AppConfig) {
+-    ConfigPaths.emplace_back(AppConfig);
+-  }
+-
++  // Vial: nothing about libraries of the host. FEX looked for `ThunksDB.json` and `AppConfig` where its settings are, and without a folder for
++  // them that was the one that the program runs in.
+   if (!LDPath().empty()) {
+     RootFSFD = open(LDPath().c_str(), O_DIRECTORY | O_PATH | O_CLOEXEC);
+     if (RootFSFD == -1) {
+@@ -239,105 +200,6 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
+     }
+   }
+ 
+-  fextl::unordered_map<fextl::string, ThunkDBObject> ThunkDB;
+-  LoadThunkDatabase(ThunkDB, true);
+-  LoadThunkDatabase(ThunkDB, false);
+-
+-  for (const auto& Path : ConfigPaths) {
+-    fextl::vector<char> FileData;
+-    if (FEXCore::FileLoading::LoadFile(FileData, Path)) {
+-      FEX::JSON::JsonAllocator Pool {};
+-
+-      // If a thunks DB property exists then we pull in data from the thunks database
+-      const json_t* json = FEX::JSON::CreateJSON(FileData, Pool);
+-      if (!json) {
+-        continue;
+-      }
+-
+-      const json_t* ThunksDB = json_getProperty(json, "ThunksDB");
+-      if (!ThunksDB) {
+-        continue;
+-      }
+-
+-      for (const json_t* Item = json_getChild(ThunksDB); Item != nullptr; Item = json_getSibling(Item)) {
+-        const char* LibraryName = json_getName(Item);
+-        bool LibraryEnabled = json_getInteger(Item) != 0;
+-        // If the library is enabled then find it in the DB
+-        auto DBObject = ThunkDB.find(LibraryName);
+-        if (DBObject != ThunkDB.end()) {
+-          DBObject->second.Enabled = LibraryEnabled;
+-        }
+-      }
+-    }
+-  }
+-
+-  // Now that we loaded the thunks object, walk through and ensure dependencies are enabled as well
+-  auto ThunkGuestPath = ThunkGuestLibs();
+-  while (ThunkGuestPath.ends_with('/')) {
+-    ThunkGuestPath.pop_back();
+-  }
+-  if (!Is64BitMode()) {
+-    ThunkGuestPath += "_32";
+-  }
+-  for (const auto& DBObject : ThunkDB) {
+-    if (!DBObject.second.Enabled) {
+-      continue;
+-    }
+-
+-    // Recursively add paths for this thunk library and its dependencies to ThunkOverlays.
+-    // Using a local struct for this is slightly less ugly than using self-capturing lambdas
+-    struct {
+-      decltype(FileManager::ThunkOverlays)& ThunkOverlays;
+-      decltype(ThunkDB)& DB;
+-      const fextl::string& ThunkGuestPath;
+-      bool Is64BitMode;
+-
+-      void SetupOverlay(const ThunkDBObject& DBDepend) {
+-        auto ThunkPath = fextl::fmt::format("{}/{}", ThunkGuestPath, DBDepend.LibraryName);
+-        if (!FHU::Filesystem::Exists(ThunkPath)) {
+-          if (!Is64BitMode) {
+-            // Guest libraries not existing is expected since not all libraries are thunked on 32-bit
+-            return;
+-          }
+-          ERROR_AND_DIE_FMT("Requested thunking via guest library \"{}\" that does not exist", ThunkPath);
+-        }
+-
+-        for (const auto& Overlay : DBDepend.Overlays) {
+-          // Direct full path in guest RootFS to our overlay file
+-          ThunkOverlays.emplace(Overlay, ThunkPath);
+-        }
+-      };
+-
+-      void InsertDependencies(const fextl::unordered_set<fextl::string>& Depends) {
+-        for (const auto& Depend : Depends) {
+-          auto& DBDepend = DB.at(Depend);
+-          if (DBDepend.Enabled) {
+-            continue;
+-          }
+-
+-          SetupOverlay(DBDepend);
+-
+-          // Mark enabled and recurse into dependencies
+-          DBDepend.Enabled = true;
+-          InsertDependencies(DBDepend.Depends);
+-        }
+-      };
+-    } DBObjectHandler {ThunkOverlays, ThunkDB, ThunkGuestPath, Is64BitMode()};
+-
+-    DBObjectHandler.SetupOverlay(DBObject.second);
+-    DBObjectHandler.InsertDependencies(DBObject.second.Depends);
+-  }
+-
+-  if (false) {
+-    // Useful for debugging
+-    if (ThunkOverlays.size()) {
+-      LogMan::Msg::IFmt("Thunk Overlays:");
+-      for (const auto& [Overlay, ThunkPath] : ThunkOverlays) {
+-        LogMan::Msg::IFmt("\t{} -> {}", Overlay, ThunkPath);
+-      }
+-    }
+-  }
+-
+   // Keep an fd open for /proc, to bypass chroot-style sandboxes
+   ProcFD = open("/proc", O_RDONLY | O_CLOEXEC);
+   if (ProcFD != -1) {
+diff --git a/Source/Tools/LinuxEmulation/VDSO_Emulation.cpp b/Source/Tools/LinuxEmulation/VDSO_Emulation.cpp
+index 50a9bae..48a8f64 100644
+--- a/Source/Tools/LinuxEmulation/VDSO_Emulation.cpp
++++ b/Source/Tools/LinuxEmulation/VDSO_Emulation.cpp
+@@ -793,8 +793,8 @@ VDSOMapping LoadVDSOThunks(FEXCore::Core::InternalThreadState* Thread, bool Is64
+     ThunkGuestPath.pop_back();
+   }
+   ThunkGuestPath = fextl::fmt::format("{}{}/libVDSO-guest.so", ThunkGuestPath, Is64Bit ? "" : "_32");
+-  // Load VDSO if we can
+-  int VDSOFD = ::open(ThunkGuestPath.c_str(), O_RDONLY);
++  // Vial: it would be one of the container's files. FEX does without.
++  int VDSOFD = -1;
+ 
+   if (VDSOFD != -1) {
+     // Get file size

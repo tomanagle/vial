@@ -1,0 +1,67 @@
+Don't make the caller of vfork wait for grandchildren.
+
+A process that calls vfork waits until its child ends or runs another program. FEX does this with a pipe that
+the child keeps open. When the child forked, its own child kept the pipe open too, so the first process waited
+for that one as well. In Alpine, `timeout 10 command` always took 10 seconds and then killed the command.
+
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+index 068fee2..3777322 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+@@ -36,6 +36,7 @@ $end_info$
+ #include <poll.h>
+ #include <sys/prctl.h>
+ #include <sys/resource.h>
++#include <sys/stat.h>
+ #include <sys/syscall.h>
+ #include <sys/types.h>
+ #include <sys/time.h>
+@@ -258,6 +259,23 @@ static int CloneFork(uint32_t flags, uint64_t exit_signal) {
+   return ::syscall(SYSCALL_DEF(clone), (flags & (CLONE_FS | CLONE_FILES)) | exit_signal, nullptr, nullptr, nullptr, nullptr);
+ }
+ 
++// The end of the pipe that this process keeps open to have the process that made it with `vfork` wait.
++struct VForkPipe {
++  int FD {-1};
++  struct stat Stat {};
++};
++static VForkPipe HeldPipe {};
++
++// Our own children must not keep it open. A daemon would have the other process wait for as long as it runs.
++static void DropInheritedVForkPipe() {
++  struct stat Stat {};
++  // The guest may have closed it, and have something else at this number by now.
++  if (HeldPipe.FD != -1 && fstat(HeldPipe.FD, &Stat) == 0 && Stat.st_dev == HeldPipe.Stat.st_dev && Stat.st_ino == HeldPipe.Stat.st_ino) {
++    close(HeldPipe.FD);
++  }
++  HeldPipe.FD = -1;
++}
++
+ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args) {
+   const uint64_t flags = args->args.flags;
+   auto stack = reinterpret_cast<const void*>(args->args.stack);
+@@ -295,15 +313,24 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
+     Result = CloneFork(flags, exit_signal);
+ 
+     if (Result == 0) {
++      if (!(flags & CLONE_FILES)) {
++        DropInheritedVForkPipe();
++      }
++
+       // Close the read end of the pipe.
+       // Keep the write end open so the parent can poll it.
+       close(VForkFDs[0]);
++      HeldPipe.FD = VForkFDs[1];
++      fstat(HeldPipe.FD, &HeldPipe.Stat);
+     } else {
+       // Close the write end of the pipe.
+       close(VForkFDs[1]);
+     }
+   } else {
+     Result = CloneFork(flags, exit_signal);
++    if (Result == 0 && !(flags & CLONE_FILES)) {
++      DropInheritedVForkPipe();
++    }
+   }
+   const bool IsChild = Result == 0;
+ 

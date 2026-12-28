@@ -1,0 +1,64 @@
+Give programs a bigger table for jumps as soon as they need it.
+
+Whenever a program jumps to an address that isn't fixed, FEX looks up the translated code in a small table.
+The table grows when it turns out to be too small, but only once a second, and it needs many steps to get
+to its final size. Now FEX looks after every 1024 failed lookups instead, so the table has the right size
+within milliseconds. A Python program that uses SQLite went from 1.6 to 0.8 seconds.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 6bd89a1..16591f9 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -354,7 +354,7 @@
+       },
+       "DynamicL1CacheIncreaseCountHeuristic": {
+         "Type": "uint64",
+-        "Default": "250",
++        "Default": "20000",
+         "AffectsCodeGen": "false",
+         "Desc": [
+           "Threshold of lookups per second that the L1 dynamic cache should increase its size.",
+@@ -366,7 +366,7 @@
+       },
+       "DynamicL1CacheDecreaseCountHeuristic": {
+         "Type": "uint64",
+-        "Default": "50",
++        "Default": "500",
+         "AffectsCodeGen": "false",
+         "Desc": [
+           "Threshold of lookups per second that the L1 dynamic cache should decrease its size.",
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 391d485..149d125 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -234,14 +234,16 @@ public:
+   void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+     // If host pointer was found in L2 or L3, then add it to the counter.
+     // Keeping track not L1 misses, but specifically L2/L3 hits.
+-    ++L2L3CacheHits;
++    // Vial: asking for the time takes longer than the rest, so do it rarely. Without waiting for a period to end,
++    // the cache has its size after a few milliseconds instead of seconds.
++    if (++L2L3CacheHits % HitsPerSample != 0) {
++      return;
++    }
+ 
+     const auto CurrentTime = std::chrono::system_clock::now();
+     const auto Period = CurrentTime - LastPeriod;
+-    if (Period >= SamplePeriod) {
+-      // If larger than the sample period then check if we need to increase L1 cache size.
+-      const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
+-                                      static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
++    {
++      const double AveragePerSecond = static_cast<double>(L2L3CacheHits) / std::max(std::chrono::duration<double>(Period).count(), 1e-9);
+ 
+       if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+         if (CurrentL1Entries < MAX_L1_ENTRIES) {
+@@ -477,7 +479,7 @@ private:
+   size_t CurrentL1Entries = MIN_L1_ENTRIES;
+   uint64_t L2L3CacheHits {};
+   std::chrono::time_point<std::chrono::system_clock> LastPeriod {};
+-  constexpr static std::chrono::seconds SamplePeriod {1};
++  constexpr static uint64_t HitsPerSample = 1024;
+   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
+   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
+ 

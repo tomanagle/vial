@@ -1,0 +1,33 @@
+Translate less at once while a program starts.
+
+FEX translates whole functions, up to 5000 instructions at a time. That makes the best code, but most of
+what runs while a program starts only runs once, and most of a function often doesn't run at all. So the
+first 8000 pieces are at most 100 instructions long. A shell script that starts 200 programs went from 2.4
+to 1.7 seconds, and programs that run for longer didn't get slower.
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 94e4ac5..df8cc7d 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1779,6 +1779,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   }
+ }
+ 
++// How much the process translated so far.
++static std::atomic<uint32_t> EntriesDecoded {};
++constexpr uint32_t EARLY_ENTRIES = 8000;
++constexpr uint32_t EARLY_MAX_INST = 100;
++
+ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   BlockInfo.TotalInstructionCount = 0;
+@@ -1789,7 +1794,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   BlockResume = -1;
+   DecodedSize = 0;
+   if (MaxInst == 0) {
+-    MaxInst = CTX->Config.MaxInstPerBlock;
++    // Vial: most of what runs while a program starts runs once, so whole functions only pay off later.
++    MaxInst = EntriesDecoded.fetch_add(1, std::memory_order_relaxed) >= EARLY_ENTRIES ? CTX->Config.MaxInstPerBlock() : std::min<uint32_t>(CTX->Config.MaxInstPerBlock, EARLY_MAX_INST);
+   }
+   this->MaxInst = MaxInst;
+   MaxCondBranchForward = 0;

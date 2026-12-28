@@ -1,0 +1,350 @@
+Keep track of memory by the range, and give back all of it.
+
+FEX notes which pages a program uses, one after another. A program that starts gives back 8 MB behind itself,
+and FEX asked Linux for that with 2048 calls. Together with the notes, that was most of the time that a small
+program took. Now it's one call for a range, and the notes change 64 pages at a time.
+
+FEX also asked for large pages for its own small objects, so Linux cleared 2 MB for a few hundred bytes.
+
+These were wrong before:
+
+- At addresses under 4 GB, munmap refused lengths that aren't whole pages, and any range that ended behind
+  4 GB. Linux takes both.
+- Looking for free memory from the end of FEX's list on could find the page behind the list, which belongs to
+  someone else, and FEX then replaced it.
+
+guest/fex/ranges_test.cpp compares the notes with the same work done page by page, and tests/intel/memory.c
+does so with all of it from a program.
+
+diff --git a/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp b/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp
+index 3f6ffe0..b5212b7 100644
+--- a/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp
++++ b/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp
+@@ -292,7 +292,9 @@ again:
+         // Backward scan
+         // We need to do a backward scan first to fill any holes
+         // Otherwise we will very quickly run out of VMA regions (65k maximum)
+-        auto SearchResult = Region->UsedPages.BackwardScanForRange<true>(LastAllocation, NumberOfPages, Region->NumManagedPages);
++        // Vial: not from behind the region, where the last allocation can have ended.
++        auto SearchResult = Region->UsedPages.BackwardScanForRange<true>(std::min<uint64_t>(LastAllocation, RegionNumberOfPages - 1),
++                                                                         NumberOfPages, Region->NumManagedPages);
+ 
+         AllocatedPage = SearchResult.FoundElement;
+ 
+@@ -403,11 +405,7 @@ again:
+     // Mark the pages as used
+     uintptr_t RegionBegin = LiveRegion->SlabInfo->Base;
+     uintptr_t MappedBegin = (AllocatedOffset - RegionBegin) >> FEXCore::Utils::FEX_PAGE_SHIFT;
+-    size_t PagesSet {};
+-
+-    for (size_t i = 0; i < NumberOfPages; ++i) {
+-      PagesSet += LiveRegion->UsedPages.TestAndSet(MappedBegin + i) == false;
+-    }
++    const size_t PagesSet = LiveRegion->UsedPages.SetRange(MappedBegin, NumberOfPages);
+ 
+     // Change our last allocation region
+     LiveRegion->LastPageAllocation = MappedBegin + NumberOfPages;
+@@ -459,13 +457,10 @@ int OSAllocator_64Bit::Munmap(void* addr, size_t length) {
+     if (RegionBegin <= PtrBegin && RegionEnd > PtrEnd) {
+       // Live region fully encompasses slab range
+ 
+-      uint64_t FreedPages {};
+       uint32_t SlabPageBegin = (PtrBegin - RegionBegin) >> FEXCore::Utils::FEX_PAGE_SHIFT;
+       uint64_t PagesToFree = length >> FEXCore::Utils::FEX_PAGE_SHIFT;
+ 
+-      for (size_t i = 0; i < PagesToFree; ++i) {
+-        FreedPages += (*it)->UsedPages.TestAndClear(SlabPageBegin + i) ? 1 : 0;
+-      }
++      const uint64_t FreedPages = (*it)->UsedPages.ClearRange(SlabPageBegin, PagesToFree);
+ 
+       if (FreedPages != 0) {
+         // If we were contiuous freeing then make sure to give back the physical address space
+@@ -505,8 +500,7 @@ void OSAllocator_64Bit::AllocateMemoryRegions(fextl::vector<FEXCore::Allocator::
+     // Allocate up to 64 MiB the first allocation for an intrusive allocator
+     mprotect(it.Ptr, ObjectAllocSize, PROT_READ | PROT_WRITE);
+ 
+-    // This enables the kernel to use transparent large pages in the allocator which can reduce memory pressure
+-    ::madvise(it.Ptr, ObjectAllocSize, MADV_HUGEPAGE);
++    // Vial: no large pages here. A few hundred bytes of this get used, and Linux had to clear 2 MB for them in every program.
+ 
+     FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(it.Ptr), ObjectAllocSize);
+ 
+diff --git a/FEXCore/Source/Utils/Allocator/FlexBitSet.h b/FEXCore/Source/Utils/Allocator/FlexBitSet.h
+index c705cda..55e6ad7 100644
+--- a/FEXCore/Source/Utils/Allocator/FlexBitSet.h
++++ b/FEXCore/Source/Utils/Allocator/FlexBitSet.h
+@@ -4,6 +4,8 @@
+ #include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
+ 
++#include <algorithm>
++#include <bit>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -38,6 +40,56 @@ struct FlexBitSet final {
+   void Clear(size_t Element) {
+     Memory[Element / MinimumSizeBits] &= ~(1ULL << (Element % MinimumSizeBits));
+   }
++
++  // Vial: what follows handles ranges a word at a time, because FEX marks hundreds of thousands of pages when a program starts.
++  // Both say how many bits changed.
++  size_t SetRange(size_t Begin, size_t Count) {
++    size_t Changed {};
++    VisitRange(Begin, Count, [&Changed](T& Word, T Mask, size_t) {
++      Changed += std::popcount(static_cast<T>(~Word & Mask));
++      Word |= Mask;
++      return false;
++    });
++    return Changed;
++  }
++  size_t ClearRange(size_t Begin, size_t Count) {
++    size_t Changed {};
++    VisitRange(Begin, Count, [&Changed](T& Word, T Mask, size_t) {
++      Changed += std::popcount(static_cast<T>(Word & Mask));
++      Word &= ~Mask;
++      return false;
++    });
++    return Changed;
++  }
++
++  // The first and the last bit of a range that is `Wanted`, counted from the range's beginning. `Count` if there is none.
++  template<bool Wanted>
++  size_t FindFirst(size_t Begin, size_t Count) {
++    size_t Found = Count;
++    VisitRange(Begin, Count, [&](T& Word, T Mask, size_t WordBegin) {
++      const T Bits = static_cast<T>(Wanted ? Word : ~Word) & Mask;
++      if (Bits) {
++        Found = WordBegin + std::countr_zero(Bits) - Begin;
++      }
++      return Bits != 0;
++    });
++    return Found;
++  }
++  template<bool Wanted>
++  size_t FindLast(size_t Begin, size_t Count) {
++    for (size_t End = Begin + Count; End != Begin;) {
++      const size_t WordBegin = (End - 1) / MinimumSizeBits * MinimumSizeBits;
++      const size_t First = std::max(WordBegin, Begin);
++      const T Word = Memory[WordBegin / MinimumSizeBits];
++      const T Bits = static_cast<T>(Wanted ? Word : ~Word) & RangeMask(First - WordBegin, End - First);
++      if (Bits) {
++        return WordBegin + (MinimumSizeBits - 1 - std::countl_zero(Bits)) - Begin;
++      }
++      End = First;
++    }
++    return Count;
++  }
++
+   void MemClear(size_t Elements) {
+     memset(Memory, 0, SizeInBytes(Elements));
+   }
+@@ -53,15 +105,6 @@ struct FlexBitSet final {
+     bool FoundHole;
+   };
+ 
+-  // TODO: Make {Forward,Backward}ScanForRange faster
+-  // Currently these functions test a single bit at a time, which is fairly costly.
+-  // The compiler emits a full element load per iteration, wasting a bunch of time on loads.
+-  // If we change these functions to have a pre-amble and post-amble to align the primary loop to the element size then this can go
+-  // significantly faster.
+-  //
+-  // Once the element scanning is aligned to the element size, we can then use native count leading zero(CLZ) and count trailing zero(CTZ)
+-  // instructions on a full element to scan uint64_t elements per loop iteration.
+-
+   // Implementation details:
+   // Template argument WantUnset
+   // Used to determine if the desired range is for set or unset ranges.
+@@ -80,17 +123,11 @@ struct FlexBitSet final {
+     const size_t FinalElement = MinimumElement + ElementCount - 1;
+ 
+     for (size_t CurrentPage = BeginningElement; CurrentPage >= FinalElement;) {
+-      size_t Remaining = ElementCount;
+       LOGMAN_THROW_A_FMT(CurrentPage <= BeginningElement && CurrentPage >= FinalElement, "BackwardScanForRange: Scanning less than "
+                                                                                          "available range");
+ 
+-      while (Remaining) {
+-        if (this->Get(CurrentPage - Remaining + 1) == WantUnset) {
+-          // Has an intersecting range
+-          break;
+-        }
+-        --Remaining;
+-      }
++      // Not zero if it has an intersecting range
++      const size_t Remaining = ElementCount - FindFirst<WantUnset>(CurrentPage - ElementCount + 1, ElementCount);
+ 
+       if (Remaining) {
+         // If we found at least one Element hole then track that
+@@ -99,6 +136,9 @@ struct FlexBitSet final {
+         }
+ 
+         // Didn't find a slab range
++        if (Remaining > CurrentPage) {
++          break;
++        }
+         CurrentPage -= Remaining;
+       } else {
+         // We have a slab range
+@@ -118,23 +158,22 @@ struct FlexBitSet final {
+   BitsetScanResults ForwardScanForRange(size_t BeginningElement, size_t ElementCount, size_t ElementsInSet) {
+     bool FoundHole {};
+ 
++    if (ElementCount > ElementsInSet) {
++      return BitsetScanResults {~0ULL, FoundHole};
++    }
++
+     // Final element to iterate to.
+-    const size_t FinalElement = ElementsInSet - ElementCount + 1;
++    // Vial: it was one more, so a range could end behind the set. FEX then replaced the page behind the region, which can be anything.
++    const size_t FinalElement = ElementsInSet - ElementCount;
+ 
+     for (size_t CurrentElement = BeginningElement; CurrentElement <= FinalElement;) {
+-      // If we have enough free space, check if we have enough free pages that are contiguous
+-      size_t Remaining = ElementCount;
+-
+       LOGMAN_THROW_A_FMT(CurrentElement >= BeginningElement && CurrentElement <= FinalElement, "ForwardScanForRange: Scanning less than "
+                                                                                                "available range");
+ 
+-      while (Remaining) {
+-        if (this->Get(CurrentElement + Remaining - 1) == WantUnset) {
+-          // Has an intersecting range
+-          break;
+-        }
+-        --Remaining;
+-      }
++      // If we have enough free space, check if we have enough free pages that are contiguous
++      // Not zero if it has an intersecting range
++      const size_t LastIntersecting = FindLast<WantUnset>(CurrentElement, ElementCount);
++      const size_t Remaining = LastIntersecting == ElementCount ? 0 : LastIntersecting + 1;
+ 
+       if (Remaining) {
+         // If we found at least one Element hole then track that
+@@ -159,6 +198,27 @@ struct FlexBitSet final {
+     return Get(Element);
+   }
+ 
++private:
++  // `Count` bits from `Begin` on, all in one word.
++  constexpr static T RangeMask(size_t Begin, size_t Count) {
++    return static_cast<T>(static_cast<T>(static_cast<T>(~T {}) >> (MinimumSizeBits - Count)) << Begin);
++  }
++
++  // Calls `Visit(Word, Mask, WordBegin)` for each word of the range, until one says true.
++  template<typename F>
++  void VisitRange(size_t Begin, size_t Count, F&& Visit) {
++    while (Count) {
++      const size_t Bit = Begin % MinimumSizeBits;
++      const size_t Bits = std::min(Count, MinimumSizeBits - Bit);
++      if (Visit(Memory[Begin / MinimumSizeBits], RangeMask(Bit, Bits), Begin - Bit)) {
++        return;
++      }
++      Begin += Bits;
++      Count -= Bits;
++    }
++  }
++
++public:
+   // Returns the number of bits required to hold the number of elements.
+   // Just rounds up to the MinimumSizeInBits.
+   constexpr static size_t SizeInBits(uint64_t Elements) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp
+index 60b0ef1..f03fe37 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp
+@@ -8,6 +8,7 @@
+ #include <FEXCore/fextl/map.h>
+ #include <FEXCore/fextl/memory.h>
+ 
++#include <algorithm>
+ #include <bitset>
+ #include <linux/mman.h>
+ #include <unistd.h>
+@@ -250,39 +251,28 @@ int MemAllocator32Bit::Munmap(void* addr, size_t length) {
+   uintptr_t Addr = reinterpret_cast<uintptr_t>(addr);
+   uintptr_t PageAddr = Addr >> FEXCore::Utils::FEX_PAGE_SHIFT;
+ 
+-  uintptr_t PageEnd = PageAddr + PagesLength;
+-
+-  // Both Addr and length must be page aligned
++  // Addr must be page aligned
+   if (Addr & ~FEXCore::Utils::FEX_PAGE_MASK) {
+     return -EINVAL;
+   }
+ 
+-  if (length & ~FEXCore::Utils::FEX_PAGE_MASK) {
+-    return -EINVAL;
+-  }
+-
+-  if (Addr + length > std::numeric_limits<uint32_t>::max()) {
++  // Vial: the last page counts as well.
++  if (PageAddr + PagesLength > TOP_KEY + 1) {
+     return -EOVERFLOW;
+   }
+ 
+-  // Check reserved range
+-  if (PageAddr < 16) {
+-    // Return success for these
+-    return 0;
++  // Always pass to munmap, it may be something allocated we aren't tracking
++  // Vial: in one call. With one for each page, giving back the 8 MB behind a program took 2048 of them at every start.
++  // Like Linux, this takes lengths that aren't whole pages, and refuses to unmap nothing.
++  if (::munmap(addr, length) != 0) {
++    return -errno;
+   }
+ 
+-  while (PageAddr != PageEnd) {
+-    // Always pass to munmap, it may be something allocated we aren't tracking
+-    int Result = ::munmap(reinterpret_cast<void*>(PageAddr << FEXCore::Utils::FEX_PAGE_SHIFT), FEXCore::Utils::FEX_PAGE_SIZE);
+-    if (Result != 0) {
+-      return -errno;
+-    }
+-
+-    if (MappedPages.test(PageAddr)) {
+-      MappedPages.reset(PageAddr);
+-    }
+-
+-    ++PageAddr;
++  // The reserved pages stay reserved.
++  const uint64_t First = std::max(PageAddr, BASE_KEY);
++  const uint64_t End = std::min(PageAddr + PagesLength, TOP_KEY);
++  if (First < End) {
++    SetFreePages(First, End - First);
+   }
+ 
+   return 0;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 1721032..b98868f 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -412,17 +412,24 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
+     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
+     auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
+ 
+-    if (reinterpret_cast<uintptr_t>(addr) < 0x1'0000'0000ULL) {
+-      Result = Get32BitAllocator()->Munmap(addr, length);
+-      if (FEX::HLE::HasSyscallError(Result)) {
+-        return Result;
+-      }
+-    } else {
+-      Result = ::munmap(addr, length);
++    // Vial: only what's below 4 GB is the allocator's, and a 64-bit program can unmap more than that at once.
++    // The upper part goes first, because that's where Linux finds out that there is too much of it.
++    constexpr uint64_t AllocatorEnd = 0x1'0000'0000ULL;
++    const auto Begin = reinterpret_cast<uintptr_t>(addr);
++    const uint64_t Lower = Begin < AllocatorEnd ? std::min(length, AllocatorEnd - Begin) : 0;
++    Result = 0;
++    if (Lower == 0 || Lower != length) {
++      Result = ::munmap(reinterpret_cast<void*>(Begin + Lower), length - Lower);
+       if (Result == -1) {
+         return -errno;
+       }
+     }
++    if (Lower != 0) {
++      Result = Get32BitAllocator()->Munmap(addr, Lower);
++      if (FEX::HLE::HasSyscallError(Result)) {
++        return Result;
++      }
++    }
+     TrackMunmap(Thread, addr, length);
+     PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+   }

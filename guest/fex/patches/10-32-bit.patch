@@ -1,0 +1,18 @@
+Let 32-bit programs run without FEX's libraries for them.
+
+If those aren't installed, FEX makes a page with the code for system calls itself. It didn't say that this
+page is executable, so every 32-bit program crashed.
+
+diff --git a/Source/Tools/FEXInterpreter/ELFCodeLoader.h b/Source/Tools/FEXInterpreter/ELFCodeLoader.h
+index 5850c83..6179564 100644
+--- a/Source/Tools/FEXInterpreter/ELFCodeLoader.h
++++ b/Source/Tools/FEXInterpreter/ELFCodeLoader.h
+@@ -665,6 +665,8 @@ public:
+         };
+         memcpy(VSyscallPage, VSyscallCode, sizeof(VSyscallCode));
+         mprotect(VSyscallPage, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ);
++        // To the guest it's executable.
++        Handler->AddVirtualPage(Thread, reinterpret_cast<uint64_t>(VSyscallPage), FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ | PROT_EXEC);
+         VSyscallEntry = reinterpret_cast<uint64_t>(VSyscallPage);
+       }
+ 

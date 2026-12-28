@@ -1,0 +1,1516 @@
+Use translations that were made before the program started.
+
+FEX translates each piece of a program when the program gets there, at every start again. `bash` spent 14 of its 18 ms
+on that. Vial's agent has the pieces that are needed often translated once, and FEX finds them here.
+
+`FEX --vial-translate` makes them. It reads the program's file, doesn't run it, and gives up all rights before it looks
+at what's in there. MakeTranslations.h says how to call it, and Translations.h how the result looks. FEX in a container
+gets that file from Linux, see guest/kernel/patches/translations-of-programs.patch, and says there what was missing.
+
+A piece is only used if the program's code in memory is what the piece was made from. FEX first makes sure that it
+notices changes to that code, and then compares a hash of it. If the code changes later, the piece goes the same way as
+any other translation. `FEX_CHECKTRANSLATIONS=1` compares each piece with a new translation, and ends the program if
+there's any difference.
+
+Programs with 32 bits still translate everything at each start.
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index 61385d2..0d14eeb 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -20,6 +20,7 @@ set(SRCS
+   Interface/Context/Context.cpp
+   Interface/Core/LookupCache.cpp
+   Interface/Core/DiskCache.cpp
++  Interface/Core/Translations.cpp
+   Interface/Core/CodeCache.cpp
+   Interface/Core/Core.cpp
+   Interface/Core/CPUBackend.cpp
+diff --git a/FEXCore/Source/Interface/Config/Config.cpp b/FEXCore/Source/Interface/Config/Config.cpp
+index 7398a02..d26c17a 100644
+--- a/FEXCore/Source/Interface/Config/Config.cpp
++++ b/FEXCore/Source/Interface/Config/Config.cpp
+@@ -26,6 +26,7 @@
+ #include <string_view>
+ #include <type_traits>
+ #include <utility>
++#include <xxhash.h>
+ 
+ namespace FEXCore::Context {
+ class Context;
+@@ -554,6 +555,29 @@ fextl::string SerializeForCache() {
+   return Config;
+ }
+ 
++uint64_t HashForTranslations() {
++  uint64_t Hash {};
++  const auto Add = [&Hash](ConfigOption Option, const void* Value, size_t Size) {
++    Hash = XXH3_64bits_withSeed(Value, Size, Hash + FEXCore::ToUnderlying(Option));
++  };
++
++#define OPT_BASE(type, group, enum, json, default)              \
++  if (Config_AffectsCodeGen[FEXCore::ToUnderlying(CONFIG_##enum)]) { \
++    const auto Option = FEXCore::Config::Get_##enum();          \
++    const auto Value = Option();                                \
++    Add(CONFIG_##enum, &Value, sizeof(Value));                  \
++  }
++#define OPT_STR(group, enum, json, default)                     \
++  if (Config_AffectsCodeGen[FEXCore::ToUnderlying(CONFIG_##enum)]) { \
++    const auto Option = FEXCore::Config::Get_##enum();          \
++    Add(CONFIG_##enum, Option().data(), Option().size());       \
++  }
++#define OPT_STRARRAY(group, enum, json, default) static_assert(!Config_AffectsCodeGen[FEXCore::ToUnderlying(CONFIG_##enum)]);
++#define OPT_STRENUM(group, enum, json, default) OPT_BASE(, group, enum, json, default)
++#include <FEXCore/Config/ConfigValues.inl>
++  return Hash;
++}
++
+ FEX_DEFAULT_VISIBILITY bool CheckConfigMatches(std::string_view Config) {
+   // Serialize current config and just check if it matches.
+   return SerializeForCache() == Config;
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 16591f9..bb97a49 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -187,6 +187,14 @@
+           "Enables disk caching for code blocks"
+         ]
+       },
++      "CheckTranslations": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "false",
++        "Desc": [
++          "Vial: compares each translation that was made before the program started with a new one, and stops the program if they differ"
++        ]
++      },
+       "DiskCacheFileMapping": {
+         "Type": "bool",
+         "Default": "true",
+diff --git a/FEXCore/Source/Interface/Context/Context.cpp b/FEXCore/Source/Interface/Context/Context.cpp
+index 75457fe..8c4d435 100644
+--- a/FEXCore/Source/Interface/Context/Context.cpp
++++ b/FEXCore/Source/Interface/Context/Context.cpp
+@@ -62,7 +62,7 @@ bool FEXCore::Context::ContextImpl::IsAddressInCodeBuffer(FEXCore::Core::Interna
+ 
+ bool FEXCore::Context::ContextImpl::RequiresRelocatableConstants() const {
+   // Support relocation when generating a cache or when generating reference code for validation
+-  return CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHEVALIDATION() || DiskCache.IsWritingDiskCache();
++  return MakesTranslations || CheckTranslations || CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHEVALIDATION() || DiskCache.IsWritingDiskCache();
+ }
+ 
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index a4c0df1..d91812e 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -42,6 +42,7 @@ namespace CPU {
+ } // namespace CPU
+ 
+ namespace HLE {
++struct TranslatedFile;
+   class SourcecodeResolver;
+   class SyscallHandler;
+ } // namespace HLE
+@@ -429,7 +430,8 @@ public:
+     bool NeedsAddGuestCodeRanges;
+   };
+   [[nodiscard]]
+-  CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
++  // Returns without `DebugData` if another thread was faster, unless it's to be done in any case
++  CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0, bool InAnyCase = false);
+   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
+   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+ 
+@@ -465,6 +467,17 @@ public:
+ 
+   bool RequiresRelocatableConstants() const;
+ 
++  // Vial: for translations that are kept, see Translations.h
++  void SetMakesTranslations() override {
++    MakesTranslations = true;
++  }
++  uint64_t GetTranslationKey() const override {
++    return TranslationKey;
++  }
++  fextl::vector<uint8_t> Translate(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint32_t Code) override;
++  // Returns 0 if there's none that fits
++  uintptr_t LoadTranslation(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, const HLE::TranslatedFile& From);
++
+ protected:
+   void UpdateAtomicTSOEmulationConfig() {
+     if (SupportsHardwareTSO) {
+@@ -489,6 +502,12 @@ private:
+    */
+   void InitializeCompiler(FEXCore::Core::InternalThreadState* Thread);
+ 
++  void InitTranslationKey();
++
++  bool MakesTranslations = false;
++  uint64_t TranslationKey {};
++  FEX_CONFIG_OPT(CheckTranslations, CHECKTRANSLATIONS);
++
+   bool SupportsHardwareTSO = false;
+   bool AtomicTSOEmulationEnabled = true;
+   bool VectorAtomicTSOEmulationEnabled = false;
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 55be724..e1458e2 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -10,6 +10,7 @@ $end_info$
+ 
+ #include "Interface/Core/SharedCodeBufferManager.h"
+ 
++#include <FEXCore/Core/Translations.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/fextl/memory.h>
+@@ -134,6 +135,9 @@ namespace CPU {
+       return {};
+     }
+ 
++    // Vial: the program's file starts at `Begin` in memory
++    virtual uint8_t* LoadTranslation(const Translations::View& From, uint64_t Begin) = 0;
++
+     virtual fextl::vector<FEXCore::CPU::Relocation> TakeRelocations(uint64_t GuestBaseAddress) = 0;
+ 
+     virtual void ClearCache() {}
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index c3084a3..bdda8f5 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -373,6 +373,7 @@ bool ContextImpl::InitCore() {
+   // Signals are held back until the JIT reaches one of these checks, see `SignalDelegator::HandleGuestSignal`.
+   Config.NeedsPendingInterruptFaultCheck = true;
+ #endif
++  InitTranslationKey();
+ 
+   if constexpr (BLOCK_DEBUGGING) {
+     // If the developer wants to do any single-stepping points or watch points.
+@@ -803,7 +804,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+   };
+ }
+ 
+-ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
++ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool InAnyCase) {
+   if (SourcecodeResolver && Config.GDBSymbols()) {
+     auto MappedSection = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+     if (MappedSection) {
+@@ -827,7 +828,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   // We could lock CodeBufferWriteMutex earlier to prevent this from happening,
+   // but this would increase lock contention. Redundant frontend runs aren't
+   // as expensive and are easily reverted.
+-  if (MaxInst != 1) {
++  if (MaxInst != 1 && !InAnyCase) {
+     if (auto Block = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+       // Raced to compile, release the OpDispatcher IR.
+       Thread->OpDispatcher->DelayedDisownBuffer();
+@@ -889,6 +890,16 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return HostCode;
+   }
+ 
++  // Vial: was it translated before the program started?
++  if (TranslationKey && MaxInst == 0 && !HasCustomIRHandlers && ForceTSOValidRanges.Empty() && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC]) {
++    if (const auto File = SyscallHandler->FindTranslations(Thread, GuestRIP)) {
++      const auto HostCode = LoadTranslation(Thread, GuestRIP, *File);
++      if (HostCode) {
++        return HostCode;
++      }
++    }
++  }
++
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+ 
+   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index ae3ed51..486369f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -9,6 +9,7 @@ $end_info$
+ #include "FEXCore/IR/IR.h"
+ #include "Interface/Core/LookupCache.h"
+ 
++#include "Interface/Core/JIT/DebugData.h"
+ #include "Interface/Core/JIT/JITClass.h"
+ 
+ #include <FEXCore/Core/Thunks.h>
+@@ -78,7 +79,9 @@ DEF_OP(ExitFunction) {
+     return;
+   }
+ 
+-  if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
++  const bool HasFixedTarget = IsInlineConstant(Op->NewRIP, &NewRIP);
++  DebugData->HasFixedTarget |= HasFixedTarget;
++  if (HasFixedTarget || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
+ #ifdef ARCHITECTURE_arm64ec
+     if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
+       str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+diff --git a/FEXCore/Source/Interface/Core/JIT/DebugData.h b/FEXCore/Source/Interface/Core/JIT/DebugData.h
+index ffbd9f7..47b54b3 100644
+--- a/FEXCore/Source/Interface/Core/JIT/DebugData.h
++++ b/FEXCore/Source/Interface/Core/JIT/DebugData.h
+@@ -31,5 +31,6 @@ struct DebugData : public FEXCore::Allocator::FEXAllocOperators {
+   fextl::vector<DebugDataSubblock> Subblocks;
+   fextl::vector<DebugDataGuestOpcode> GuestOpcodes;
+   fextl::vector<FEXCore::CPU::Relocation>* Relocations;
++  bool HasFixedTarget {}; ///< Vial: jumps to an address that doesn't move along with the code
+ };
+ } // namespace FEXCore::Core
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 3294656..aa25268 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1296,6 +1296,28 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+   return Result;
+ }
+ 
++uint8_t* Arm64JITCore::LoadTranslation(const Translations::View& From, uint64_t Begin) {
++  auto* Dest = AllocateCodeBufferInSharedCache(From.Host.size()).BufferAllocationOffset;
++  memcpy(Dest, From.Host.data(), From.Host.size());
++
++  SetBuffer(Dest, From.Host.size());
++  for (const auto& Relocation : From.Relocations) {
++    SetCursorOffset(Relocation.Host * 4);
++    switch (static_cast<RelocationTypes>(Relocation.Type)) {
++    case RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL: dc64(CTX->Dispatcher->GetExitFunctionLinkerAddress()); break;
++    case RelocationTypes::RELOC_GUEST_RIP_LITERAL: dc64(Begin + Relocation.Code); break;
++    case RelocationTypes::RELOC_GUEST_RIP_MOVE:
++      LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(Relocation.Register), Begin + Relocation.Code, PadType::DOPAD);
++      break;
++    default: ERROR_AND_DIE_FMT("Unknown relocation {} in a kept translation", Relocation.Type);
++    }
++  }
++  SetBuffer(nullptr, 0);
++
++  ClearICache(Dest, From.Host.size());
++  return Dest;
++}
++
+ void Arm64JITCore::ResetStack() {
+   if (SpillSlots == 0) {
+     return;
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index f2a18c1..95b8f8d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -57,6 +57,8 @@ public:
+   [[nodiscard]]
+   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
+ 
++  uint8_t* LoadTranslation(const Translations::View& From, uint64_t Begin) override;
++
+   void ClearCache() override;
+ 
+   void ClearRelocations() override {
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 2e726db..4034957 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -356,6 +356,40 @@ public:
+     CacheBlockMapping(Address, Entry, true, lk);
+   }
+ 
++  // Vial: does AddCodePage for several pages at once, and leaves only those that aren't known to be protected yet
++  void AddCodePages(fextl::vector<uint64_t>& Pages) {
++    {
++      auto lk = Shared->AcquireReadLock();
++      std::erase_if(Pages, [this](uint64_t Page) {
++        const auto it = Shared->CodePages.find(Page >> 12);
++        return it != Shared->CodePages.end() && it->second.IsProtected;
++      });
++    }
++    if (!Pages.empty()) {
++      auto lk = Shared->AcquireWriteLock();
++      std::erase_if(Pages, [this](uint64_t Page) { return Shared->CodePages[Page >> 12].IsProtected; });
++    }
++  }
++
++  // Vial: does AddBlockExecutableRange and AddBlockMapping for all entries of a translation at once.
++  // Only the entry that is needed now goes into L1.
++  void AddTranslation(uint64_t Needed, uint8_t* Translation, std::span<const std::pair<uint64_t, void*>> Entries, std::span<const uint64_t> Pages) {
++    auto lk = Shared->AcquireWriteLock();
++    for (const auto Page : Pages) {
++      auto& CodePage = Shared->CodePages[Page >> 12];
++      for (const auto& [Address, HostCode] : Entries) {
++        CodePage.Entrypoints.push_back(Address);
++      }
++      CodePage.Translations.push_back(Translation);
++    }
++    for (const auto& [Address, HostCode] : Entries) {
++      const auto& Entry = Shared->AddBlockMapping(Address, Pages, HostCode, lk);
++      if (Address == Needed) {
++        CacheBlockMapping(Address, Entry, true, lk);
++      }
++    }
++  }
++
+   // Vial: removes what this thread has for an address, if it's a translation of code that was changed since.
+   // Copying an entry from L2 to L1 isn't locked, so it can come back after it was removed.
+   void Forget(uint64_t Address, uintptr_t HostCode) {
+diff --git a/FEXCore/Source/Interface/Core/Translations.cpp b/FEXCore/Source/Interface/Core/Translations.cpp
+new file mode 100644
+index 0000000..696d619
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/Translations.cpp
+@@ -0,0 +1,341 @@
++// SPDX-License-Identifier: MIT
++// Vial: uses and makes translations of a program's file that are kept, see Translations.h.
++#include "Interface/Context/Context.h"
++#include "Interface/Core/Frontend.h"
++#include "Interface/Core/JIT/DebugData.h"
++#include "Interface/Core/JIT/Relocations.h"
++#include "Interface/Core/LookupCache.h"
++#include "Interface/Core/OpcodeDispatcher.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Translations.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Utils/TypeDefines.h>
++#include <FEXCore/fextl/fmt.h>
++#include <FEXCore/fextl/set.h>
++
++#include <algorithm>
++#include <cstring>
++#include <elf.h>
++#include <link.h>
++#include <sys/auxv.h>
++#include <xxhash.h>
++
++namespace FEXCore {
++std::array<uint64_t, 2> Translations::HashOfCode(uint64_t Begin, std::span<const Extent> Extents) {
++  __uint128_t Hash {};
++  for (const auto& Extent : Extents) {
++    const auto Next = XXH3_128bits(reinterpret_cast<const void*>(Begin + Extent.Code), Extent.Size);
++    // Any odd number will do, to have it depend on the order.
++    Hash = Hash * ((__uint128_t(0x9E37'79B9'7F4A'7C15ULL) << 64) | 0xF39C'C060'5CED'C835ULL) + ((__uint128_t(Next.high64) << 64) | Next.low64);
++  }
++  return {uint64_t(Hash), uint64_t(Hash >> 64)};
++}
++
++bool Translations::IsValid(std::span<const uint8_t> File, uint64_t Key) {
++  if (File.size() < sizeof(Header)) {
++    return false;
++  }
++  const auto* Head = reinterpret_cast<const Header*>(File.data());
++  return Head->Magic == MAGIC && Head->Key == Key && Head->Size == File.size() && Head->SlotCount && !(Head->SlotCount & (Head->SlotCount - 1)) &&
++         Head->SlotCount <= (File.size() - sizeof(Header)) / sizeof(Slot);
++}
++
++uint32_t Translations::Find(std::span<const uint8_t> File, uint32_t Code) {
++  const auto SlotCount = reinterpret_cast<const Header*>(File.data())->SlotCount;
++  const auto* Slots = reinterpret_cast<const Slot*>(File.data() + sizeof(Header));
++  for (uint32_t i = 0, At = FirstSlot(Code, SlotCount); i < SlotCount; ++i, At = (At + 1) & (SlotCount - 1)) {
++    if (!Slots[At].Piece) {
++      return 0;
++    }
++    if (Slots[At].Code == Code) {
++      return Slots[At].Piece;
++    }
++  }
++  return 0;
++}
++
++std::optional<Translations::View> Translations::Read(std::span<const uint8_t> File, uint32_t Position) {
++  if (Position % 16 || Position > File.size() || File.size() - Position < sizeof(Piece)) {
++    return std::nullopt;
++  }
++  const auto* At = File.data() + Position;
++  const auto* Head = reinterpret_cast<const Piece*>(At);
++  const uint64_t Extents = sizeof(Piece);
++  const uint64_t Entries = Extents + uint64_t(Head->Extents) * sizeof(Extent);
++  const uint64_t Relocations = Entries + uint64_t(Head->Entries) * sizeof(Entry);
++  const uint64_t Host = AlignUp(Relocations + uint64_t(Head->Relocations) * sizeof(Relocation), 16);
++  if (Host + Head->HostSize != Head->Size || Head->Size > File.size() - Position) {
++    return std::nullopt;
++  }
++  return View {
++    .Head = *Head,
++    .Extents = {reinterpret_cast<const Extent*>(At + Extents), Head->Extents},
++    .Entries = {reinterpret_cast<const Entry*>(At + Entries), Head->Entries},
++    .Relocations = {reinterpret_cast<const Relocation*>(At + Relocations), Head->Relocations},
++    .Host = {At + Host, Head->HostSize},
++  };
++}
++
++Translations::Writer::Writer(std::span<const uint8_t> From) {
++  // To have the pieces of one start of a program next to each other, they have to stay in the order they came in.
++  fextl::set<uint32_t> Positions;
++  if (!From.empty()) {
++    const auto SlotCount = reinterpret_cast<const Header*>(From.data())->SlotCount;
++    for (const auto& Slot : std::span(reinterpret_cast<const struct Slot*>(From.data() + sizeof(Header)), SlotCount)) {
++      if (Slot.Piece == NOT_POSSIBLE) {
++        AddNotPossible(Slot.Code);
++      } else if (Slot.Piece) {
++        Positions.insert(Slot.Piece);
++      }
++    }
++  }
++  for (const auto Position : Positions) {
++    if (Read(From, Position)) {
++      Add(From.subspan(Position, reinterpret_cast<const Piece*>(&From[Position])->Size));
++    }
++  }
++}
++
++void Translations::Writer::Add(std::span<const uint8_t> Piece) {
++  const uint32_t Position = Pieces.size();
++  Pieces.insert(Pieces.end(), Piece.begin(), Piece.end());
++  Pieces.resize(AlignUp(Pieces.size(), 16));
++  // A piece can be entered at other places than the one it was made for.
++  for (const auto& Entry : Read(Pieces, Position)->Entries) {
++    Slots.try_emplace(Entry.Code, Position);
++  }
++}
++
++fextl::vector<uint8_t> Translations::Writer::Finish(uint64_t Key) const {
++  uint32_t SlotCount = 16;
++  while (SlotCount < Slots.size() * 2) {
++    SlotCount *= 2;
++  }
++  const uint32_t First = AlignUp(sizeof(Header) + SlotCount * sizeof(Slot), 16);
++
++  fextl::vector<uint8_t> File(First + Pieces.size());
++  const Header Head {.Magic = MAGIC, .Key = Key, .Size = uint32_t(File.size()), .SlotCount = SlotCount};
++  memcpy(File.data(), &Head, sizeof(Head));
++  auto* Table = reinterpret_cast<Slot*>(File.data() + sizeof(Header));
++  for (const auto& [Code, Position] : Slots) {
++    uint32_t At = FirstSlot(Code, SlotCount);
++    while (Table[At].Piece) {
++      At = (At + 1) & (SlotCount - 1);
++    }
++    Table[At] = {.Code = Code, .Piece = Position == NOT_POSSIBLE ? NOT_POSSIBLE : First + Position};
++  }
++  memcpy(File.data() + First, Pieces.data(), Pieces.size());
++  return File;
++}
++} // namespace FEXCore
++
++namespace FEXCore::Context {
++// The linker's number for this very build of FEX. Translations depend on where FEX keeps its things.
++static uint64_t BuildOfThisProgram() {
++  const auto* Headers = reinterpret_cast<const ElfW(Phdr)*>(getauxval(AT_PHDR));
++  const size_t Count = Headers ? getauxval(AT_PHNUM) : 0;
++  uintptr_t Base {};
++  for (size_t i = 0; i < Count; ++i) {
++    if (Headers[i].p_type == PT_PHDR) {
++      Base = reinterpret_cast<uintptr_t>(Headers) - Headers[i].p_vaddr;
++    }
++  }
++  for (size_t i = 0; i < Count; ++i) {
++    if (Headers[i].p_type != PT_NOTE) {
++      continue;
++    }
++    const auto Begin = Base + Headers[i].p_vaddr, End = Begin + Headers[i].p_filesz;
++    for (auto At = Begin; At + sizeof(ElfW(Nhdr)) <= End;) {
++      const auto* Note = reinterpret_cast<const ElfW(Nhdr)*>(At);
++      const auto Name = At + sizeof(*Note), Text = Name + AlignUp(Note->n_namesz, 4);
++      if (Note->n_type == NT_GNU_BUILD_ID && Note->n_namesz == 4 && memcmp(reinterpret_cast<const void*>(Name), "GNU", 4) == 0) {
++        return XXH3_64bits(reinterpret_cast<const void*>(Text), Note->n_descsz);
++      }
++      At = Text + AlignUp(Note->n_descsz, 4);
++    }
++  }
++  return 0;
++}
++
++void ContextImpl::InitTranslationKey() {
++  // An address of 32-bit code isn't always where the code's own position is needed, so those stay out.
++  const uint64_t Build = Config.Is64BitMode ? BuildOfThisProgram() : 0;
++  if (!Build) {
++    return;
++  }
++
++  const auto Features = HostFeatures.HashForCaching();
++  uint64_t ProcessFeatures {};
++  static_assert(sizeof(Features.ProcessFeaturesHash) <= sizeof(ProcessFeatures));
++  memcpy(&ProcessFeatures, &Features.ProcessFeaturesHash, sizeof(Features.ProcessFeaturesHash));
++  const uint64_t Facts[] {Build, Features.HostFeaturesHash, ProcessFeatures, uint64_t(Config.TSCScale), SupportsHardwareTSO,
++                          FEXCore::Config::HashForTranslations()};
++  TranslationKey = XXH3_64bits(Facts, sizeof(Facts));
++}
++
++uintptr_t ContextImpl::LoadTranslation(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, const HLE::TranslatedFile& From) {
++  const uint32_t Position = From.Translations.empty() ? 0 : Translations::Find(From.Translations, From.Position);
++  if (Position == Translations::NOT_POSSIBLE) {
++    return 0;
++  }
++  if (!Position) {
++    SyscallHandler->WantTranslation(Thread, GuestRIP);
++    return 0;
++  }
++  const auto View = Translations::Read(From.Translations, Position);
++  if (!View) {
++    return 0;
++  }
++
++  // Notice changes of the code from now on, and only then look whether it's still the same.
++  const uint64_t Begin = GuestRIP - From.Position; // where the program's file would begin
++  fextl::vector<uint64_t> Pages;
++  for (const auto& Extent : View->Extents) {
++    const uint64_t First = Begin + Extent.Code, End = First + Extent.Size;
++    if (First < From.Begin || End > From.End || !Extent.Size) {
++      return 0;
++    }
++    for (uint64_t Page = First & Utils::FEX_PAGE_MASK; Page < End; Page += Utils::FEX_PAGE_SIZE) {
++      if (std::find(Pages.begin(), Pages.end(), Page) == Pages.end()) {
++        Pages.push_back(Page);
++      }
++    }
++  }
++  auto NewPages = Pages;
++  Thread->LookupCache->AddCodePages(NewPages);
++  for (const auto Page : NewPages) {
++    SyscallHandler->MarkGuestExecutableRange(Thread, Page, Utils::FEX_PAGE_SIZE);
++    Thread->LookupCache->SetCodePageProtected(Page);
++  }
++  if (!std::ranges::equal(Translations::HashOfCode(Begin, View->Extents), View->Head.Hash)) {
++    return 0;
++  }
++
++  if (CheckTranslations) [[unlikely]] {
++    const auto Piece = From.Translations.subspan(Position, View->Head.Size);
++    const auto Fresh = Translate(Thread, Begin, View->Head.Code);
++    if (!std::ranges::equal(Piece, Fresh)) {
++      const auto Same = std::ranges::mismatch(Piece, Fresh).in1 - Piece.begin();
++      fextl::fmt::print(stderr,
++                        "The translation of {:#x} in the file at {:#x} isn't like a new one: {} and {} bytes, {} extents, {} entries, {} "
++                        "relocations, code of {} from {}, the first difference is at {}\n",
++                        View->Head.Code, Begin, Piece.size(), Fresh.size(), View->Extents.size(), View->Entries.size(), View->Relocations.size(),
++                        View->Host.size(), View->Host.data() - Piece.data(), Same);
++      FEX_TRAP_EXECUTION;
++    }
++  }
++
++  auto* Host = Thread->CPUBackend->LoadTranslation(*View, Begin);
++
++  uintptr_t Found {};
++  fextl::vector<std::pair<uint64_t, void*>> Entries;
++  Entries.reserve(View->Entries.size());
++  for (const auto& Entry : View->Entries) {
++    Entries.emplace_back(Begin + Entry.Code, Host + Entry.Host);
++    if (Entry.Code == From.Position) {
++      Found = reinterpret_cast<uintptr_t>(Host + Entry.Host);
++    }
++  }
++  Thread->LookupCache->AddTranslation(GuestRIP, Host, Entries, Pages);
++  return Found;
++}
++
++fextl::vector<uint8_t> ContextImpl::Translate(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint32_t Code) {
++  const uint64_t GuestRIP = Begin + Code;
++  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, Translations::MAX_INST);
++  auto Result = CompileCode(Thread, GuestRIP, Translations::MAX_INST, true);
++  fextl::vector<CPU::Relocation> Relocations;
++  if (Result.DebugData && Result.DebugData->Relocations) {
++    Relocations = *Result.DebugData->Relocations;
++  }
++  Thread->CPUBackend->ClearRelocations();
++  if (!Result.DebugData || !Result.NeedsAddGuestCodeRanges || Result.DebugData->HasFixedTarget) {
++    return {};
++  }
++
++  // Code can only point 2 GB away from itself. Anything else would be an address that was cut off.
++  const auto Relative = [Begin](uint64_t Address) -> std::optional<int64_t> {
++    const int64_t Distance = Address - Begin;
++    return std::abs(Distance) < 1LL << 32 ? std::optional {Distance} : std::nullopt;
++  };
++
++  fextl::vector<Translations::Extent> Extents;
++  Translations::Piece Head {.Code = Code};
++  for (const auto& Block : Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks) {
++    if (Block.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS || Block.ForceFullSMCDetection || Block.Entry < Begin || !Block.Size) {
++      return {};
++    }
++    const uint32_t First = Block.Entry - Begin;
++    if (!Extents.empty() && Extents.back().Code + Extents.back().Size == First) {
++      Extents.back().Size += Block.Size;
++    } else {
++      Extents.push_back({First, uint32_t(Block.Size)});
++    }
++  }
++
++  fextl::vector<Translations::Entry> Entries;
++  for (auto [Guest, Host] : Result.CompiledCode.EntryPoints) {
++    Entries.push_back({uint32_t(Guest - Begin), uint32_t(Host - Result.CompiledCode.BlockBegin)});
++  }
++
++  // What stands in these places depends on where this was made, and gets replaced anyway.
++  fextl::vector<uint8_t> Host(Result.CompiledCode.BlockBegin, Result.CompiledCode.BlockBegin + Result.CompiledCode.Size);
++  fextl::vector<Translations::Relocation> Kept;
++  for (const auto& From : Relocations) {
++    static_assert(uint32_t(CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE) < 4);
++    const uint64_t Offset = From.Header.Offset;
++    if (Offset % 4 || Offset / 4 >= 1U << 24) {
++      return {};
++    }
++    Translations::Relocation To {.Host = Offset / 4, .Type = uint64_t(From.Header.Type)};
++    switch (From.Header.Type) {
++    case CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL:
++      if (From.NamedSymbolLiteral.Symbol != CPU::RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER) {
++        return {};
++      }
++      memset(&Host[Offset], 0, 8);
++      break;
++    case CPU::RelocationTypes::RELOC_GUEST_RIP_LITERAL:
++      if (!Relative(From.GuestRIP.GuestRIP)) {
++        return {};
++      }
++      To.Code = *Relative(From.GuestRIP.GuestRIP);
++      memset(&Host[Offset], 0, 8);
++      break;
++    case CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE:
++      if (!Relative(From.GuestRIP.GuestRIP)) {
++        return {};
++      }
++      To.Code = *Relative(From.GuestRIP.GuestRIP);
++      To.Register = From.GuestRIP.RegisterIndex;
++      memset(&Host[Offset], 0, 16);
++      break;
++    default: return {};
++    }
++    Kept.push_back(To);
++  }
++  if (Entries.empty() || Extents.empty() || Host.size() % 16) {
++    return {};
++  }
++
++  Head.Extents = Extents.size();
++  Head.Entries = Entries.size();
++  Head.Relocations = Kept.size();
++  Head.HostSize = Host.size();
++  std::ranges::copy(Translations::HashOfCode(Begin, Extents), Head.Hash);
++  fextl::vector<uint8_t> Piece;
++  const auto Append = [&Piece](const void* Data, size_t Size) {
++    Piece.insert(Piece.end(), static_cast<const uint8_t*>(Data), static_cast<const uint8_t*>(Data) + Size);
++  };
++  Append(&Head, sizeof(Head));
++  Append(Extents.data(), Extents.size() * sizeof(Extents[0]));
++  Append(Entries.data(), Entries.size() * sizeof(Entries[0]));
++  Append(Kept.data(), Kept.size() * sizeof(Kept[0]));
++  Piece.resize(AlignUp(Piece.size(), 16));
++  Append(Host.data(), Host.size());
++  Head.Size = Piece.size();
++  memcpy(Piece.data(), &Head, sizeof(Head));
++  return Piece;
++}
++} // namespace FEXCore::Context
+diff --git a/FEXCore/include/FEXCore/Config/Config.h b/FEXCore/include/FEXCore/Config/Config.h
+index 76428de..c19d7d9 100644
+--- a/FEXCore/include/FEXCore/Config/Config.h
++++ b/FEXCore/include/FEXCore/Config/Config.h
+@@ -198,6 +198,8 @@ FEX_DEFAULT_VISIBILITY std::optional<fextl::string*> Get(ConfigOption Option);
+ FEX_DEFAULT_VISIBILITY void Set(ConfigOption Option, std::string_view Data);
+ FEX_DEFAULT_VISIBILITY void Erase(ConfigOption Option);
+ FEX_DEFAULT_VISIBILITY fextl::string SerializeForCache();
++// Vial: a number that changes with every setting that changes translations
++uint64_t HashForTranslations();
+ FEX_DEFAULT_VISIBILITY bool CheckConfigMatches(std::string_view Config);
+ 
+ template<typename T>
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index bb6d380..27adc89 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -138,6 +138,14 @@ public:
+ 
+   virtual void InitDiskCache() = 0;
+ 
++  // Vial: for translations that are kept, see Translations.h
++  // Has to be called before `InitCore` if this process makes them
++  FEX_DEFAULT_VISIBILITY virtual void SetMakesTranslations() = 0;
++  // They can only be used where this is the same. It's 0 if they can't be used at all. Known after `InitCore`.
++  FEX_DEFAULT_VISIBILITY virtual uint64_t GetTranslationKey() const = 0;
++  // Makes the piece for a position in a program's file which starts at `Begin` in memory. It's empty if it can't be kept.
++  FEX_DEFAULT_VISIBILITY virtual fextl::vector<uint8_t> Translate(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint32_t Code) = 0;
++
+   virtual AbstractCodeCache& GetCodeCache() = 0;
+   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;
+   virtual void FlushAndCloseCodeMap() = 0;
+diff --git a/FEXCore/include/FEXCore/Core/Translations.h b/FEXCore/include/FEXCore/Core/Translations.h
+new file mode 100644
+index 0000000..8928841
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Core/Translations.h
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// Vial: translations of a program's file that were made before the program started.
++//
++// Vial keeps one such file for a program's file. `FEX --vial-translate` makes it, outside of the containers. A piece of it is only used
++// if the program's code in memory is what the piece was made from.
++//
++//   Header
++//   Slot[Header.SlotCount]    a hash table: position in the program's file -> position of the piece in this file
++//   pieces, each of them:     Piece, Extent[], Entry[], Relocation[], padding to 16 bytes, code for ARM
++#include <FEXCore/Utils/CompilerDefs.h>
++#include <FEXCore/fextl/map.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <span>
++
++namespace FEXCore {
++struct FEX_DEFAULT_VISIBILITY Translations {
++  static constexpr uint64_t MAGIC = 0x31534e4152544c56ULL; // "VLTRANS1"
++  // How many instructions a piece can have. With more, there are fewer to load, but the files get a lot bigger: programs start 2 to 8%
++  // faster with 400, and the files have 50% more.
++  static constexpr uint32_t MAX_INST = 100;
++
++  struct Header {
++    uint64_t Magic;
++    uint64_t Key; // what else decides how the translation looks, see `Context::GetTranslationKey`
++    uint32_t Size;
++    uint32_t SlotCount; // a power of two
++  };
++
++  // Position 0 of a piece means that the slot is free. NOT_POSSIBLE means that trying again is of no use.
++  struct Slot {
++    uint32_t Code;
++    uint32_t Piece;
++  };
++  static constexpr uint32_t NOT_POSSIBLE = 1;
++
++  struct Piece {
++    uint32_t Code; // what it was made for, which is one of the entries
++    uint32_t Extents;
++    uint32_t Entries;
++    uint32_t Relocations;
++    uint32_t HostSize;
++    uint32_t Size; // of all of it
++    uint64_t Hash[2]; // of the program's code, see HashOfCode
++  };
++  // Positions of code are those in the program's file
++  struct Extent {
++    uint32_t Code;
++    uint32_t Size;
++  };
++  struct Entry {
++    uint32_t Code;
++    uint32_t Host;
++  };
++  struct Relocation {
++    int64_t Code      : 33; // relative to where the program's file would begin in memory
++    uint64_t Host     : 24; // in instructions of 4 bytes
++    uint64_t Type     : 2;
++    uint64_t Register : 5;
++  };
++  static_assert(sizeof(Relocation) == 8);
++
++  static uint32_t FirstSlot(uint32_t Code, uint32_t SlotCount) {
++    return (Code * 0x9E3779B1U >> 7) & (SlotCount - 1);
++  }
++
++  // The parts of a piece, or nothing if it doesn't fit in the file
++  struct View {
++    const Piece& Head;
++    std::span<const Extent> Extents;
++    std::span<const Entry> Entries;
++    std::span<const Relocation> Relocations;
++    std::span<const uint8_t> Host;
++  };
++
++  // `Begin` is where the program's file would begin in memory.
++  static std::array<uint64_t, 2> HashOfCode(uint64_t Begin, std::span<const Extent> Extents);
++
++  static bool IsValid(std::span<const uint8_t> File, uint64_t Key);
++  // Returns 0 if there's nothing for this position, and NOT_POSSIBLE if there can't be
++  static uint32_t Find(std::span<const uint8_t> File, uint32_t Code);
++  static std::optional<View> Read(std::span<const uint8_t> File, uint32_t Position);
++
++  // Puts a file together
++  class FEX_DEFAULT_VISIBILITY Writer {
++  public:
++    // Starts with the pieces of another file, which has to be valid or empty
++    explicit Writer(std::span<const uint8_t> From);
++
++    bool Knows(uint32_t Code) const {
++      return Slots.contains(Code);
++    }
++    size_t Size() const {
++      return Pieces.size();
++    }
++    void Add(std::span<const uint8_t> Piece);
++    void AddNotPossible(uint32_t Code) {
++      Slots.try_emplace(Code, NOT_POSSIBLE);
++    }
++    fextl::vector<uint8_t> Finish(uint64_t Key) const;
++
++  private:
++    fextl::vector<uint8_t> Pieces;
++    // Where to find a position in the program's file: NOT_POSSIBLE, or the place in `Pieces`
++    fextl::map<uint32_t, uint32_t> Slots;
++  };
++};
++} // namespace FEXCore
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index 0ba0218..ee9a8a8 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ #include <cstdint>
+ #include <optional>
++#include <span>
+ 
+ #include <FEXCore/Core/CodeCache.h>
+ #include <FEXCore/IR/IR.h>
+@@ -23,6 +24,13 @@ struct ExecutableRangeInfo {
+   bool Writable;
+ };
+ 
++// Vial: a place in a program's file that translations are kept for
++struct TranslatedFile {
++  std::span<const uint8_t> Translations; // empty if there are none yet, see Translations.h
++  uint32_t Position;                     // of the place in the program's file
++  uint64_t Begin, End;                   // of this part of the program's file in memory
++};
++
+ class SyscallHandler;
+ class SourcecodeResolver;
+ 
+@@ -39,6 +47,13 @@ public:
+   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
+   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
+ 
++  // Vial: returns nothing if the address isn't in a program's file, if the program can write to that place, or if nothing is kept for it
++  virtual std::optional<TranslatedFile> FindTranslations(Core::InternalThreadState* Thread, uint64_t Address) {
++    return std::nullopt;
++  }
++  // Notes that a translation would have been of use
++  virtual void WantTranslation(Core::InternalThreadState* Thread, uint64_t Address) {}
++
+   virtual void PreCompile() {}
+ 
+   virtual SourcecodeResolver* GetSourcecodeResolver() {
+diff --git a/Source/Tools/FEXInterpreter/CMakeLists.txt b/Source/Tools/FEXInterpreter/CMakeLists.txt
+index 9e15947..6adb730 100644
+--- a/Source/Tools/FEXInterpreter/CMakeLists.txt
++++ b/Source/Tools/FEXInterpreter/CMakeLists.txt
+@@ -8,6 +8,7 @@ endif()
+ 
+ add_executable(FEX
+   FEXInterpreter.cpp
++  MakeTranslations.cpp
+   AOT/AOTGenerator.cpp)
+ 
+ target_compile_definitions(FEX PRIVATE ${DEFINES})
+diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+index dd2c183..18341c1 100644
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -12,6 +12,7 @@ $end_info$
+ #include "Common/HostFeatures.h"
+ #include "Common/Linux/LinuxVersion.h"
+ #include "Common/Linux/SBRKAllocations.h"
++#include "MakeTranslations.h"
+ #include "PortabilityInfo.h"
+ #include "ELFCodeLoader.h"
+ #include "VDSO_Emulation.h"
+@@ -406,6 +407,11 @@ int main(int argc, char** argv, char** const envp) {
+   LogMan::Throw::InstallHandler(FEX::Logging::AssertHandler);
+   LogMan::Msg::InstallHandler(FEX::Logging::MsgHandler);
+ 
++  // Vial: the kernel starts FEX with a file when it's for a program, whatever the program's name is.
++  if (argc == 2 && !ExecutedWithFD && FEXFD == -1 && std::string_view(argv[1]) == "--vial-translate") {
++    return FEX::MakeTranslations();
++  }
++
+   auto ArgsLoader = fextl::make_unique<FEX::ArgLoader::ArgLoader>(argc, argv);
+   auto Args = ArgsLoader->Get();
+   auto ParsedArgs = ArgsLoader->GetParsedArgs();
+diff --git a/Source/Tools/FEXInterpreter/MakeTranslations.cpp b/Source/Tools/FEXInterpreter/MakeTranslations.cpp
+new file mode 100644
+index 0000000..59bd9cb
+--- /dev/null
++++ b/Source/Tools/FEXInterpreter/MakeTranslations.cpp
+@@ -0,0 +1,295 @@
++// SPDX-License-Identifier: MIT
++// Vial: makes the translations that programs start with, see MakeTranslations.h.
++#include "MakeTranslations.h"
++
++#include "Common/Config.h"
++#include "Common/HostFeatures.h"
++#include "LinuxSyscalls/SignalDelegator.h"
++#include "LinuxSyscalls/Syscalls.h"
++#include "LinuxSyscalls/Utils/Threads.h"
++#include "LinuxSyscalls/x64/Syscalls.h"
++#include "Thunks.h"
++
++#include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/Translations.h>
++#include <FEXCore/fextl/set.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <grp.h>
++#include <linux/audit.h>
++#include <linux/filter.h>
++#include <linux/seccomp.h>
++#include <span>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/time.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++namespace FEX {
++namespace {
++  using FEXCore::Translations;
++
++  constexpr int PROGRAM = 3;
++  constexpr int SO_FAR = 4;
++  // More than this isn't worth keeping for one file
++  constexpr size_t MAX_SIZE = 256 << 20;
++  // Of a CPU's time for one piece, which takes well below a millisecond
++  constexpr time_t MAX_SECONDS = 2;
++  constexpr uint32_t MAX_FAILURES = 20;
++
++  // What the process that translates has done, so that another one can go on if it doesn't survive
++  struct Progress {
++    uint32_t Next;     // position to translate
++    uint32_t Failures;
++    uint64_t Used;
++    uint8_t Pieces[];  // the size of each as 8 bytes, and then the piece
++  };
++
++  // The program can come from anybody and be made to find mistakes in FEX. So from here on, this process can use its open files, its memory
++  // and its children, and nothing else.
++  bool GiveUpRights() {
++    // Nobody else has this number, so there are no other processes that it could do something to.
++    constexpr uid_t NOBODY_ELSE = 0x7fff'f000;
++    if (geteuid() == 0 && (setgroups(0, nullptr) != 0 || setresgid(NOBODY_ELSE, NOBODY_ELSE, NOBODY_ELSE) != 0 ||
++                           setresuid(NOBODY_ELSE, NOBODY_ELSE, NOBODY_ELSE) != 0)) {
++      return false;
++    }
++    const rlimit None {};
++    setrlimit(RLIMIT_CORE, &None);
++
++    // The flags with which the C library forks
++    constexpr uint32_t FORK = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD;
++    constexpr uint32_t Allowed[] {
++      SYS_read,           SYS_write,          SYS_mmap,         SYS_munmap,      SYS_mprotect,  SYS_madvise,     SYS_mremap,
++      SYS_brk,            SYS_futex,          SYS_wait4,        SYS_exit,        SYS_exit_group, SYS_rt_sigaction, SYS_rt_sigprocmask,
++      SYS_rt_sigreturn,   SYS_sigaltstack,    SYS_setitimer,    SYS_clock_gettime, SYS_sched_yield, SYS_membarrier, SYS_set_robust_list,
++    };
++    fextl::vector<sock_filter> Filter {
++      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
++      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
++      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
++      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
++      // Names for memory, and what a child does when its parent has ended
++      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_prctl, 0, 5),
++      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[0])),
++      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_VMA, 1, 0),
++      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_PDEATHSIG, 0, 1),
++      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
++      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
++      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 4),
++      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[0])),
++      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FORK, 0, 1),
++      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
++      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
++    };
++    for (const auto Call : Allowed) {
++      Filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, Call, 0, 1));
++      Filter.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
++    }
++    Filter.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM));
++    const sock_fprog Program {.len = static_cast<unsigned short>(Filter.size()), .filter = Filter.data()};
++    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &Program) == 0;
++  }
++
++  // Somebody can write to the program's file while this translates it. The translation has to be of the same bytes that its hash is of, so
++  // it's made from pages that this process has copied before.
++  class OwnPages {
++  public:
++    OwnPages(uint64_t Begin, uint64_t Size)
++      : Begin {Begin}
++      , Pages((Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) / FEXCore::Utils::FEX_PAGE_SIZE) {}
++
++    // Returns whether these had been copied already
++    bool Copy(uint64_t First, uint64_t Size) {
++      bool Had = true;
++      for (uint64_t Page = First / FEXCore::Utils::FEX_PAGE_SIZE; Page < Pages.size() && Page * FEXCore::Utils::FEX_PAGE_SIZE < First + Size; ++Page) {
++        if (!Pages[Page]) {
++          // A write is what makes Linux copy it.
++          auto* Byte = reinterpret_cast<volatile uint8_t*>(Begin + Page * FEXCore::Utils::FEX_PAGE_SIZE);
++          *Byte = *Byte;
++          Pages[Page] = true;
++          Had = false;
++        }
++      }
++      return Had;
++    }
++
++  private:
++    uint64_t Begin;
++    fextl::vector<bool> Pages;
++  };
++
++  fextl::vector<uint8_t> ReadAll(int FD, size_t Max) {
++    fextl::vector<uint8_t> Bytes;
++    while (Bytes.size() < Max) {
++      const auto Before = Bytes.size();
++      Bytes.resize(Before + 65536);
++      const auto Got = read(FD, Bytes.data() + Before, 65536);
++      Bytes.resize(Before + std::max<ssize_t>(Got, 0));
++      if (Got <= 0) {
++        break;
++      }
++    }
++    return Bytes;
++  }
++
++  bool WriteAll(int FD, std::span<const uint8_t> Bytes) {
++    while (!Bytes.empty()) {
++      const auto Written = write(FD, Bytes.data(), Bytes.size());
++      if (Written <= 0) {
++        return false;
++      }
++      Bytes = Bytes.subspan(Written);
++    }
++    return true;
++  }
++} // namespace
++
++int MakeTranslations() {
++  // Always with FEX's own settings, because that's what almost all programs run with.
++  char* NoEnvironment[] {nullptr};
++  FEX::Config::LoadConfig({}, NoEnvironment, {});
++  FEXCore::Config::ReloadMetaLayer();
++  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
++
++  auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
++  auto HostFeatures = FEX::FetchHostFeatures(true);
++  auto CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
++  CTX->SetCPUIDHostFeatures(FEX::FetchCPUFeatures().GetCPUIDFeatureRegisters());
++  CTX->SetMakesTranslations();
++  FEX::Kernel::Init(true, CTX.get());
++
++  auto SignalDelegation = FEX::HLE::CreateSignalDelegator(CTX.get(), {}, HostFeatures.SupportsAVX(), HostFeatures.SupportsSVE256());
++  auto ThunkHandler = FEX::HLE::CreateThunkHandler();
++  auto SyscallHandler = FEX::HLE::x64::CreateHandler(CTX.get(), SignalDelegation.get(), ThunkHandler.get());
++  CTX->SetSignalDelegator(SignalDelegation.get());
++  CTX->SetSyscallHandler(SyscallHandler.get());
++  CTX->SetThunkHandler(ThunkHandler.get());
++  if (!CTX->InitCore() || !CTX->GetTranslationKey()) {
++    return 1;
++  }
++  const auto Key = CTX->GetTranslationKey();
++
++  auto Thread = SyscallHandler->TM.CreateThread();
++  SyscallHandler->TM.TrackThread(Thread);
++  SignalDelegation->RegisterTLSState(Thread);
++  ThunkHandler->RegisterTLSState(Thread);
++
++  struct stat Program {};
++  if (fstat(PROGRAM, &Program) != 0) {
++    return 1;
++  }
++  if (Program.st_size == 0) {
++    // That's how to ask for the key.
++    _exit(WriteAll(STDOUT_FILENO, Translations::Writer {{}}.Finish(Key)) ? 0 : 1);
++  }
++  const uint64_t Size = std::min<uint64_t>(Program.st_size, UINT32_MAX);
++  auto* Memory = mmap(nullptr, Size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_NORESERVE, PROGRAM, 0);
++  auto* Shared = static_cast<Progress*>(mmap(nullptr, MAX_SIZE + (16 << 20), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
++  if (Memory == MAP_FAILED || Shared == MAP_FAILED) {
++    return 1;
++  }
++  const auto Begin = reinterpret_cast<uint64_t>(Memory);
++  // It never runs here, but FEX only translates what could.
++  SyscallHandler->AddVirtualPage(Thread->Thread, Begin, Size, PROT_READ | PROT_EXEC);
++
++  if (!GiveUpRights()) {
++    return 1;
++  }
++
++  auto SoFar = ReadAll(SO_FAR, MAX_SIZE);
++  if (!Translations::IsValid(SoFar, Key)) {
++    SoFar.clear();
++  }
++  const auto Input = ReadAll(STDIN_FILENO, 64 << 20);
++  const std::span Wanted {reinterpret_cast<const uint32_t*>(Input.data()), Input.size() / sizeof(uint32_t)};
++
++  Translations::Writer Writer {SoFar};
++  OwnPages Own {Begin, Size};
++  uint64_t Seen {};
++  const auto Collect = [&] {
++    while (Seen < Shared->Used) {
++      uint64_t PieceSize;
++      memcpy(&PieceSize, Shared->Pieces + Seen, sizeof(PieceSize));
++      Writer.Add({Shared->Pieces + Seen + sizeof(PieceSize), PieceSize});
++      Seen += sizeof(PieceSize) + PieceSize;
++    }
++  };
++
++  const auto Translate = [&](uint32_t Position) {
++    for (int Try = 0; Try < 10; ++Try) {
++      auto Piece = CTX->Translate(Thread->Thread, Begin, Position);
++      bool Had = true;
++      if (!Piece.empty()) {
++        for (const auto& Extent : Translations::Read(Piece, 0)->Extents) {
++          Had &= Own.Copy(Extent.Code, Extent.Size);
++        }
++      }
++      if (Had) {
++        return Piece;
++      }
++    }
++    return fextl::vector<uint8_t> {};
++  };
++
++  while (Shared->Next < Wanted.size() && Shared->Failures < MAX_FAILURES) {
++    const auto Child = fork();
++    if (Child == -1) {
++      return 1;
++    }
++    if (Child == 0) {
++      prctl(PR_SET_PDEATHSIG, SIGKILL);
++      for (; Shared->Next < Wanted.size() && Writer.Size() < MAX_SIZE; ++Shared->Next) {
++        const auto Position = Wanted[Shared->Next];
++        if (Position >= Size || Writer.Knows(Position)) {
++          continue;
++        }
++        const itimerval Limit {.it_interval = {}, .it_value = {.tv_sec = MAX_SECONDS, .tv_usec = 0}};
++        setitimer(ITIMER_PROF, &Limit, nullptr);
++        // Most need nothing but these two.
++        Own.Copy(Position, FEXCore::Utils::FEX_PAGE_SIZE);
++        const auto Piece = Translate(Position);
++        if (Piece.empty()) {
++          Writer.AddNotPossible(Position);
++          continue;
++        }
++        Writer.Add(Piece);
++        const uint64_t PieceSize = Piece.size();
++        memcpy(Shared->Pieces + Shared->Used, &PieceSize, sizeof(PieceSize));
++        memcpy(Shared->Pieces + Shared->Used + sizeof(PieceSize), Piece.data(), PieceSize);
++        Shared->Used += sizeof(PieceSize) + PieceSize;
++      }
++      Shared->Next = Wanted.size();
++      _exit(0);
++    }
++
++    int Status {};
++    while (waitpid(Child, &Status, 0) == -1 && errno == EINTR) {}
++    Collect();
++    if (Shared->Next < Wanted.size()) {
++      // This one brought it down.
++      Writer.AddNotPossible(Wanted[Shared->Next]);
++      ++Shared->Next;
++      ++Shared->Failures;
++    }
++  }
++
++  // Those that nothing came of
++  for (const auto Position : Wanted) {
++    if (Position < Size && !Writer.Knows(Position)) {
++      Writer.AddNotPossible(Position);
++    }
++  }
++  const auto File = Writer.Finish(Key);
++  // Without the usual end, which there is nothing left to do for.
++  _exit(WriteAll(STDOUT_FILENO, File) ? 0 : 1);
++}
++} // namespace FEX
+diff --git a/Source/Tools/FEXInterpreter/MakeTranslations.h b/Source/Tools/FEXInterpreter/MakeTranslations.h
+new file mode 100644
+index 0000000..7759022
+--- /dev/null
++++ b/Source/Tools/FEXInterpreter/MakeTranslations.h
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++namespace FEXCore::Context {
++class Context;
++}
++
++namespace FEX::Kernel {
++void Init(bool Is64Bit, FEXCore::Context::Context* CTX);
++}
++
++namespace FEX {
++// Vial: what `FEX --vial-translate` does, outside of any container. It makes translations for a program's file, see
++// FEXCore/Core/Translations.h. The programs don't run, but their code can still be made to confuse FEX. So this gives up
++// everything that it could do harm with before it looks at any of it.
++//   input    the positions in the program's file to add, as 32-bit numbers
++//   output   the new file of translations
++//   file 3   the program's file
++//   file 4   the translations so far, which can be empty or of another build of FEX
++int MakeTranslations();
++} // namespace FEX
+diff --git a/Source/Tools/LinuxEmulation/CMakeLists.txt b/Source/Tools/LinuxEmulation/CMakeLists.txt
+index 715a8f1..e018990 100644
+--- a/Source/Tools/LinuxEmulation/CMakeLists.txt
++++ b/Source/Tools/LinuxEmulation/CMakeLists.txt
+@@ -19,6 +19,7 @@ add_library(LinuxEmulation STATIC
+   LinuxSyscalls/SyscallsSMCTracking.cpp
+   LinuxSyscalls/SyscallsVMATracking.cpp
+   LinuxSyscalls/ThreadManager.cpp
++  LinuxSyscalls/Translations.cpp
+   LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+   LinuxSyscalls/Utils/Threads.cpp
+   LinuxSyscalls/x32/Syscalls.cpp
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index 895a78e..8dbeabe 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -210,6 +210,7 @@ static bool IsPathOfSelf(const char* pathname) {
+ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname, char* const* argv, char* const* envp, ExecveAtArgs Args) {
+   auto SyscallHandler = FEX::HLE::_SyscallHandler;
+   Frame->Thread->CTX->FlushAndCloseCodeMap();
++  SyscallHandler->Translations.SendWanted();
+ 
+   fextl::string Filename {};
+ 
+@@ -1010,6 +1011,7 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
+ 
+     VMATracking.Mutex.StealAndDropActiveLocks();
+     CodeCachePatchingMutex.StealAndDropActiveLocks();
++    Translations.ForgetWanted();
+   } else {
+     VMATracking.Mutex.unlock();
+     CodeCachePatchingMutex.unlock();
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index 4e2be74..ab8188f 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -12,6 +12,7 @@ $end_info$
+ #include "Common/VolatileMetadata.h"
+ #include "LinuxSyscalls/FileManagement.h"
+ #include "LinuxSyscalls/LinuxAllocator.h"
++#include "LinuxSyscalls/Translations.h"
+ #include "LinuxSyscalls/ThreadManager.h"
+ #include "LinuxSyscalls/Seccomp/SeccompEmulator.h"
+ #include "LinuxSyscalls/SyscallsVMATracking.h"
+@@ -301,6 +302,12 @@ public:
+ 
+   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override;
+ 
++  std::optional<FEXCore::HLE::TranslatedFile> FindTranslations(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override;
++  void WantTranslation(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
++    Translations.Want(Address);
++  }
++  FEX::HLE::Translations Translations;
++
+   ///// FORK tracking /////
+   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread);
+   void UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+index 3777322..88a4d51 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+@@ -607,6 +607,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
+ 
+   REGISTER_SYSCALL_IMPL(exit_group, [](FEXCore::Core::CpuStateFrame* Frame, int status) -> uint64_t {
+     Frame->Thread->CTX->FlushAndCloseCodeMap();
++    FEX::HLE::_SyscallHandler->Translations.SendWanted();
+ 
+     // Save telemetry if we're exiting.
+     FEX::HLE::_SyscallHandler->GetSignalDelegator()->SaveTelemetry();
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 558bfa6..3659b71 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -318,6 +318,26 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
+   return {Entry->first, Entry->second.Length, Entry->second.Prot.Writable};
+ }
+ 
++std::optional<FEXCore::HLE::TranslatedFile> SyscallHandler::FindTranslations(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
++  auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
++
++  const auto Found = VMATracking.FindVMAEntry(Address);
++  if (Found == VMATracking.VMAs.end()) {
++    return std::nullopt;
++  }
++  const auto& Entry = Found->second;
++  const uint64_t Position = Address - Entry.Base + Entry.Offset;
++  if (!Entry.Resource || !Entry.Resource->Translations || !Entry.Prot.Executable || Entry.Prot.Writable || Position > UINT32_MAX) {
++    return std::nullopt;
++  }
++  return FEXCore::HLE::TranslatedFile {
++    .Translations = *Entry.Resource->Translations,
++    .Position = static_cast<uint32_t>(Position),
++    .Begin = Entry.Base,
++    .End = Entry.Base + Entry.Length,
++  };
++}
++
+ struct ReadELFHeadersResult {
+   fextl::vector<Elf64_Phdr> ProgramHeaders;
+   fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations;
+@@ -845,6 +865,10 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
+     Resource->Iterator = Iter;
+   }
+ 
++  if (Resource && !(flags & MAP_ANONYMOUS) && ProtMapping.Executable && !Resource->Translations) {
++    Resource->Translations = Translations.Open(Resource->Iterator->first, fd, CTX->GetTranslationKey());
++  }
++
+   VMATracking.TrackVMARange(CTX, Resource, addr, offset, Size, VMATracking::VMAFlags::fromFlags(flags), VMATracking::VMAProt::fromProt(prot));
+ 
+   // Load code cache if present.
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.h
+index 8998fdb..12188ba 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.h
+@@ -2,6 +2,8 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <optional>
++#include <span>
+ #include <tuple>
+ 
+ #include "FEXCore/Core/CodeCache.h"
+@@ -62,6 +64,9 @@ struct MappedResource {
+   uint64_t Length; // 0 if not fixed size
+   ContainerType::iterator Iterator;
+ 
++  // Vial: see Translations.h
++  std::optional<std::span<const uint8_t>> Translations;
++
+   bool RequiresDelayedCacheLoad = false;
+   fextl::vector<Elf64_Phdr> ProgramHeaders;
+ };
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Translations.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Translations.cpp
+new file mode 100644
+index 0000000..a07703c
+--- /dev/null
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Translations.cpp
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: MIT
++// Vial: finds translations that were made before the program started, see Translations.h.
++#include "LinuxSyscalls/Translations.h"
++
++#include <FEXCore/Core/Translations.h>
++#include <FEXCore/Utils/Allocator.h>
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace FEX::HLE {
++// These calls are Vial's own, see guest/kernel/patches/translations-of-programs.patch.
++constexpr int PR_VIAL_TRANSLATIONS = 0x5641'4c54;
++constexpr unsigned long TRANSLATIONS_OPEN = 1;
++constexpr unsigned long TRANSLATIONS_WANT = 2;
++
++std::optional<std::span<const uint8_t>> Translations::Open(const VMATracking::MRID& ID, int FD, uint64_t Key) {
++  if (!Key) {
++    return std::nullopt;
++  }
++  if (const auto Known = Files.find(ID); Known != Files.end()) {
++    return Known->second;
++  }
++
++  auto& File = Files[ID];
++  const int Kept = prctl(PR_VIAL_TRANSLATIONS, TRANSLATIONS_OPEN, FD, 0, 0);
++  if (Kept < 0) {
++    if (errno == ENOENT) {
++      File.emplace();
++    }
++    return File;
++  }
++  File.emplace();
++
++  struct stat Stat {};
++  if (fstat(Kept, &Stat) == 0 && Stat.st_size > 0) {
++    const auto Size = static_cast<size_t>(Stat.st_size);
++    auto* Memory = FEXCore::Allocator::mmap(nullptr, Size, PROT_READ, MAP_PRIVATE, Kept, 0);
++    if (Memory != MAP_FAILED) {
++      const std::span Bytes {static_cast<const uint8_t*>(Memory), Size};
++      if (FEXCore::Translations::IsValid(Bytes, Key)) {
++        File = Bytes;
++      } else {
++        FEXCore::Allocator::munmap(Memory, Size);
++      }
++    }
++  }
++  close(Kept);
++  return File;
++}
++
++void Translations::Want(uint64_t Address) {
++  if (WantedLock.test_and_set(std::memory_order_acquire)) {
++    return;
++  }
++  Wanted[WantedCount++] = Address;
++  if (WantedCount == std::size(Wanted)) {
++    SendLocked();
++  }
++  WantedLock.clear(std::memory_order_release);
++}
++
++void Translations::SendWanted() {
++  if (WantedLock.test_and_set(std::memory_order_acquire)) {
++    return;
++  }
++  SendLocked();
++  WantedLock.clear(std::memory_order_release);
++}
++
++void Translations::SendLocked() {
++  if (WantedCount) {
++    prctl(PR_VIAL_TRANSLATIONS, TRANSLATIONS_WANT, Wanted, WantedCount, 0);
++  }
++  WantedCount = 0;
++}
++
++void Translations::ForgetWanted() {
++  WantedCount = 0;
++  WantedLock.clear(std::memory_order_release);
++}
++} // namespace FEX::HLE
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Translations.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Translations.h
+new file mode 100644
+index 0000000..d2da2a6
+--- /dev/null
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Translations.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// Vial: translations of programs' files that were made before the program started, see FEXCore/Core/Translations.h.
++#include "LinuxSyscalls/SyscallsVMATracking.h"
++
++#include <FEXCore/fextl/map.h>
++
++#include <atomic>
++#include <optional>
++#include <span>
++
++namespace FEX::HLE {
++class Translations final {
++public:
++  // What there is for a file that was just mapped, which can be empty. Nothing at all if Vial doesn't keep any for it.
++  // Has to be called with the lock of `VMATracking`.
++  std::optional<std::span<const uint8_t>> Open(const VMATracking::MRID& ID, int FD, uint64_t Key);
++
++  // Notes that there was no translation for an address. It may get lost, for example if two threads do this at once.
++  void Want(uint64_t Address);
++  // Tells Vial about all of them. Has to be called before the memory is given up.
++  void SendWanted();
++  // What the parent process wants is not the child's to send.
++  void ForgetWanted();
++
++private:
++  void SendLocked();
++
++  // Files are never unmapped, because other threads can be reading them.
++  fextl::map<VMATracking::MRID, std::optional<std::span<const uint8_t>>> Files;
++
++  std::atomic_flag WantedLock {};
++  uint32_t WantedCount {};
++  uint64_t Wanted[128];
++};
++} // namespace FEX::HLE
