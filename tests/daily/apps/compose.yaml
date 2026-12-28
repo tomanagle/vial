@@ -1,0 +1,70 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: example
+      MYSQL_DATABASE: wordpress
+      MYSQL_USER: wordpress
+      MYSQL_PASSWORD: local
+    volumes: [mysql-data:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -uwordpress -plocal -h127.0.0.1 -e 'SELECT 1'"]
+      interval: 2s
+      retries: 60
+  wordpress:
+    image: wordpress:6-apache
+    environment:
+      WORDPRESS_DB_HOST: mysql
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: local
+    depends_on:
+      mysql: {condition: service_healthy}
+    ports: ["127.0.0.1::80"]
+  search:
+    image: elasticsearch:8.17.3
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports: ["127.0.0.1::9200"]
+  minio:
+    build: {context: ., dockerfile: Dockerfile.minio}
+    command: server /data
+    ports: ["127.0.0.1::9000"]
+  n8n:
+    image: n8nio/n8n:2
+    environment:
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+    ports: ["127.0.0.1::5678"]
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --appendfsync always
+    volumes: [redis-data:/data]
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: local
+    volumes: [pg-data:/var/lib/postgresql/data]
+  next:
+    image: node:22-alpine
+    working_dir: /app
+    volumes: ["./app:/app", "modules:/app/node_modules", "cache:/app/.next"]
+    command: sh -ec 'npm install --no-audit --no-fund next@16 react@19 react-dom@19 pg@8 redis@5 && ./node_modules/.bin/next dev --webpack --hostname 0.0.0.0'
+    environment:
+      NEXT_TELEMETRY_DISABLED: "1"
+    depends_on: [postgres, redis]
+    ports: ["127.0.0.1::3000"]
+  worker:
+    image: python:3.12-slim
+    working_dir: /app
+    volumes: ["./worker:/app:ro"]
+    command: sh -ec 'pip install -q django==5.2.19 "celery[redis]>=5.5,<6" && celery -A tasks worker -c 1'
+    depends_on: [redis]
+volumes:
+  mysql-data:
+  pg-data:
+  redis-data:
+  modules:
+  cache:

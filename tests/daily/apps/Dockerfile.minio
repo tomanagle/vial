@@ -1,0 +1,5 @@
+FROM golang:1.25 AS build
+RUN go install github.com/minio/minio@v0.0.0-20260212201848-7aac2a2c5b7c
+FROM debian:bookworm-slim
+COPY --from=build /go/bin/minio /usr/bin/minio
+ENTRYPOINT ["minio"]
