@@ -42,7 +42,8 @@ setup: ## Install the Linux linker
 
 check: ## Typecheck and lint
 	$(BLOOD) check
-	$(BLOOD) lint
+	python3 -B tools/check_lint.py $(BLOOD)
+	bash tests/memory_disk_test.sh
 
 test: ## Run the unit tests
 	$(BLOOD) test
