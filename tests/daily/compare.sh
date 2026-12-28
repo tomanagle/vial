@@ -18,6 +18,12 @@ compare() {
   diff -u "$lab/want" "$lab/got"
   echo "ok: $*"
 }
+# A containerd-backed engine can include separate SBOM and provenance
+# manifests alongside the selected platform.
+ref image inspect "$image" >/dev/null 2>&1 || ref pull "$image"
+ref image save --platform linux/arm64 -o "$lab/reference.tar" "$image"
+d load -i "$lab/reference.tar"
+d run --rm --pull never "$image" true
 compare --group-add audio --group-add 703 --user nobody:nogroup "$image" sh -c 'id -G | tr " " "\n" | sort -n'
 compare --user nobody "$image" sh -c 'id -u; id -g; echo "$HOME"'
 compare -e VIAL_CHECK=ok -w /work "$image" sh -c 'echo "$VIAL_CHECK $PWD"'

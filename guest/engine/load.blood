@@ -212,11 +212,23 @@ priv fn Loader.show_progress(mut l: Loader) needs { linux.Sys, std.sys.Clock } f
     l.out.say("{\"status\":\"Loading layer\",\"progressDetail\":{\"current\":${l.done},\"total\":${l.size}},\"id\":${std.json.encode(name[0..std.num.min(12u64, std.text.find_byte_from(name, 0) { c => c == '/' || c >= 128 } ?? name.len())])}}")?
 }
 
+// Docker's single-platform exports can put detached SBOM and provenance
+// manifests next to runnable images. Their JSON blobs are not rootfs layers.
+priv fn detached_attestation(d: oci.Descriptor) -> bool needs { std.sys.Fs } {
+    let bytes = read_document(d.digest) ?? return false
+    let parts = oci.read_json<oci.Manifest>(bytes.view_of()) ?? return false
+    for l in parts.layers {
+        if l.media_type != "application/vnd.in-toto+json" { return false }
+    }
+    !parts.layers.is_empty()
+}
+
 /// Reads the list that all kinds of tools make.
 priv fn Loader.read_index(mut l: Loader) needs { linux.Sys, std.sys.Fs, std.sys.Stdio } fails { Problem } {
     let index = oci.read_json<oci.Index>(l.index.view_of()) ?? fail problem(500, "$INDEX_FILE in the archive isn't valid")
     for d in index.manifests {
         if !oci.is_digest(d.digest) { fail problem(500, "$INDEX_FILE in the archive isn't valid") }
+        if detached_attestation(d) { continue }
         let image = compose_image(d.digest)?
         // Its config says what's in the layers, and so do the layers.
         for v in image.versions() {
@@ -227,6 +239,7 @@ priv fn Loader.read_index(mut l: Loader) needs { linux.Sys, std.sys.Fs, std.sys.
         }
         l.keep(image, d.annotations.get(FULL_NAME) ?? d.annotations.get(REF_NAME) ?? "")
     }
+    if l.images.is_empty() { fail problem(400, "no runnable images in the archive") }
 }
 
 /// Reads the list that only Docker makes.
