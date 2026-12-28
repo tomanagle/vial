@@ -1,0 +1,49 @@
+namespace engine
+
+// Run the real journal protocol against an isolated in-memory filesystem.
+// Each operation can fail independently, including the second rename.
+layer Interrupted(stop: str): Journal needs { std.sys.Fs } {
+    fn store(path: str, text: str) fails { std.os.Errno } {
+        if stop == path { fail std.os.Errno { code: linux.EIO } }
+        std.sys.write_text(path, text) ?? fail std.os.Errno { code: linux.EIO }
+    }
+    fn install(staged: str, path: str) fails { std.os.Errno } {
+        if stop == path { fail std.os.Errno { code: linux.EIO } }
+        std.sys.Fs.rename(staged, path) ?? fail std.os.Errno { code: linux.EIO }
+    }
+    fn flush() fails { std.os.Errno } {
+        if stop == "flush" { fail std.os.Errno { code: linux.EIO } }
+    }
+    fn clear() fails { std.os.Errno } {
+        if stop == "clear" { fail std.os.Errno { code: linux.EIO } }
+        std.sys.Fs.remove(NAME_JOURNAL) ?? fail std.os.Errno { code: linux.EIO }
+    }
+}
+
+test "journal replay after each failed stage retains exactly one tag owner" {
+    let old = Image { id: oci.digest_of(b"one"), names: ["tag"], ..std.Default.default() }
+    let new = Image { id: oci.digest_of(b"two"), ..std.Default.default() }
+    let target = new.clone()
+    target.names.push("tag")
+    let changes = plan_names([old.clone(), new.clone()], 1, target)
+    for cut in ["$IMAGES/.${hex_of(old.id)}.ready", "$IMAGES/.${hex_of(new.id)}.ready", NAME_JOURNAL, old.path(), new.path(), "flush", "clear"] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all(IMAGES)?
+            std.sys.write_text(old.path(), std.json.encode(old))?
+            std.sys.write_text(new.path(), std.json.encode(new))?
+            provide { Interrupted(cut) } {
+                assert (try stage_names(changes)) is .Err(_)
+            }
+            let committed = cut == old.path() || cut == new.path() || cut == "flush" || cut == "clear"
+            assert journal_pending() == committed
+            provide { Interrupted("") } {
+                replay_names()?
+                replay_names()?
+            }
+            let a = oci.read_json<Image>(std.sys.Fs.read(old.path())?)?
+            let b = oci.read_json<Image>(std.sys.Fs.read(new.path())?)?
+            assert !journal_pending()
+            assert a.names.contains("tag") == !committed && b.names.contains("tag") == committed
+        }
+    }
+}

@@ -1,6 +1,7 @@
 Package {
     name: "engine"
     entry: "engine.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
     deps: [
         Dep { name: "buildkit" }
         Dep { name: "http1" }

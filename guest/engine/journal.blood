@@ -10,20 +10,42 @@ struct PreparedImage { id: str, digest: str }
 
 fn journal_pending() -> bool needs { std.sys.Fs } { std.sys.Fs.exists(NAME_JOURNAL) ?? true }
 
+service Journal {
+    fn store(path: str, text: str) fails { std.os.Errno }
+    fn install(staged: str, path: str) fails { std.os.Errno }
+    fn flush() fails { std.os.Errno }
+    fn clear() fails { std.os.Errno }
+}
+
+layer Journal.Disk: Journal needs { linux.Sys } {
+    fn store(path: str, text: str) fails { std.os.Errno } { save(path, text)? }
+    fn install(staged: str, path: str) fails { std.os.Errno } { linux.rename(staged, path)? }
+    fn flush() fails { std.os.Errno } { flush_directory(IMAGES)? }
+    fn clear() fails { std.os.Errno } { erase_record(NAME_JOURNAL)? }
+}
+
 fn commit_names(changes: Vec<ImageChange>) needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    provide { Journal.Disk } { stage_names(changes)? }
+}
+
+fn stage_names(changes: Vec<ImageChange>) needs { Journal, std.sys.Fs } fails { std.os.Errno } {
     if journal_pending() { fail std.os.Errno { code: linux.EBUSY } }
     let entries: Vec<PreparedImage> = []
     for change in changes {
         let raw = std.json.encode(change.image)
         let entry = PreparedImage { id: change.image.id.clone(), digest: oci.digest_of(std.bytes.of_str(raw).view_of()) }
-        save(entry.staged(), raw)?
+        Journal.store(entry.staged(), raw)?
         entries.push(entry)
     }
-    save(NAME_JOURNAL, std.json.encode(entries))?
+    Journal.store(NAME_JOURNAL, std.json.encode(entries))?
     finish_names(entries)?
 }
 
 fn recover_names() needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    provide { Journal.Disk } { replay_names()? }
+}
+
+fn replay_names() needs { Journal, std.sys.Fs } fails { std.os.Errno } {
     if !journal_pending() { return }
     let raw = std.sys.Fs.read(NAME_JOURNAL) ?? fail std.os.Errno { code: linux.EIO }
     let entries = oci.read_json<Vec<PreparedImage>>(raw) ?? fail std.os.Errno { code: linux.EIO }
@@ -32,7 +54,7 @@ fn recover_names() needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
 
 priv fn PreparedImage.staged(p: PreparedImage) -> str { "$IMAGES/.${hex_of(p.id)}.ready" }
 
-priv fn finish_names(entries: Vec<PreparedImage>) needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+priv fn finish_names(entries: Vec<PreparedImage>) needs { Journal, std.sys.Fs } fails { std.os.Errno } {
     if entries.is_empty() { fail std.os.Errno { code: linux.EIO } }
     for entry in entries {
         if !oci.is_digest(entry.id) { fail std.os.Errno { code: linux.EIO } }
@@ -41,8 +63,8 @@ priv fn finish_names(entries: Vec<PreparedImage>) needs { linux.Sys, std.sys.Fs 
         let ready = std.sys.Fs.exists(staged) ?? fail std.os.Errno { code: linux.EIO }
         let bytes = std.sys.Fs.read(if ready { staged.clone() } else { path.clone() }) ?? fail std.os.Errno { code: linux.EIO }
         if oci.digest_of(bytes) != entry.digest { fail std.os.Errno { code: linux.EIO } }
-        if ready { linux.rename(staged, path)? }
+        if ready { Journal.install(staged, path)? }
     }
-    flush_directory(IMAGES)?
-    erase_record(NAME_JOURNAL)?
+    Journal.flush()?
+    Journal.clear()?
 }
