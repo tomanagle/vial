@@ -50,8 +50,13 @@ fn what_happened(e: Event, now: Option<Seen>, seen: Option<Seen>, elsewhere: boo
     } else {
         NEWS_DELETED
     }
-    // Another file took its place, which has an event of its own.
-    if there.file != e.file { return 0 }
+    // Git unlinks and recreates a path in one FSEvents batch. The old
+    // inode's event may be the only one we get. Report its replacement
+    // before caching the new identity, then suppress duplicate events.
+    if there.file != e.file {
+        if seen is .Some(old) && old == there { return 0 }
+        return NEWS_CREATED | if e.flags & (EVENT_FOLDER | EVENT_SYMLINK) == 0 { NEWS_CONTENT } else { 0 }
+    }
     // What's in a folder has events of its own, too, and a link never changes.
     let content = if e.flags & (EVENT_FOLDER | EVENT_SYMLINK) != 0 { 0 } else { NEWS_CONTENT }
     if seen is .Some(old) && old.file == e.file {

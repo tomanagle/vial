@@ -41,8 +41,10 @@ test "moved and deleted files" {
     assert told(0x200, .None, .Some(now), false) == NEWS_DELETED | NEWS_GONE
     // It still has another name.
     assert told(0x200 | EVENT_LINK, .None, .Some(now), true) == NEWS_DELETED
-    // There's another file by now, which has its own event.
-    assert told(EVENT_RENAMED | EVENT_CREATED, .Some(state(8, 1, 105, 105)), .Some(now), false) == 0
+    // A replacement can be coalesced into the event about the old name.
+    let next = state(8, 1, 105, 105)
+    assert told(0x200, .Some(next), .Some(now), false) == NEWS_CREATED | NEWS_CONTENT
+    assert told(EVENT_RENAMED | EVENT_CREATED, .Some(next), .Some(next), false) == 0
 }
 
 test "both halves of a move have the same number" {
