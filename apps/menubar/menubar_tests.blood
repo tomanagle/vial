@@ -1,0 +1,36 @@
+namespace menubar
+
+priv fn project(name: str, composed: bool, state: str, up: u64, down: u64) -> client.ProjectView {
+    let containers: Vec<client.ContainerView> = []
+    for n in 0..up + down {
+        let c: client.ContainerView = std.Default.default()
+        c.state = if n < up { "running" } else { "exited" }
+        containers.push(move c)
+    }
+    client.ProjectView { key: "key-$name", composed, facts: client.ProjectFacts { name: name.clone(), state: state.clone(), sleeps_after: 0, idle: 0, needed: "" }, containers }
+}
+
+priv fn lines(menu: Vec<(apple.Entry, Act)>) -> str {
+    let out = ""
+    for (e, _) in menu { out.push(if e.title.is_empty() { "-\n" } else { "${e.title}|${e.note}${if e.enabled { "" } else { "|off" }}\n" }) }
+    out
+}
+
+test "the menu while Vial runs" {
+    let all = client.Overview { time: 1, cpus: 8, projects: [project("alone", false, "running", 1, 0), project("old", true, "stopped", 0, 2), project("blog", true, "asleep", 2, 1), project("shop", true, "running", 2, 1)] }
+    let menu = menu_of(.Some((all, apple.Cost { memory: 412 * 1048576, worked: 0 })), true)
+    assert lines(menu) == "3 running, 2 asleep|412 MB|off\n-\nold|stopped|off\nblog|asleep\nshop|running\nalone|running\n-\nOpen Vial|\nOpen in terminal|\n"
+    assert menu[2].1 is .Nothing
+    assert menu[3].1 is .Rest { key, name, verb } && key == "key-blog" && name == "blog" && verb == "wake"
+    assert menu[4].1 is .Rest { key, verb, .. } && key == "key-shop" && verb == "sleep"
+    assert menu[7].1 is .OpenApp && menu[8].1 is .OpenTerminal
+}
+
+test "the menu without containers, and without Vial" {
+    let none = client.Overview { time: 1, cpus: 8, projects: [] }
+    assert lines(menu_of(.Some((none, std.Default.default())), true)) == "0 running, 0 asleep|0 KB|off\n-\nOpen Vial|\nOpen in terminal|\n"
+    let off = menu_of(.None, false)
+    assert lines(off) == "${client.NOT_RUNNING}||off\nStart Vial|\n-\nOpen Vial|\nOpen in terminal||off\n" && off[1].1 is .Start
+    // It runs, but it's too busy to answer. Starting it wouldn't help.
+    assert lines(menu_of(.None, true)) == "${client.NO_ANSWER}||off\n-\nOpen Vial|\nOpen in terminal|\n"
+}

@@ -1,0 +1,494 @@
+namespace desktop
+
+// What the window looks like. `docs/ui.html` has the drawing that this follows.
+
+/// The part at the top that belongs to macOS: someone who presses there moves the window.
+const BAR: f32 = 34.0
+const ROW: f32 = 27.0
+/// Between two projects.
+const APART: f32 = 12.0
+/// A row of a table, and of its head.
+const TALL: f32 = 34.0
+
+/// Where typing goes, for `Cmds.focus`.
+fn pane_id() -> ui.Id { ui.key("window").child("right").child("containers").child("detail").child("pane") }
+
+fn draw(d: Desk, mut v: ui.View<Msg>) {
+    let l = d.look
+    let back = v.style(ui.Style { bg: .Some(l.background), ..ui.Style.plain() })
+    v.row("window", ui.Box { style: back, ..ui.Box.fill() }) { mut v =>
+        draw_side(d, mut v)
+        v.stack("right", ui.Box.fill()) { mut v =>
+            if d.board.trouble == client.NOT_RUNNING || d.board.seen.time == 0 {
+                draw_absent(d, mut v)
+            } else {
+                match d.board.page {
+                    .Containers => v.row("containers", ui.Box.fill()) { mut v =>
+                        draw_list(d, mut v)
+                        draw_detail(d, mut v)
+                    }
+                    .Images => draw_things(d, mut v, d.board.images, "Image")
+                    .Volumes => draw_things(d, mut v, d.board.volumes, "Volume")
+                    .Machines => draw_machines(d, mut v)
+                }
+            }
+            draw_said(d, mut v)
+        }
+    }
+    for (n, page) in [(1u32, client.Page.Containers), (2, client.Page.Images), (3, client.Page.Volumes), (4, client.Page.Machines)] {
+        v.key(.Char { ch: '0' + n }, ui.Mods { cmd: true }, .Page { page })
+    }
+    v.key(.Up, ui.Mods {}, .Move { by: -1 })
+    v.key(.Down, ui.Mods {}, .Move { by: 1 })
+    v.key(.Home, ui.Mods {}, .Move { by: -1000000 })
+    v.key(.End, ui.Mods {}, .Move { by: 1000000 })
+    v.key(.Left, ui.Mods {}, .Turn { right: false })
+    v.key(.Right, ui.Mods {}, .Turn { right: true })
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
+    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
+}
+
+priv fn draw_side(d: Desk, mut v: ui.View<Msg>) {
+    let l = d.look
+    let back = v.style(ui.Style { bg: .Some(l.side), ..ui.Style.plain() })
+    v.col("side", ui.Box { style: back, w: .Fixed { pt: SIDE }, h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, top: 46.0, right: 8.0, bottom: 14.0 } }) { mut v =>
+        for (page, name) in [(client.Page.Containers, "Containers"), (client.Page.Images, "Images"), (client.Page.Volumes, "Volumes"), (client.Page.Machines, "Machines")] {
+            let on = d.board.page == page
+            let look = v.style(ui.Style {
+                pad: ui.Insets.xy(8.0, 5.0), radius: 6.0, bg: .Some(if on { l.border } else { l.side }), hover_bg: .Some(if on { l.border } else { ui.Color.mix_srgb(l.side, l.border, 0.5) })
+                color: .Some(l.text), font: if on { strong() } else { plain() }, text_align: .Some(.Left), ..ui.Style.plain()
+            })
+            v.button_box(name, name, .Fill, .Fixed { pt: ROW }, look, .Page { page })
+            v.describe(if on { ui.SELECTED } else { 0 }, "")
+        }
+        v.spacer("room", .Fill, .Fill)
+        if d.board.trouble.is_empty() && d.board.seen.time > 0 {
+            let quiet = ink(mut v, l.muted, plain())
+            v.col("cost", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.text("cpu", "CPU ${d.board.cost_busy / 10}%", quiet)
+                v.text("memory", "Memory ${client.memory_words(d.board.cost.memory)}", quiet)
+            }
+        }
+    }
+}
+
+/// The colour of a row, and its text.
+priv fn row_look(l: Look, mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+    v.style(ui.Style { radius: 6.0, bg: .Some(if on { l.accent } else { l.background }), hover_bg: .Some(if on { l.accent } else { l.side }), ..ui.Style.plain() })
+}
+
+/// How high each row of the list is.
+fn Desk.heights(d: Desk) -> Vec<f32> {
+    match d.board.page {
+        .Containers => {
+            let rows = d.board.rows()
+            [if n > 0 && starts_group(d, rows, n) { ROW + APART } else { ROW } for n in 0..rows.len()]
+        }
+        .Images => [TALL for _ in 0..d.board.images.all.len()]
+        .Volumes => [TALL for _ in 0..d.board.volumes.all.len()]
+        .Machines => [TALL for _ in 0..d.board.machines.all.len()]
+    }
+}
+
+/// Whether this row has some room above it: projects do, and the first container that isn't in one.
+priv fn starts_group(d: Desk, rows: Vec<client.Row>, n: u64) -> bool {
+    if rows[n].container == client.WHOLE { return true }
+    !d.board.seen.projects[rows[n].project].composed && d.board.seen.projects[rows[n - 1].project].composed
+}
+
+/// How much of the list can be seen.
+fn Desk.list_view(d: Desk) -> f32 { std.num.max(d.size.h - BAR - 10.0 - (if d.board.page == .Containers { 0.0 } else { TALL }), ROW) }
+
+priv fn draw_list(d: Desk, mut v: ui.View<Msg>) {
+    let l = d.look
+    let rows = d.board.rows()
+    v.col("list", ui.Box { w: .Fixed { pt: LIST }, h: .Fill, pad: ui.Insets { left: 10.0, top: BAR, right: 10.0, bottom: 10.0 } }) { mut v =>
+        if rows.is_empty() {
+            v.text_box("empty", "No containers yet. Start one with docker run or docker compose up.", .Fill, .Hug, ink(mut v, l.muted, plain()))
+            return
+        }
+        let at = d.roll.shown(d.heights(), d.list_view())
+        let edge = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+        v.list("rows", ui.Box { style: edge, ..ui.Box.fill() }, at) { mut v =>
+            for n in at.first..at.end { draw_row(d, mut v, n, rows[n], n > 0 && starts_group(d, rows, n)) }
+        }
+        v.on_input { move e => rolls(e) }
+    }
+    let line = v.style(ui.Style { bg: .Some(l.border), ..ui.Style.plain() })
+    v.rect("edge", ui.Box { style: line, w: .Fixed { pt: 1.0 }, h: .Fill })
+}
+
+priv fn rolls(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Wheel { dy, .. } => .Send(.Roll { by: dy })
+        _ => .Pass
+    }
+}
+
+/// The name of a row in the list.
+fn row_name(b: client.Board, r: client.Row) -> str {
+    let p = b.seen.projects[r.project]
+    if r.container == client.WHOLE { return p.facts.name.clone() }
+    let c = p.containers[r.container]
+    if p.composed { client.short_name(c, p.facts.name) } else { c.name.clone() }
+}
+
+priv fn draw_row(d: Desk, mut v: ui.View<Msg>, n: u64, r: client.Row, apart: bool) {
+    let l = d.look
+    let (state, key) = (d.board.state_of(r), d.board.key_of(r))
+    let on = key == d.board.chosen
+    let whole = r.container == client.WHOLE
+    let composed = d.board.seen.projects[r.project].composed
+    let busy = d.board.waiting.contains(key)
+    let memory = d.board.memory_of(r)
+    let word = if busy { "…" } else if whole || state != "running" || memory == 0 { state.clone() } else { client.memory_words(memory) }
+    let color = if on { l.on_accent } else if !whole && state == "running" { l.muted } else { l.state(state) }
+    v.col_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: if apart { ROW + APART } else { ROW } }, justify: .End }) { mut v =>
+        let indent: f32 = if composed && !whole { 20.0 } else { 8.0 }
+        let look = row_look(l, mut v, on)
+        v.row("row", ui.Box { style: look, w: .Fill, h: .Fixed { pt: ROW }, gap: 8.0, align: .Center, pad: ui.Insets { left: indent, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(.Choose { row: n })
+            v.describe(if on { ui.SELECTED } else { 0 }, state)
+            let font = if whole { strong() } else { plain() }
+            let end = v.measure_text(word, plain())
+            let name = fitted(mut v, row_name(d.board, r), font, LIST - 20.0 - indent - 8.0 - 8.0 - end)
+            v.text_box("name", name, .Fill, .Hug, ink(mut v, if on { l.on_accent } else { l.text }, font))
+            v.text("word", word, ink(mut v, color, plain()))
+        }
+    }
+}
+
+/// A button such as `Sleep shop`.
+priv fn action(l: Look, mut v: ui.View<Msg>, key: str, label: str, on: bool, msg: Msg) {
+    let look = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 4.0), radius: 6.0, border_w: 1.0, border: .Some(l.border), bg: .Some(l.background), hover_bg: .Some(if on { l.side } else { l.background }), pressed_bg: .Some(l.border)
+        color: .Some(if on { l.text } else { l.muted }), font: plain(), ..ui.Style.plain()
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: BUTTONS }, look, msg.clone())
+    if !on { v.describe(ui.DISABLED, "") }
+}
+
+/// `sleep` as `Sleep`.
+priv fn capital(word: str) -> str { "${std.text.upper(word[0..1])}${word[1..word.len()]}" }
+
+/// Where a browser finds what's chosen, or an empty text.
+fn site_of(b: client.Board, r: client.Row) -> str {
+    let p = b.seen.projects[r.project]
+    if r.container != client.WHOLE { return b.names.site(p.containers[r.container].name) }
+    for c in p.containers {
+        let site = b.names.site(c.name)
+        if !site.is_empty() { return site }
+    }
+    ""
+}
+
+priv fn draw_detail(d: Desk, mut v: ui.View<Msg>) {
+    let l = d.look
+    let b = d.board
+    v.col("detail", ui.Box { pad: ui.Insets { left: AROUND, top: NAME_AT, right: AROUND, bottom: 8.0 }, ..ui.Box.fill() }) { mut v =>
+        let r = b.chosen_row() ?? return
+        let p = b.seen.projects[r.project]
+        let whole = r.container == client.WHOLE
+        let room = d.size.w - SIDE - LIST - 2.0 * AROUND
+        let title = ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+        v.text_box("name", fitted(mut v, row_name(b, r), title, room), .Fill, .Fixed { pt: NAME }, ink(mut v, l.text, title))
+        let site = site_of(b, r)
+        let quiet = ink(mut v, l.muted, plain())
+        v.row("below", ui.Box { w: .Fill, h: .Fixed { pt: BELOW }, align: .Center }) { mut v =>
+            let before = if whole { "" } else { below(p.containers[r.container], !site.is_empty()) }
+            let words = if whole && site.is_empty() { "No local domain" } else { before }
+            if !words.is_empty() { v.text("what", fitted(mut v, words, plain(), room - v.measure_text(shorter(site), plain())), quiet) }
+            if !site.is_empty() { link(l, mut v, shorter(site), site) }
+        }
+        v.spacer("above buttons", .Fill, .Fixed { pt: GAP })
+        let (rest, run) = (b.rest_action(), b.run_action())
+        // A project that's stopped has neither.
+        if rest is .Some(_) || run is .Some(_) {
+            v.row("buttons", ui.Box { w: .Fill, h: .Fixed { pt: BUTTONS }, gap: 8.0 }) { mut v =>
+                let busy = b.waiting.contains(b.key_of(r)) || b.waiting.contains(p.key)
+                if rest is .Some((verb, name)) { action(l, mut v, "rest", "${capital(verb)} $name", !busy, .Rest) }
+                if run is .Some((verb, _)) { action(l, mut v, "run", "${capital(verb)} ${row_name(b, r)}", !busy, .RunOrStop) }
+            }
+            v.spacer("below buttons", .Fill, .Fixed { pt: GAP })
+        }
+        if whole {
+            draw_project(d, mut v, r)
+            return
+        }
+        v.row("tabs", ui.Box { w: .Fill, h: .Fixed { pt: TABS - 1.0 }, gap: 16.0 }) { mut v =>
+            for (tab, name) in [(client.Tab.Logs, "Logs"), (client.Tab.Stats, "Stats"), (client.Tab.Shell, "Shell")] {
+                let on = b.tab == tab
+                v.col(name, ui.Box { w: .Hug, h: .Fill }) { mut v =>
+                    let look = v.style(ui.Style { color: .Some(if on { l.text } else { l.muted }), hover_color: .Some(l.text), font: plain(), bg: .Some(l.background), pad: ui.Insets.zero(), ..ui.Style.plain() })
+                    v.button_box("tab", name, .Hug, .Fixed { pt: TABS - 3.0 }, look, .Show { tab })
+                    v.describe(if on { ui.SELECTED } else { 0 }, "")
+                    if on {
+                        let line = v.style(ui.Style { bg: .Some(l.accent), ..ui.Style.plain() })
+                        v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 2.0 } })
+                    }
+                }
+            }
+        }
+        let line = v.style(ui.Style { bg: .Some(l.border), ..ui.Style.plain() })
+        v.rect("edge", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } })
+        v.spacer("above pane", .Fill, .Fixed { pt: 10.0 })
+        match b.tab {
+            .Logs => draw_log(d, mut v, r)
+            .Stats => draw_stats(d, mut v, r)
+            .Shell => draw_shell(d, mut v, r)
+        }
+    }
+}
+
+/// `http://web.shop.vial.local` without what goes without saying.
+fn shorter(site: str) -> str { site.strip_prefix("http://") ?? site.clone() }
+
+/// The image, and where the ports are on this Mac.
+priv fn below(c: client.ContainerView, more: bool) -> str {
+    let parts: Vec<str> = [c.image.clone()]
+    for p in c.ports { 
+        let pair = p.split_once(":") ?? continue
+        parts.push("localhost:${pair.before}")
+     }
+    "${std.text.join(parts, ", ")}${if more { ", " } else { "" }}"
+}
+
+priv fn link(l: Look, mut v: ui.View<Msg>, words: str, url: str) {
+    v.button_styled("link", words, v.style(ui.Style { color: .Some(l.accent_text), font: plain(), bg: .Some(l.background), pad: ui.Insets.zero(), ..ui.Style.plain() }), .Open { url: url.clone() })
+}
+
+/// A name and what it is, one below the other.
+priv fn fact(l: Look, mut v: ui.View<Msg>, name: str, value: str, color: ui.Color) {
+    v.row(name, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.text_box("name", name, .Fixed { pt: 76.0 }, .Hug, ink(mut v, l.muted, plain()))
+        v.text_box("value", value, .Fill, .Hug, ink(mut v, color, plain()))
+    }
+}
+
+/// Room for facts below each other.
+priv fn facts() -> ui.Box { ui.Box { gap: 7.0, ..ui.Box.fill() } }
+
+priv fn draw_project(d: Desk, mut v: ui.View<Msg>, r: client.Row) {
+    let l = d.look
+    let b = d.board
+    let p = b.seen.projects[r.project]
+    let state = b.state_of(r)
+    let count = p.containers.len()
+    v.col("facts", facts()) { mut v =>
+        fact(l, mut v, "State", "${if count == 1 { "1 container" } else { "$count containers" }}, $state", l.state(state))
+        if state == "running" { fact(l, mut v, "CPU", client.percent(b.busy_of(r)), l.text) }
+        if b.memory_of(r) > 0 { fact(l, mut v, "Memory", client.memory_words(b.memory_of(r)), l.text) }
+        draw_sleep(l, mut v, p.facts, site_of(b, r))
+    }
+}
+
+priv fn draw_sleep(l: Look, mut v: ui.View<Msg>, f: client.ProjectFacts, site: str) {
+    if f.state == "asleep" { return fact(l, mut v, "Sleep", wakes(site), l.muted) }
+    if f.state != "running" { return }
+    fact(l, mut v, "Sleep", if f.sleeps_after == 0 { "Never by itself" } else { "After ${client.time_words(f.sleeps_after)} idle" }, l.text)
+    if f.sleeps_after > 0 && !f.needed.is_empty() { fact(l, mut v, "Awake", f.needed, l.muted) }
+}
+
+priv fn wakes(site: str) -> str { if site.is_empty() { "Wakes on a connection" } else { "Wakes on a connection to ${shorter(site)}" } }
+
+priv fn draw_stats(d: Desk, mut v: ui.View<Msg>, r: client.Row) {
+    let l = d.look
+    let p = d.board.seen.projects[r.project]
+    let c = p.containers[r.container]
+    let state = d.board.state_of(r)
+    v.col("facts", facts()) { mut v =>
+        let more = if !c.health.is_empty() && state == "running" { ", ${c.health}" } else if c.state == "exited" { ", exit code ${c.exit_code}" } else { "" }
+        fact(l, mut v, "State", "$state$more", l.state(state))
+        if state == "running" { fact(l, mut v, "CPU", client.percent(d.board.busy_of(r)), l.text) }
+        if c.memory > 0 { fact(l, mut v, "Memory", client.memory_words(c.memory), l.text) }
+        fact(l, mut v, "Image", c.image, l.text)
+        if !c.ports.is_empty() { fact(l, mut v, "Ports", client.port_words(c.ports), l.text) }
+        if !c.networks.is_empty() { fact(l, mut v, "Networks", std.text.join(c.networks, ", "), l.text) }
+        fact(l, mut v, "ID", std.text.get_view(c.id, 0, 12) ?? c.id, l.text)
+        if !p.composed { draw_sleep(l, mut v, p.facts, site_of(d.board, r)) }
+    }
+}
+
+/// What the mouse and the keyboard do in a pane.
+priv fn touches(e: ui.InputEvent, keys: bool) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button: .Left, clicks } => .Send(.Touch { what: .Down { x: e.x, y: e.y, clicks } })
+        .Move => .Send(.Touch { what: .Move { x: e.x, y: e.y } })
+        .Up { .. } | .Cancel => .Send(.Touch { what: .Up })
+        .Wheel { dy, .. } => .Send(.Touch { what: .Wheel { by: dy } })
+        .Focus => if keys { .Send(.Typing { on: true }) } else { .Pass }
+        .Blur => if keys { .Send(.Typing { on: false }) } else { .Pass }
+        .Key { key } => if keys && !e.mods.cmd { .Send(.Key { key, mods: e.mods }) } else { .Pass }
+        .Text { text } => if keys { .Send(.Text { text: text.clone() }) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+priv fn pane_box(mut v: ui.View<Msg>) -> ui.Box { ui.Box { style: v.style(ui.Style { clip_children: true, ..ui.Style.plain() }), ..ui.Box.fill() } }
+
+const NOTHING: str = "Nothing in the log yet"
+
+/// What to say below a log.
+fn note_of(b: client.Board, r: client.Row) -> str {
+    if !b.log.trouble.is_empty() { return b.log.trouble.clone() }
+    match b.state_of(r) {
+        "asleep" => "Asleep. ${wakes(site_of(b, r))}"
+        "stopped" => "Stopped"
+        _ => if b.log.lines.is_empty() { NOTHING.clone() } else { "" }
+    }
+}
+
+priv fn draw_log(d: Desk, mut v: ui.View<Msg>, r: client.Row) {
+    let l = d.look
+    let note = note_of(d.board, r)
+    let box = pane_box(mut v)
+    // It comes right after the last line.
+    if !note.is_empty() { box.h = .Fixed { pt: used_lines(d.pane.seen).to_f32() * LINE } }
+    v.col("pane", box) { mut v => draw_pane(l, mut v, d.log, d.pane.seen, 0, d.cell, false) }
+    v.on_input { move e => touches(e, false) }
+    if note.is_empty() { return }
+    let color = if !d.board.log.trouble.is_empty() { l.danger } else { l.state(d.board.state_of(r)) }
+    let space = if d.board.log.lines.is_empty() { 0.0 } else { LINE / 2.0 }
+    v.text_box("note", note, .Fill, .Hug, v.style(ui.Style { color: .Some(if note == NOTHING { l.muted } else { color }), font: plain(), pad: ui.Insets { left: 0.0, top: space, right: 0.0, bottom: 0.0 }, ..ui.Style.plain() }))
+}
+
+priv fn draw_shell(d: Desk, mut v: ui.View<Msg>, r: client.Row) {
+    let l = d.look
+    let state = d.board.state_of(r)
+    if !d.shows_shell() || !d.board.shell.over.is_empty() {
+        let over = d.shows_shell() && !d.board.shell.over.is_empty()
+        let elsewhere = d.has_shell_elsewhere()
+        let words = match state {
+            "running" => if over { d.board.shell.over.clone() } else if elsewhere { "This closes the shell that's open in another container." } else { "" }
+            "asleep" => "Opening a shell wakes this project."
+            _ => "Start the container to open a shell."
+        }
+        if !words.is_empty() { v.text_box("note", words, .Fill, .Fixed { pt: LINE + 10.0 }, ink(mut v, l.muted, plain())) }
+        if state is "running" | "asleep" { action(l, mut v, "open", if over { "Open another shell" } else { "Open a shell" }, true, .OpenShell) }
+        if !over { return }
+        v.spacer("above shell", .Fill, .Fixed { pt: GAP })
+    }
+    let keys = d.is_in_shell()
+    let box = pane_box(mut v)
+    v.col("pane", box) { mut v => draw_pane(l, mut v, d.board.shell.term, d.pane.seen, d.first_shown(), d.cell, d.board.shell.typing) }
+    v.on_input { move e => touches(e, keys) }
+}
+
+/// A cell of a table.
+priv fn cell(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, look: ui.StyleId) { v.text_box(key, text, w, .Hug, look) }
+
+/// A table that fills the window. `heads` are the names of its columns, and how wide each is as a share of the room.
+priv fn draw_table(d: Desk, mut v: ui.View<Msg>, heads: Vec<(str, f32)>, known: bool, none: str, chosen: u64) {
+    let l = d.look
+    let room = d.size.w - SIDE - 2.0 * AROUND
+    let widths = [share * (room - 12.0) for (_, share) in heads]
+    v.col("table", ui.Box { pad: ui.Insets { left: AROUND, top: BAR, right: AROUND, bottom: 10.0 }, ..ui.Box.fill() }) { mut v =>
+        let edge = v.style(ui.Style { bg: .Some(l.border), ..ui.Style.plain() })
+        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: TALL - 1.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            let quiet = ink(mut v, l.muted, plain())
+            for n in 0..heads.len() { cell(mut v, heads[n].0, heads[n].0, .Fixed { pt: widths[n] }, quiet) }
+        }
+        v.rect("edge", ui.Box { style: edge, w: .Fill, h: .Fixed { pt: 1.0 } })
+        let heights = d.heights()
+        if heights.is_empty() {
+            if known { v.text_box("none", none, .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(6.0, 9.0), color: .Some(l.muted), font: plain(), ..ui.Style.plain() })) }
+            return
+        }
+        let at = d.roll.shown(heights, d.list_view())
+        let clip = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+        v.list("rows", ui.Box { style: clip, ..ui.Box.fill() }, at) { mut v =>
+            for n in at.first..at.end {
+                v.col_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: TALL } }) { mut v =>
+                    let on = n == chosen
+                    let look = v.style(ui.Style { bg: .Some(if on { l.side } else { l.background }), hover_bg: .Some(l.side), ..ui.Style.plain() })
+                    v.row("row", ui.Box { style: look, w: .Fill, h: .Fixed { pt: TALL - 1.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                        v.on_click(.Choose { row: n })
+                        v.describe(if on { ui.SELECTED } else { 0 }, "")
+                        draw_line(d, mut v, n, widths)
+                    }
+                    v.rect("edge", ui.Box { style: edge, w: .Fill, h: .Fixed { pt: 1.0 } })
+                }
+            }
+        }
+        v.on_input { move e => rolls(e) }
+    }
+}
+
+priv fn draw_things(d: Desk, mut v: ui.View<Msg>, t: client.Table, kind: str) {
+    draw_table(d, mut v, [(kind.clone(), 0.48), ("Used by", 0.38), ("Size", 0.14)], t.known, if kind == "Image" { "No images yet" } else { "No volumes yet" }, t.chosen)
+}
+
+priv fn draw_machines(d: Desk, mut v: ui.View<Msg>) {
+    let m = d.board.machines
+    draw_table(d, mut v, [("Machine", 0.21), ("System", 0.2), ("State", 0.14), ("Address", 0.22), ("", 0.23)], m.known, "No Linux machines yet. Make one with vial machine create ubuntu.", m.chosen)
+}
+
+/// A row of whichever table is shown.
+priv fn draw_line(d: Desk, mut v: ui.View<Msg>, n: u64, widths: Vec<f32>) {
+    match d.board.page {
+        .Images => draw_thing(d, mut v, d.board.images.all[n], widths)
+        .Volumes => draw_thing(d, mut v, d.board.volumes.all[n], widths)
+        .Machines => draw_machine(d, mut v, n, widths)
+        .Containers => {}
+    }
+}
+
+priv fn draw_thing(d: Desk, mut v: ui.View<Msg>, thing: client.Thing, widths: Vec<f32>) {
+    let l = d.look
+    let used = std.text.join(d.board.users_of(thing), ", ")
+    cell(mut v, "name", fitted(mut v, thing.name, plain(), widths[0] - 10.0), .Fixed { pt: widths[0] }, ink(mut v, l.text, plain()))
+    cell(mut v, "used", fitted(mut v, if used.is_empty() { "–" } else { used }, plain(), widths[1] - 10.0), .Fixed { pt: widths[1] }, ink(mut v, l.muted, plain()))
+    cell(mut v, "size", if thing.size < 0 { "–" } else { client.size_words(thing.size.cast_unsigned()) }, .Fixed { pt: widths[2] }, ink(mut v, l.text, plain()))
+}
+
+priv fn draw_machine(d: Desk, mut v: ui.View<Msg>, n: u64, widths: Vec<f32>) {
+    let l = d.look
+    let one = d.board.machines.all[n]
+    let state = one.words()
+    let site = d.board.names.address(one.name())
+    let busy = d.board.waiting.contains(one.id)
+    cell(mut v, "name", fitted(mut v, one.name(), plain(), widths[0] - 10.0), .Fixed { pt: widths[0] }, ink(mut v, l.text, plain()))
+    cell(mut v, "system", fitted(mut v, one.system(), plain(), widths[1] - 10.0), .Fixed { pt: widths[1] }, ink(mut v, l.text, plain()))
+    cell(mut v, "state", if busy { "…" } else { state.clone() }, .Fixed { pt: widths[2] }, ink(mut v, l.state(state), plain()))
+    v.row("address", ui.Box { w: .Fixed { pt: widths[3] }, h: .Hug }) { mut v =>
+        if site.is_empty() || state != "running" {
+            let quiet = ink(mut v, l.muted, plain())
+            v.text("none", "–", quiet)
+        } else {
+            let words = fitted(mut v, shorter(site), plain(), widths[3] - 10.0)
+            link(l, mut v, words, site)
+        }
+    }
+    v.row("buttons", ui.Box { w: .Fixed { pt: widths[4] }, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+        if state == "running" { action(l, mut v, "shell", "Shell", true, .OpenMachine { row: n }) }
+        action(l, mut v, "run", if state == "off" { "Start" } else { "Stop" }, !busy, .SwitchMachine { row: n })
+    }
+}
+
+/// What to see while there's nothing else.
+priv fn draw_absent(d: Desk, mut v: ui.View<Msg>) {
+    let l = d.look
+    if d.board.trouble.is_empty() { return }
+    v.col("absent", ui.Box { gap: 12.0, align: .Center, justify: .Center, ..ui.Box.fill() }) { mut v =>
+        v.text("what", d.board.trouble, ink(mut v, l.text, ui.Font.sized(16.0, ui.FACE_SEMIBOLD)))
+        if d.board.trouble != client.NOT_RUNNING { return }
+        action(l, mut v, "start", if d.is_starting() { "Starting…" } else { "Start Vial" }, !d.is_starting(), .Start)
+    }
+}
+
+/// What happened to something that someone asked for, over the rest.
+priv fn draw_said(d: Desk, mut v: ui.View<Msg>) {
+    let l = d.look
+    let lost = !d.board.trouble.is_empty() && d.board.seen.time > 0 && d.board.trouble != client.NOT_RUNNING
+    let words = if lost { d.board.trouble.clone() } else { d.board.said.clone() }
+    if words.is_empty() { return }
+    v.col("said", ui.Box { align: .Center, justify: .End, pad: ui.Insets.all(14.0), ..ui.Box.fill() }) { mut v =>
+        let look = v.style(ui.Style {
+            pad: ui.Insets.xy(12.0, 7.0), radius: 8.0, bg: .Some(l.side), border_w: 1.0, border: .Some(l.border), shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: 0.18
+            overlay: true, blocks_input: false, ..ui.Style.plain()
+        })
+        v.row("bubble", ui.Box { style: look, ..ui.Box.hug() }) { mut v =>
+            v.text("words", fitted(mut v, words, plain(), d.size.w - SIDE - 60.0), ink(mut v, if d.board.failed || lost { l.danger } else { l.text }, plain()))
+        }
+    }
+}

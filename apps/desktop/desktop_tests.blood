@@ -1,0 +1,287 @@
+namespace desktop
+
+priv fn container(id: str, service: str, state: str) -> client.ContainerView {
+    let c: client.ContainerView = std.Default.default()
+    c.id = id.clone()
+    c.name = if service.is_empty() { id.clone() } else { "shop-$service-1" }
+    c.service = service.clone()
+    c.state = state.clone()
+    c.image = "alpine:3.22"
+    c.memory = 30 * 1048576
+    c
+}
+
+priv fn project(name: str, composed: bool, state: str, move containers: Vec<client.ContainerView>) -> client.ProjectView {
+    client.ProjectView { key: name.clone(), composed, facts: client.ProjectFacts { name: name.clone(), state: state.clone(), sleeps_after: 0, idle: 0, needed: "" }, containers }
+}
+
+/// A project with two containers in this state, and `more` containers on their own.
+priv fn desk(state: str, more: u64) -> Desk {
+    let d = Desk.new("/opt/vial/bin/vial", "/bin/zsh")
+    let real = if state == "stopped" { "exited" } else { "running" }
+    let projects: Vec<client.ProjectView> = [project("shop", true, state, [container("a1", "db", real), container("b2", "web", real)])]
+    for n in 0..more { projects.push(project("one$n", false, "running", [container("one$n", "", "running")])) }
+    d.board.see(client.Overview { time: client.SECOND, cpus: 8, projects }, std.Default.default())
+    d.settle(0)
+    d
+}
+
+/// What `client` would do about the last click.
+priv fn wishes(mut d: Desk) -> Vec<client.Wish> { std.mem.take(mut d.board.wishes) }
+
+priv fn paint(d: Desk, mut v: ui.View<Msg>) { draw(d, mut v) }
+
+priv fn answer(mut d: Desk, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    d.act(msg)
+    d.settle(0)
+    cmds
+}
+
+/// Everything that the window says, in the order in which it's drawn.
+priv fn words(d: Desk) -> str {
+    let v: ui.View<Msg> = ui.View.new(256, WIDTH, HEIGHT)
+    v.begin()
+    draw(d, mut v)
+    let out = ""
+    for n in 0..v.decl.text_at.len() {
+        let from = v.decl.text_at[n].to_u64()
+        let part: Vec<u8> = [v.decl.bytes[i] for i in from..from + v.decl.text_len[n].to_u64()]
+        if !part.is_empty() { out.push("${std.text.from_utf8_lossy(part)}\n") }
+    }
+    out
+}
+
+/// Clicks on something, as a mouse would.
+priv fn click(mut d: Desk, id: ui.Id) {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(1024, d.size.w, d.size.h)
+    w.prefer(.Instant)
+    let _ = w.step_with(d, mut sh, text, paint)
+    let r = w.rect_of(id) ?? return assert false
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    w.input_with(mut d, .Move { x, y }, paint, answer)
+    w.input_with(mut d, .Down { x, y }, paint, answer)
+    w.input_with(mut d, .Up { x, y }, paint, answer)
+}
+
+priv fn detail() -> ui.Id { ui.key("window").child("right").child("containers").child("detail") }
+
+test "what the window says" {
+    let d = desk("running", 1)
+    let all = words(d)
+    for part in ["Containers\n", "Images\n", "Volumes\n", "Machines\n", "shop\n", "db\n", "web\n", "30 MB\n", "one0\n", "Sleep shop\n", "2 containers, running\n"] { assert all.contains(part) }
+    let asleep = desk("asleep", 0)
+    assert words(asleep).contains("Wake shop\n") && words(asleep).contains("Wakes on a connection\n")
+    // A stopped project can't sleep or wake.
+    let stopped = desk("stopped", 0)
+    assert !words(stopped).contains("Sleep shop") && !words(stopped).contains("Wake shop")
+}
+
+test "before the engine has said anything" {
+    let d = Desk.new("/opt/vial/bin/vial", "/bin/zsh")
+    d.settle(0)
+    assert !words(d).contains("Start Vial")
+    let _ = d.board.hear(.Trouble { why: client.NOT_RUNNING }, 0)
+    d.settle(0)
+    assert words(d).contains("Vial isn't running") && words(d).contains("Start Vial")
+    d.act(.Start)
+    // A second click doesn't start it twice.
+    d.act(.Start)
+    let all = wishes(mut d)
+    assert all.len() == 1 && all[0] is .Run { words, .. } && words.len() == 4 && words[3] == "exec '/opt/vial/bin/vial' start"
+}
+
+test "buttons do what they say" {
+    let d = desk("running", 0)
+    let _ = wishes(mut d)
+    click(mut d, detail().child("buttons").child("rest"))
+    let all = wishes(mut d)
+    assert all.len() == 1 && all[0] is .Change { path, .. } && path.ends_with("/sleep")
+    // It's on its way, so another click does nothing.
+    click(mut d, detail().child("buttons").child("rest"))
+    assert wishes(mut d).is_empty()
+}
+
+test "a list that's longer than the window" {
+    let d = desk("running", 40)
+    assert !words(d).contains("one30\n")
+    // What someone chooses comes into sight.
+    d.act(.Move { by: 33 })
+    d.settle(0)
+    assert words(d).contains("one30\n")
+    let far = d.roll.top
+    d.act(.Roll { by: -100000.0 })
+    assert d.roll.top == 0.0
+    d.act(.Roll { by: 100000.0 })
+    assert d.roll.top > far && words(d).contains("one39\n")
+    // Fewer rows: there's nothing below the last one.
+    d.board.see(client.Overview { time: 2 * client.SECOND, cpus: 8, projects: [project("shop", true, "running", [container("a1", "db", "running")])] }, std.Default.default())
+    d.settle(0)
+    assert d.roll.top == 0.0
+}
+
+test "rows that can be seen" {
+    let heights: Vec<f32> = [10.0, 20.0, 10.0, 10.0]
+    let r = Roll { top: 15.0 }
+    let at = r.shown(heights, 20.0)
+    assert at.first == 1 && at.end == 3 && at.top == -5.0 && at.count == 4
+    r.by(1000.0, heights, 20.0)
+    assert r.top == 30.0
+    r.reveal(0, heights, 20.0)
+    assert r.top == 0.0
+    r.reveal(3, heights, 20.0)
+    assert r.top == 30.0
+    r.reveal(9, heights, 20.0)
+    assert r.top == 30.0
+    let none: Vec<f32> = []
+    r.by(5.0, none, 20.0)
+    assert r.top == 0.0 && r.shown(none, 20.0).end == 0
+}
+
+/// Opens the log of `web`, which says this.
+priv fn with_log(state: str, lines: Vec<str>) -> Desk {
+    let d = desk(state, 0)
+    d.act(.Choose { row: 2 })
+    d.settle(0)
+    for l in lines {
+        d.board.log.lines.push(client.Line { time: "", text: l.clone() })
+        d.board.log.total += 1
+    }
+    d.settle(0)
+    d
+}
+
+test "logs" {
+    let d = with_log("running", ["one", "two words"])
+    assert words(d).contains("one\n") && words(d).contains("two words\n") && !words(d).contains(NOTHING)
+    let stopped = with_log("stopped", ["the end"])
+    assert words(stopped).contains("the end\n") && words(stopped).contains("Stopped\n") && words(stopped).contains("Start web\n")
+    let asleep = with_log("asleep", [])
+    assert words(asleep).contains("Asleep. Wakes on a connection\n")
+    assert words(with_log("running", [])).contains(NOTHING)
+    // More than fit: the last ones are there, also with a note below them.
+    for state in ["running", "stopped"] {
+        let full = with_log(state, ["line $n." for n in 0..100])
+        assert words(full).contains("line 99.\n") && !words(full).contains("line 9.\n")
+        // And the others, after scrolling.
+        full.act(.Touch { what: .Wheel { by: -100000.0 } })
+        full.settle(0)
+        assert words(full).contains("line 0.\n") && !words(full).contains("line 99.\n")
+    }
+}
+
+test "text that someone selects" {
+    let d = with_log("running", ["GET /a/b 200", "second line"])
+    let at = d.cell * 5.5
+    d.act(.Touch { what: .Down { x: at, y: 5.0, clicks: 2 } })
+    d.act(.Copy)
+    assert d.copied == "/a/b"
+    d.act(.Touch { what: .Down { x: at, y: LINE + 5.0, clicks: 3 } })
+    d.act(.Copy)
+    assert d.copied.trim() == "second line"
+    d.act(.Touch { what: .Down { x: 0.0, y: 5.0, clicks: 1 } })
+    d.act(.Touch { what: .Move { x: d.cell * 2.5, y: 5.0 } })
+    d.act(.Touch { what: .Up })
+    // The button isn't down any more.
+    d.act(.Touch { what: .Move { x: d.cell * 9.0, y: 5.0 } })
+    d.act(.Copy)
+    assert d.copied == "GET"
+    // A click without a move selects nothing, and then there's nothing to copy.
+    d.copied = ""
+    d.act(.Touch { what: .Down { x: 0.0, y: 5.0, clicks: 1 } })
+    d.act(.Touch { what: .Up })
+    d.act(.Copy)
+    assert d.copied == ""
+}
+
+test "a shell" {
+    let d = with_log("running", [])
+    let _ = wishes(mut d)
+    d.act(.Show { tab: .Shell })
+    d.settle(0)
+    let run = d.board.shell.run
+    assert wishes(mut d).any({ w => w is .Open { id, .. } && id == "b2" })
+    assert d.is_in_shell() && d.take_focus() && !d.take_focus()
+    d.act(.Text { text: "ls" })
+    d.act(.Key { key: .Enter, mods: ui.Mods {} })
+    d.act(.Key { key: .Char { ch: 'c' }, mods: ui.Mods { ctrl: true } })
+    d.paste("a\nb")
+    let typed = std.bytes.Bytes.new()
+    for w in wishes(mut d) { if w is .Type { bytes } { typed.push_bytes(bytes) } }
+    assert std.text.from_utf8_lossy(typed.view_of()) == "ls\r\u{3}a\rb"
+    let _ = d.board.hear(.Wrote { run, bytes: std.bytes.of_str("/ # ls\r\nbin   etc\r\n/ # ") }, 0)
+    d.settle(0)
+    assert words(d).contains("bin   etc\n")
+    // Another container's shell closes this one, so it doesn't open by itself.
+    d.act(.Choose { row: 1 })
+    d.settle(0)
+    assert !wishes(mut d).any({ w => w is .Open { .. } }) && words(d).contains("This closes the shell that's open in another container.\n")
+    d.act(.Choose { row: 2 })
+    d.settle(0)
+    assert d.is_in_shell()
+    let _ = d.board.hear(.Left { run, why: "The shell ended." }, 0)
+    d.settle(0)
+    let _ = wishes(mut d)
+    d.act(.Text { text: "lost" })
+    assert wishes(mut d).is_empty() && words(d).contains("The shell ended.\n") && words(d).contains("bin   etc\n") && words(d).contains("Open another shell\n")
+}
+
+test "the mouse finds the right line of a shell that's over" {
+    let d = with_log("running", [])
+    d.act(.Show { tab: .Shell })
+    d.settle(0)
+    let run = d.board.shell.run
+    let lines = std.bytes.Bytes.new()
+    for n in 0..100 { lines.push_str("word$n\r\n") }
+    let _ = d.board.hear(.Wrote { run, bytes: lines.into_vec() }, 0)
+    let _ = d.board.hear(.Left { run, why: "The shell ended." }, 0)
+    d.settle(0)
+    let first = d.first_shown()
+    assert first > 0
+    let seen = d.pane.seen.rows[first].runs[0].text.trim().clone()
+    d.act(.Touch { what: .Down { x: 5.0, y: 5.0, clicks: 2 } })
+    d.act(.Copy)
+    assert d.copied == seen && seen.starts_with("word")
+}
+
+test "draws again only if something is different" {
+    let shown: ui.View<Msg> = ui.View.new(256, WIDTH, HEIGHT)
+    let next: ui.View<Msg> = ui.View.new(256, WIDTH, HEIGHT)
+    let d = desk("running", 40)
+    assert !is_shown(d, mut shown, mut next)
+    assert is_shown(d, mut shown, mut next) && is_shown(d, mut shown, mut next)
+    // A text of the same length, a colour, a place in the list, and another size.
+    d.board.seen.projects[0].containers[0].memory = 31 * 1048576
+    assert !is_shown(d, mut shown, mut next) && is_shown(d, mut shown, mut next)
+    d.look = Look.new(false)
+    assert !is_shown(d, mut shown, mut next) && is_shown(d, mut shown, mut next)
+    d.act(.Roll { by: 3.0 })
+    assert !is_shown(d, mut shown, mut next) && is_shown(d, mut shown, mut next)
+    d.act(.Size { w: 1000.0, h: 700.0 })
+    d.settle(0)
+    assert !is_shown(d, mut shown, mut next) && is_shown(d, mut shown, mut next)
+    d.act(.Page { page: .Images })
+    d.settle(0)
+    assert !is_shown(d, mut shown, mut next)
+}
+
+test "small and large windows" {
+    for (w, h) in [(700.0f32, 420.0f32), (300.0, 100.0), (3000.0, 2000.0)] {
+        let d = with_log("running", ["line $n." for n in 0..300])
+        d.act(.Size { w, h })
+        for page in [client.Page.Containers, client.Page.Images, client.Page.Volumes, client.Page.Machines] {
+            d.act(.Page { page })
+            d.settle(0)
+            assert words(d).contains("Machines\n")
+        }
+    }
+}
+
+test "machines open in the terminal" {
+    let d = desk("running", 0)
+    let _ = wishes(mut d)
+    d.act(.Page { page: .Machines })
+    d.act(.OpenMachine { row: 5 })
+    assert !wishes(mut d).any({ w => w is .InTerminal { .. } })
+}

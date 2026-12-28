@@ -1,0 +1,41 @@
+namespace desktop
+
+// Lists that can be longer than the window. Only the rows that someone can see are drawn.
+
+/// How far a list has moved up, in points.
+@derive(Copy)
+struct Roll { top: f32 }
+
+/// Moves it by this much, but not beyond the ends of rows that are this high.
+fn Roll.by(mut r: Roll, by: f32, heights: Vec<f32>, view: f32) { r.top = std.num.clamp(r.top + by, 0.0, std.num.max(total(heights) - view, 0.0)) }
+
+/// Moves it so that the whole row can be seen.
+fn Roll.reveal(mut r: Roll, row: u64, heights: Vec<f32>, view: f32) {
+    if row >= heights.len() { return }
+    let from: f32 = 0.0
+    for n in 0..row { from += heights[n] }
+    if row == 0 || from < r.top { r.top = from }
+    if from + heights[row] > r.top + view { r.top = from + heights[row] - view }
+    r.by(0.0, heights, view)
+}
+
+priv fn total(heights: Vec<f32>) -> f32 {
+    let all: f32 = 0.0
+    for h in heights { all += h }
+    all
+}
+
+/// The rows that can be seen, and where the first one of them is.
+fn Roll.shown(r: Roll, heights: Vec<f32>, view: f32) -> ui.ListAt {
+    let (first, at): (u64, f32) = (0, 0.0)
+    while first < heights.len() && at + heights[first] <= r.top {
+        at += heights[first]
+        first += 1
+    }
+    let (end, below) = (first, at)
+    while end < heights.len() && below < r.top + view {
+        below += heights[end]
+        end += 1
+    }
+    ui.ListAt { first, end, anchor: first, top: at - r.top, sticky: .None, count: heights.len() }
+}

@@ -1,0 +1,295 @@
+namespace desktop
+
+// What the window knows, and what happens when someone does something. Nothing here talks to macOS or to the engine.
+
+/// What someone did, or something that happened.
+pub enum Msg {
+    /// There's news from the engine.
+    Ring
+    Page { page: client.Page }
+    Choose { row: u64 }
+    Move { by: i64 }
+    Show { tab: client.Tab }
+    Turn { right: bool }
+    Rest
+    RunOrStop
+    /// The same for the machine in this line.
+    SwitchMachine { row: u64 }
+    OpenMachine { row: u64 }
+    OpenShell
+    Start
+    Open { url: str }
+    Size { w: f32, h: f32 }
+    Touch { what: Touch }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    /// Scrolls the list.
+    Roll { by: f32 }
+    Text { text: str }
+    Typing { on: bool }
+    Copy
+    Paste
+}
+
+pub struct Desk {
+    board: client.Board
+    look: Look
+    size: ui.Size
+    /// How wide a letter of a log is.
+    cell: f32
+    /// The log that's chosen, as a terminal would show it. Which one that is, and how many of its lines are in there.
+    log: vt.Terminal
+    log_run: u64
+    log_lines: u64
+    pane: Pane
+    /// How far the list has scrolled, and what was chosen in it then.
+    roll: Roll
+    roll_for: str
+    /// The shell that has had the keyboard.
+    focused: u64
+    /// What to do once this is over. `main` does it, because only macOS can.
+    copied: str
+    pastes: bool
+    /// Where `vial` is, and the shell of whoever uses this Mac.
+    program: str
+    login: str
+    now: u64
+}
+
+/// As many as `client` keeps.
+priv fn new_log(rows: u64, cols: u64) -> vt.Terminal { vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows, cols }, scrollback: .Lines(client.LOG_LINES), color_scheme: .Dark }) }
+
+fn Desk.new(program: str, login: str) -> Desk {
+    let d = Desk {
+        board: client.Board.new(), look: Look.new(true), size: ui.Size { w: WIDTH, h: HEIGHT }, cell: 7.0, log: new_log(24, 80), log_run: 0, log_lines: 0, pane: Pane.new(), roll: Roll { top: 0.0 }, roll_for: "", focused: 0
+        copied: "", pastes: false, program: program.clone(), login: login.clone(), now: 0
+    }
+    d.board.wants_names = true
+    d
+}
+
+const WIDTH: f32 = 920.0
+const HEIGHT: f32 = 560.0
+
+/// Does what `msg` says. The news from the engine goes to `board.hear` before.
+fn Desk.act(mut d: Desk, msg: Msg) {
+    match msg {
+        .Ring => {}
+        .Page { page } => d.board.turn_to(page)
+        .Choose { row } => {
+            d.board.pick(row)
+            d.open_shell_if_free()
+        }
+        .Move { by } => d.board.move_by(by)
+        .Show { tab } => {
+            d.board.show(tab)
+            d.open_shell_if_free()
+        }
+        .Turn { right } => {
+            if d.board.page != .Containers { return }
+            d.board.show(client.next_tab(d.board.tab, right))
+            d.open_shell_if_free()
+        }
+        .Rest => d.board.rest()
+        .RunOrStop => d.board.run_or_stop()
+        .SwitchMachine { row } => {
+            d.board.pick(row)
+            d.board.run_or_stop()
+        }
+        .OpenMachine { row } => {
+            d.board.pick(row)
+            if row < d.board.machines.all.len() { d.board.wishes.push(.InTerminal { words: [d.program.clone(), "machine", "shell", d.board.machines.all[row].name()] }) }
+        }
+        .OpenShell => d.board.enter_shell()
+        .Start => {
+            if d.is_starting() { return }
+            d.board.waiting.push(STARTING.clone())
+            d.board.wishes.push(.Run { what: STARTING.clone(), words: client.start_words(d.program, d.login), done: "" })
+        }
+        .Open { url } => d.board.wishes.push(.Run { what: "", words: ["/usr/bin/open", url.clone()], done: "" })
+        .Size { w, h } => d.size = ui.Size { w, h }
+        .Touch { what } => d.touch(what)
+        .Key { key, mods } => d.press(key, mods)
+        .Roll { by } => d.roll.by(by, d.heights(), d.list_view())
+        .Text { text } => if d.is_in_shell() {
+            d.board.shell.term.scroll(.Bottom)
+            d.board.type_in(std.bytes.of_str(text))
+        }
+        .Typing { on } => d.board.shell.typing = on && d.is_in_shell()
+        .Copy => {
+            let text = if d.shows_shell() { d.board.shell.term.selected_text() } else { d.log.selected_text() }
+            if !text.is_empty() { d.copied = text }
+        }
+        .Paste => d.pastes = d.is_in_shell()
+    }
+}
+
+/// In `Board.waiting` while Vial starts.
+const STARTING: str = "vial"
+
+fn Desk.is_starting(d: Desk) -> bool { d.board.waiting.contains(STARTING) }
+
+/// Whether the right side shows the shell of the chosen container.
+fn Desk.shows_shell(d: Desk) -> bool {
+    if d.board.page != .Containers || d.board.tab != .Shell { return false }
+    let c = d.board.chosen_container() ?? return false
+    c.id == d.board.shell.container
+}
+
+/// The same, and something still runs in it.
+fn Desk.is_in_shell(d: Desk) -> bool { d.shows_shell() && d.board.shell.over.is_empty() }
+
+/// The first line of the shell to draw. Once it's over there's less room, and what it said last matters most.
+fn Desk.first_shown(d: Desk) -> u64 { if d.shows_shell() && !d.board.shell.over.is_empty() { first_line(d.pane.seen, OVER) } else { 0 } }
+
+/// A shell that runs somewhere else would end, so that takes a click more. So does waking a project.
+priv fn Desk.open_shell_if_free(mut d: Desk) {
+    if d.board.page != .Containers || d.board.tab != .Shell { return }
+    let r = d.board.chosen_row() ?? return
+    if r.container == client.WHOLE || d.board.state_of(r) != "running" { return }
+    if d.shows_shell() {
+        d.board.shell.typing = d.is_in_shell()
+        return
+    }
+    if d.has_shell_elsewhere() { return }
+    d.board.enter_shell()
+}
+
+/// The name of the container whose shell would have to end for another one.
+fn Desk.has_shell_elsewhere(d: Desk) -> bool { !d.board.shell.container.is_empty() && d.board.shell.over.is_empty() && !d.shows_shell() }
+
+/// How many letters and lines fit into the pane.
+fn Desk.room(d: Desk) -> (u16, u16) {
+    let (w, h) = (d.size.w - SIDE - LIST - 2.0 * AROUND, d.size.h - PANE_AT - 8.0)
+    (std.num.clamp((w / d.cell).to_i64(), 20, 500).to_u16(), std.num.clamp((h / LINE).to_i64(), 6, 300).to_u16())
+}
+
+/// Brings everything up to date that follows from the rest. Call this after each change.
+fn Desk.settle(mut d: Desk, now: u64) {
+    d.now = now
+    let (columns, rows) = d.room()
+    d.board.fit(columns, rows)
+    let noted = match d.board.chosen_row() {
+        .Some(r) => !note_of(d.board, r).is_empty()
+        .None => false
+    }
+    let lines = rows.to_u64() - (if noted { NOTE } else { 0 })
+    if d.log.cols() != columns.to_u64() || d.log.rows() != lines { d.log.resize(lines, columns.to_u64()) }
+    d.fill_log()
+    if d.board.said_until > 0 && now >= d.board.said_until {
+        d.board.said = ""
+        d.board.said_until = 0
+    }
+    // Whatever someone chooses has to be in sight.
+    let chosen = "${d.place()} ${match d.board.page { .Containers => "containers", .Images => "images", .Volumes => "volumes", .Machines => "machines" }} ${d.board.chosen}"
+    if chosen != d.roll_for {
+        d.roll_for = chosen
+        d.roll.reveal(d.place(), d.heights(), d.list_view())
+    } else {
+        d.roll.by(0.0, d.heights(), d.list_view())
+    }
+    if d.shows_shell() { d.board.shell.term.snapshot_into(mut d.pane.seen) } else { d.log.snapshot_into(mut d.pane.seen) }
+}
+
+/// Which row is chosen.
+priv fn Desk.place(d: Desk) -> u64 {
+    match d.board.page {
+        .Containers => d.board.place()
+        .Images => d.board.images.chosen
+        .Volumes => d.board.volumes.chosen
+        .Machines => d.board.machines.chosen
+    }
+}
+
+/// Whether `take_focus` has something to do.
+fn Desk.focuses(d: Desk) -> bool { d.is_in_shell() && d.board.shell.typing && d.focused != d.board.shell.run }
+
+/// Whether the keyboard should go to the shell now: once for each one that opens, and when someone comes back to it.
+fn Desk.take_focus(mut d: Desk) -> bool {
+    if !d.is_in_shell() || !d.board.shell.typing {
+        d.focused = 0
+        return false
+    }
+    if d.focused == d.board.shell.run { return false }
+    d.focused = d.board.shell.run
+    true
+}
+
+/// Puts the lines that are new into the terminal that shows them.
+priv fn Desk.fill_log(mut d: Desk) {
+    let l = d.board.log
+    if l.run != d.log_run {
+        d.log = new_log(d.log.rows(), d.log.cols())
+        d.log_run = l.run
+        d.log_lines = 0
+    }
+    let new = std.num.min(l.total - d.log_lines, l.lines.len())
+    if new == 0 { return }
+    let out = std.bytes.Bytes.new()
+    for n in l.lines.len() - new..l.lines.len() {
+        // The end of a line comes before the next one, so that the last one has no empty line below it.
+        if d.log_lines > 0 || n > l.lines.len() - new { out.push_str("\r\n") }
+        if !l.lines[n].time.is_empty() { out.push_str("\u{1b}[2m${l.lines[n].time}\u{1b}[0m  ") }
+        out.push_str(l.lines[n].text)
+    }
+    d.log_lines = l.total
+    d.log.feed(out.view_of())
+}
+
+priv fn Desk.touch(mut d: Desk, what: Touch) {
+    let cell = d.cell
+    if !d.shows_shell() {
+        let _ = d.pane.touch(mut d.log, what, cell)
+        return
+    }
+    let above = d.first_shown().to_f32() * LINE
+    let there: Touch = match what {
+        .Down { x, y, clicks } => .Down { x, y: y + above, clicks }
+        .Move { x, y } => .Move { x, y: y + above }
+        .Up => .Up
+        .Wheel { by } => .Wheel { by }
+    }
+    let lines = d.pane.touch(mut d.board.shell.term, there, cell)
+    // Programs that fill the whole screen, such as `less`, scroll by themselves.
+    let key = if lines > 0 { vt.Key.Down } else { vt.Key.Up }
+    for _ in 0..std.num.min(lines.unsigned_abs(), 20) { d.type_key(key, vt.KeyMods {}, "") }
+}
+
+priv fn Desk.type_key(mut d: Desk, key: vt.Key, mods: vt.KeyMods, text: str) {
+    let bytes = d.board.shell.term.encode_key(vt.KeyEvent { key, mods, action: .Press, text: text.clone() }, .Both)
+    d.board.type_in(bytes.into_vec())
+}
+
+/// A key for the program in the shell. Letters without ctrl and the like come as text instead.
+priv fn Desk.press(mut d: Desk, key: ui.KeyIn, mods: ui.Mods) {
+    if !d.is_in_shell() { return }
+    let k = key_of(key) ?? return
+    d.board.shell.term.scroll(.Bottom)
+    d.type_key(k, vt.KeyMods { shift: mods.shift, alt: mods.opt, ctrl: mods.ctrl }, "")
+}
+
+/// Pasted text, which `main` got from macOS.
+fn Desk.paste(mut d: Desk, text: str) {
+    if d.is_in_shell() { d.board.type_in(d.board.shell.term.encode_paste(text).into_vec()) }
+}
+
+priv fn key_of(key: ui.KeyIn) -> Option<vt.Key> {
+    match key {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32))
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F { n } => .Some(.F(n))
+        .Char { ch } => .Some(.Char(ch))
+        .Hotkey { .. } => .None
+    }
+}

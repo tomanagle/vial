@@ -1,0 +1,115 @@
+namespace desktop
+
+// The Mac app: what `vial ui` shows, in a window. It's optional, and when its window closes nothing of it goes on running.
+
+@derive(Copy, Eq)
+priv enum Window { Main }
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeSys, apple.Processes, apple.Sys, apple.Cocoa } {
+        try { show()? } catch {
+            client.Problem { why } => {
+                std.sys.Stdio.eprintln("vial: $why")
+                1
+            }
+        }
+    }
+}
+
+/// The kind of event that says there's news. The window's own have lower numbers, and it does nothing about this one: whatever
+/// it does something about, it draws everything again for.
+const NEWS_CAME: u32 = 0x7001
+/// How often to see whether the window has come into sight, in milliseconds.
+const LOOK_AGAIN: u64 = 500
+
+/// Whether the window looks right already. Drawing it again takes 100 MB for macOS's graphics driver for as long as it
+/// happens every second, so that's only worth it if something else is to see. `shown` is what we asked about the last time.
+fn is_shown(d: Desk, mut shown: ui.View<Msg>, mut next: ui.View<Msg>) -> bool {
+    next.begin()
+    draw(d, mut next)
+    let same = looks_same(shown.decl, next.decl)
+    std.mem.swap(mut shown, mut next)
+    same
+}
+
+priv fn looks_same(a: ui.engine.Decl, b: ui.engine.Decl) -> bool {
+    if a.bytes != b.bytes || a.end != b.end || a.w != b.w || a.h != b.h || a.pad != b.pad || a.style != b.style || a.styles != b.styles { return false }
+    if a.text_at != b.text_at || a.text_len != b.text_len || a.lists.len() != b.lists.len() { return false }
+    for n in 0..a.lists.len() { if a.lists[n].first != b.lists[n].first || a.lists[n].top != b.lists[n].top { return false } }
+    true
+}
+
+priv fn show() -> u8 needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.os.Libc, terminal.TermWakeSys, apple.Processes, apple.Sys, apple.Cocoa } fails { client.Problem } {
+    let home = client.Home.find()?
+    let (ring, hear) = std.sys.Unix.pair_nonblocking() ?? fail client.problem("macOS has no room for another connection")
+    let (bell, ears) = (std.os.into_raw(move ring), std.os.into_raw(move hear))
+    let (call, listen) = std.sys.Unix.pair_nonblocking() ?? fail client.problem("macOS has no room for another connection")
+    let (caller, called) = (std.os.into_raw(move call), std.os.into_raw(move listen))
+    let news: std.sync.Channel<client.News> = std.sync.Channel.unbounded()
+    let wishes: std.sync.Channel<client.Wish> = std.sync.Channel.unbounded()
+    let d = Desk.new(client.find_vial(), client.login_shell())
+    d.board.offset = client.clock_offset()
+    let opened = false
+    // Whether someone can see the window, and what it shows.
+    let in_sight = true
+    let watch: u64 = 0
+    let shown: ui.View<Msg> = ui.View.new(256, 0.0, 0.0)
+    let next: ui.View<Msg> = ui.View.new(256, 0.0, 0.0)
+    scope {
+        let keeper = fork { client.keep_up(home, news, wishes, ears, .Socket { fd: caller }) }
+        let r = ui.app.Runner.open<Window, Msg>()
+        while r.next(mut d, { d, mut sh =>
+            sh.window_with(.Main, "Vial", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size.new(WIDTH, HEIGHT), min: .Some(ui.app.Size.new(700.0, 420.0)) }
+                theme: if d.look.dark { .Dark } else { .Light }
+            })
+            sh.on_change { w => .Size { w: w.w, h: w.h } }
+        }, { _, d, mut v => draw(d, mut v) }, { mut d, move msg, mut cmds =>
+            d.act(msg)
+            d.settle(std.sys.Clock.now())
+            client.send_on(mut d.board, wishes, bell)
+            if d.take_focus() { cmds.focus(pane_id()) }
+        }) {
+            let window = r.window_handle(.Main)
+            if !opened && window != 0 {
+                opened = true
+                d.look = Look.new(apple.is_dark())
+                d.cell = ui.WindowHost.measure_text(window, b"0000000000", SMALL, ui.FACE_MONO.to_u64(), b"") / 10.0
+                d.settle(std.sys.Clock.now())
+                r.invalidate(.Main)
+                watch = ui.WindowHost.watch_fd(window, called, NEWS_CAME)
+            }
+            let rings: [u8; 64] = [0; 64]
+            if (try std.os.Libc.read(called, mut rings)) is .Ok(_) {
+                while news.try_recv() is .Ok(n) { let _ = d.board.hear(n, std.sys.Clock.now()) }
+                d.look = Look.new(apple.is_dark())
+                d.settle(std.sys.Clock.now())
+                let _ = ui.WindowHost.rearm_fd(watch)
+                if d.focuses() { r.send(mut d, .Main, .Ring, { mut d, move _, mut cmds => if d.take_focus() { cmds.focus(pane_id()) } }) }
+                if in_sight && !is_shown(d, mut shown, mut next) { r.invalidate(.Main) }
+            }
+            // Nobody needs news about containers that they can't see.
+            let sight = apple.is_in_sight()
+            if opened && sight != in_sight {
+                in_sight = sight
+                d.board.wishes.push(.Pause { on: !sight })
+                r.set_idle_wait_ms(if sight { 60000 } else { LOOK_AGAIN })
+            }
+            client.send_on(mut d.board, wishes, bell)
+            if !d.copied.is_empty() { let _ = ui.engine.host_clipboard_write(window, std.mem.take(mut d.copied)) }
+            if d.pastes {
+                d.pastes = false
+                if ui.engine.host_clipboard_read(window) is .Some(text) { d.paste(text) }
+                client.send_on(mut d.board, wishes, bell)
+            }
+        }
+        r.close()
+        d.board.wishes.push(.Quit)
+        client.send_on(mut d.board, wishes, bell)
+        keeper.join_ok()
+    }
+    news.release()
+    wishes.release()
+    for fd in [bell, ears, caller, called] { std.sys.Fs.close_quiet(std.os.from_raw(fd)) }
+    if opened { 0 } else { fail client.problem("could not open a window") }
+}

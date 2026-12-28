@@ -1,0 +1,165 @@
+namespace desktop
+
+// Logs and shells: lines of letters that all have the same width. `vt` knows what's in them, and also what's selected.
+
+/// What a pane shows, apart from the terminal itself.
+struct Pane {
+    seen: vt.Snapshot
+    /// Where someone began to select, while the button is down.
+    from: Option<vt.AbsPoint>
+    /// What's left of a scroll that wasn't a whole line.
+    rest: f32
+}
+
+fn Pane.new() -> Pane { Pane { seen: vt.Snapshot.empty(), from: .None, rest: 0.0 } }
+
+/// Something that someone does with the mouse in a pane, in points from its corner.
+@derive(Copy)
+pub enum Touch {
+    Down { x: f32, y: f32, clicks: u32 }
+    Move { x: f32, y: f32 }
+    Up
+    Wheel { by: f32 }
+}
+
+/// The line and the column there. Outside of the pane, it's the nearest one.
+priv fn place(t: vt.Terminal, x: f32, y: f32, cell: f32) -> vt.AbsPoint {
+    let row = std.num.min(at_least_nothing(y / LINE), t.rows() - 1)
+    let col = std.num.min(at_least_nothing(x / cell), t.cols() - 1)
+    vt.AbsPoint.new(t.scrollback_len() - t.viewport_offset() + row, col)
+}
+
+priv fn at_least_nothing(n: f32) -> u64 { if n > 0.0 { n.to_u64() } else { 0 } }
+
+/// Selects text, or looks at other lines. Returns how many lines a program that fills the whole screen should scroll.
+fn Pane.touch(mut p: Pane, mut t: vt.Terminal, what: Touch, cell: f32) -> i64 {
+    match what {
+        .Down { x, y, clicks } => {
+            let at = place(t, x, y, cell)
+            p.from = .Some(at)
+            t.clear_selection()
+            if clicks == 2 {
+                p.from = .None
+                if word_at(t, at) is .Some(word) { t.set_selection(word) }
+            }
+            if clicks > 2 { t.set_selection(vt.Selection { anchor: at, focus: at, kind: .Line }) }
+        }
+        .Move { x, y } => {
+            let from = p.from ?? return 0
+            // Beyond the edges, there's more.
+            if y < 0.0 { t.scroll(.Delta(1)) } else if y > t.rows().to_f32() * LINE { t.scroll(.Delta(-1)) }
+            let at = place(t, x, y, cell)
+            let kind = match t.selection() {
+                .Some(s) => s.kind
+                .None => vt.SelectionKind.Char
+            }
+            if kind == .Char && at == from && t.selection() is .None { return 0 }
+            t.set_selection(vt.Selection { anchor: from, focus: at, kind })
+        }
+        .Up => p.from = .None
+        .Wheel { by } => {
+            p.rest += by
+            let lines = (p.rest / LINE).to_i64()
+            p.rest -= lines.to_f32() * LINE
+            if t.is_alt_screen() { return lines }
+            if lines != 0 { t.scroll(.Delta(-lines)) }
+        }
+    }
+    0
+}
+
+/// The columns of a line that are selected.
+fn chosen_in(t: vt.Terminal, row: u64) -> Option<(u64, u64)> {
+    let s = t.selection() ?? return .None
+    let (first, last) = s.ordered()
+    let line = t.scrollback_len() - t.viewport_offset() + row
+    if line < first.abs_row || line > last.abs_row { return .None }
+    if s.kind == .Line { return .Some((0, t.cols())) }
+    .Some((if line == first.abs_row { first.col } else { 0 }, if line == last.abs_row { last.col + 1 } else { t.cols() }))
+}
+
+/// The word there, with everything up to the next spaces. So a path or an address is one word.
+priv fn word_at(t: vt.Terminal, at: vt.AbsPoint) -> Option<vt.Selection> {
+    if !in_word(t, at.abs_row, at.col) { return .None }
+    let (first, last) = (at.col, at.col)
+    while first > 0 && in_word(t, at.abs_row, first - 1) { first -= 1 }
+    while last + 1 < t.cols() && in_word(t, at.abs_row, last + 1) { last += 1 }
+    .Some(vt.Selection { anchor: vt.AbsPoint.new(at.abs_row, first), focus: vt.AbsPoint.new(at.abs_row, last), kind: .Char })
+}
+
+priv fn in_word(t: vt.Terminal, line: u64, col: u64) -> bool {
+    let back = t.scrollback_len()
+    let c = if line < back { t.scrollback_cell(line, col) } else { t.cell(line - back, col) }
+    let ch = c.codepoint()
+    ch != 0 && ch != ' '
+}
+
+/// The first 16 colours of programs, so that all of them can be read. The others are the same everywhere.
+priv const DARK: [u32; 16] = [
+    0x4a4d55, 0xff7a70, 0x4fcf8f, 0xe0b85a, 0x6f9bff, 0xd48bff, 0x4fc7d6, 0xc9cbd1
+    0x7d8088, 0xff9d95, 0x7be0ac, 0xf0d083, 0x9bb9ff, 0xe3b0ff, 0x85dde8, 0xffffff
+]
+priv const LIGHT: [u32; 16] = [
+    0x000000, 0x990000, 0x00821a, 0x7a6a00, 0x0000b2, 0xa000a0, 0x007a8a, 0x8a8a8a
+    0x666666, 0xc81e1e, 0x0f8f2e, 0x8f7c00, 0x1f3fff, 0xc000c0, 0x00899a, 0x5c5c5c
+]
+
+priv fn color_of(l: Look, t: vt.Terminal, c: vt.Color, plain: ui.Color) -> ui.Color {
+    match c {
+        .Default => plain
+        .Indexed(n) => {
+            if n < 16 { return ui.Color.from_rgb(if l.dark { DARK[n.to_u64()] } else { LIGHT[n.to_u64()] }, 1.0) }
+            let p = t.palette_color(.Palette(n))
+            ui.Color.srgb(p.r, p.g, p.b, 1.0)
+        }
+        .Rgb { r, g, b } => ui.Color.srgb(r, g, b, 1.0)
+    }
+}
+
+/// The first line to draw, if there's room for this many less than there are. The empty ones at the end don't count.
+fn first_line(seen: vt.Snapshot, less: u64) -> u64 {
+    (used_lines(seen) + less).saturating_sub(seen.rows.len())
+}
+
+/// How many lines there are without the empty ones at the end.
+fn used_lines(seen: vt.Snapshot) -> u64 {
+    let end = seen.rows.len()
+    while end > 0 && !seen.rows[end - 1].runs.any({ r => !r.text.trim().is_empty() }) { end -= 1 }
+    end
+}
+
+/// Draws the lines of a terminal from `first` on. `typing` is whether what people type goes there.
+fn draw_pane(l: Look, mut v: ui.View<Msg>, t: vt.Terminal, seen: vt.Snapshot, first: u64, cell: f32, typing: bool) {
+    let plain = v.style(ui.Style { font: mono(), color: .Some(l.text), skip_text_measure: true, ..ui.Style.plain() })
+    let marked = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(l.background, l.accent, 0.35)), ..ui.Style.plain() })
+    for n in first..seen.rows.len() {
+        v.stack_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: LINE }, ..ui.Box.fill() }) { mut v =>
+            let chosen = chosen_in(t, n)
+            if chosen is .Some((from, to)) { at_column(mut v, "chosen", from, cell) { mut v => v.rect("mark", ui.Box { style: marked, ..fixed((to - from).to_f32() * cell, LINE) }) } }
+            for s in seen.rows[n].bg_spans {
+                let look = v.style(ui.Style { bg: .Some(color_of(l, t, s.color, l.background)), ..ui.Style.plain() })
+                at_column(mut v, "under${s.start_col}", s.start_col, cell) { mut v => v.rect("color", ui.Box { style: look, ..fixed((s.end_col - s.start_col).to_f32() * cell, LINE) }) }
+            }
+            for r in seen.rows[n].runs {
+                let look = if r.style.is_default() { plain } else {
+                    let (front, back) = (color_of(l, t, r.style.fg(), if r.style.has_attr(vt.ATTR_DIM) { l.muted } else { l.text }), color_of(l, t, r.style.bg(), l.background))
+                    let reverse = r.style.has_attr(vt.ATTR_REVERSE)
+                    v.style(ui.Style { font: mono(), skip_text_measure: true, color: .Some(if reverse { back } else { front }), bg: if reverse { .Some(front) } else { .None }, ..ui.Style.plain() })
+                }
+                at_column(mut v, "text${r.start_col}", r.start_col, cell) { mut v =>
+                    v.text_box("text", r.text, .Fixed { pt: (r.end_col - r.start_col).to_f32() * cell }, .Fixed { pt: LINE }, look)
+                }
+            }
+            if seen.cursor is .Visible { row, col, .. } && row == n && typing {
+                let look = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.text, 0.55)), ..ui.Style.plain() })
+                at_column(mut v, "cursor", col, cell) { mut v => v.rect("block", ui.Box { style: look, ..fixed(cell, LINE) }) }
+            }
+        }
+    }
+}
+
+/// Something that starts at a column of a line.
+@inline
+priv fn at_column(mut v: ui.View<Msg>, key: str, column: u64, cell: f32, what: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: LINE }, pad: ui.Insets { left: column.to_f32() * cell, ..ui.Insets.zero() }, ..ui.Box.fill() }) { mut v => what(mut v) }
+}

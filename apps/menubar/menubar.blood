@@ -1,0 +1,100 @@
+namespace menubar
+
+// The item in the menu bar. It's off unless someone turns it on with `vial menubar on`, and it only does something
+// while its menu is open: then it asks how everything is, once.
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, apple.Processes, apple.Cocoa } {
+        try { show()? } catch {
+            client.Problem { why } => {
+                std.sys.Stdio.eprintln("vial: $why")
+                1
+            }
+        }
+    }
+}
+
+priv fn show() -> u8 needs { std.sys.Host, std.os.Libc, apple.Processes, apple.Cocoa } fails { client.Problem } {
+    let home = client.Home.find()?
+    let item = apple.StatusItem.show("testtube.2", "Vial") ?? fail client.problem("macOS has no menu bar for this program")
+    // It ends when macOS ends it.
+    while true {
+        item.wait()
+        open_menu(home, item)
+    }
+    0
+}
+
+/// What an entry of the menu does.
+enum Act {
+    Nothing
+    /// Puts a project to sleep, or wakes it.
+    Rest { key: str, name: str, verb: str }
+    Start
+    OpenApp
+    OpenTerminal
+}
+
+priv fn open_menu(home: client.Home, item: apple.StatusItem) needs { std.sys.Host, std.os.Libc, apple.Processes, apple.Cocoa } {
+    let seen = client.look_once(home)
+    let running = seen is .Some(_) || home.is_running()
+    let menu = menu_of(seen, running)
+    let entries = [apple.Entry { title: e.title.clone(), note: e.note.clone(), enabled: e.enabled } for (e, _) in menu]
+    let n = item.choose(entries) ?? return
+    if n >= menu.len() { return }
+    let trouble = match menu[n].1 {
+        .Nothing => return
+        .Rest { key, name, verb } => rest(home, key, name, verb)
+        .Start => client.start_vial()
+        .OpenApp => client.open_app(home)
+        .OpenTerminal => open_terminal(home)
+    }
+    if trouble is .Some(why) { item.complain("That didn't work", why) }
+}
+
+/// What the menu says, and what each entry does.
+fn menu_of(seen: Option<(client.Overview, apple.Cost)>, running: bool) -> Vec<(apple.Entry, Act)> {
+    let out: Vec<(apple.Entry, Act)> = []
+    match seen {
+        .Some((all, cost)) => {
+            let (up, asleep) = all.count()
+            out.push((apple.Entry { title: "$up running, $asleep asleep", note: client.memory_words(cost.memory), enabled: false }, .Nothing))
+            if !all.projects.is_empty() { out.push((apple.Entry.line(), .Nothing)) }
+            // Containers that aren't in a project come last, as everywhere.
+            for n in 0..2 * all.projects.len() {
+                let p = all.projects[n % all.projects.len()]
+                if p.composed != (n < all.projects.len()) { continue }
+                let verb = match p.facts.state {
+                    "running" => "sleep"
+                    "asleep" => "wake"
+                    _ => ""
+                }
+                let act: Act = if verb.is_empty() { .Nothing } else { .Rest { key: p.key.clone(), name: p.facts.name.clone(), verb: verb.clone() } }
+                out.push((apple.Entry { title: p.facts.name.clone(), note: p.facts.state.clone(), enabled: !verb.is_empty() }, act))
+            }
+        }
+        .None => {
+            out.push((apple.Entry { title: if running { client.NO_ANSWER } else { client.NOT_RUNNING }, note: "", enabled: false }, .Nothing))
+            if !running { out.push((apple.Entry { title: "Start Vial", note: "", enabled: true }, .Start)) }
+        }
+    }
+    out.push((apple.Entry.line(), .Nothing))
+    out.push((apple.Entry { title: "Open Vial", note: "", enabled: true }, .OpenApp))
+    out.push((apple.Entry { title: "Open in terminal", note: "", enabled: running }, .OpenTerminal))
+    out
+}
+
+/// Returns why it didn't work.
+priv fn rest(home: client.Home, key: str, name: str, verb: str) -> Option<str> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
+    let (status, answer) = client.request(home.docker_socket(), "POST", "/vial/projects/$key/$verb", client.SLEEPS_WITHIN) ?? return .Some(client.NO_ANSWER)
+    if status < 300 || status == 304 { return .None }
+    .Some("Could not $verb $name: ${client.read_trouble(answer)}")
+}
+
+priv fn open_terminal(home: client.Home) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let got = try client.open_in_terminal(home, [client.find_vial(), "ui"])
+    match got {
+        .Ok(_) => .None
+        .Err(p) => .Some(p.why)
+    }
+}

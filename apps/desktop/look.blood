@@ -1,0 +1,88 @@
+namespace desktop
+
+// Colours and sizes, as in `docs/ui.html`.
+
+@derive(Copy)
+struct Look {
+    dark: bool
+    background: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    /// The column at the left.
+    side: ui.Color
+    border: ui.Color
+    accent: ui.Color
+    on_accent: ui.Color
+    /// Links. The accent itself is too dark for that on a dark background.
+    accent_text: ui.Color
+    running: ui.Color
+    asleep: ui.Color
+    danger: ui.Color
+}
+
+priv fn pick(dark: bool, light: u32, other: u32) -> ui.Color { ui.Color.from_rgb(if dark { other } else { light }, 1.0) }
+
+fn Look.new(dark: bool) -> Look {
+    Look {
+        dark
+        background: pick(dark, 0xffffff, 0x151619), text: pick(dark, 0x1c1d20, 0xf1f1f2), muted: pick(dark, 0x6a6c73, 0x8d9098)
+        side: pick(dark, 0xf3f3f5, 0x1b1c20), border: pick(dark, 0xdcdde1, 0x2b2d32), accent: pick(dark, 0x2f62ee, 0x2f62ee), on_accent: pick(dark, 0xffffff, 0xffffff), accent_text: pick(dark, 0x2459d8, 0x6f9bff)
+        running: pick(dark, 0x0b7f55, 0x2fbf8a), asleep: pick(dark, 0x2459d8, 0x6f9bff), danger: pick(dark, 0xc22b2b, 0xff7a70)
+    }
+}
+
+/// The colour of a state's name.
+fn Look.state(l: Look, state: str) -> ui.Color {
+    match state {
+        "running" => l.running
+        "asleep" => l.asleep
+        "stopped" | "off" => l.muted
+        _ => l.danger
+    }
+}
+
+const SIDE: f32 = 140.0
+const LIST: f32 = 236.0
+/// Room around what's in the third column.
+const AROUND: f32 = 16.0
+/// The name, what's below it, the buttons and the tabs. The log or the shell comes after that.
+const NAME_AT: f32 = 14.0
+const NAME: f32 = 22.0
+const BELOW: f32 = 19.0
+const BUTTONS: f32 = 26.0
+const TABS: f32 = 27.0
+const GAP: f32 = 12.0
+const PANE_AT: f32 = NAME_AT + NAME + BELOW + GAP + BUTTONS + GAP + TABS + 10.0
+
+const LINE: f32 = 18.0
+/// How many lines the note below a log takes, and what's above a shell that's over.
+const NOTE: u64 = 2
+const OVER: u64 = 4
+const SMALL: f32 = 11.5
+
+fn plain() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+fn strong() -> ui.Font { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+fn mono() -> ui.Font { ui.Font.sized(SMALL, ui.FACE_MONO) }
+
+/// Text in one colour.
+fn ink(mut v: ui.View<Msg>, color: ui.Color, font: ui.Font) -> ui.StyleId { v.style(ui.Style { color: .Some(color), font, ..ui.Style.plain() }) }
+
+fn fixed(w: f32, h: f32) -> ui.Box { ui.Box.fixed(w, h) }
+
+/// As much of the text as there's room for, with `…` if that's not all.
+fn fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let all = [std.text.from_scalar(c) for c in text.chars()]
+    let (least, most): (u64, u64) = (0, all.len())
+    while least + 1 < most {
+        let half = (least + most) / 2
+        if v.measure_text("${start_of(all, half)}…", font) <= room { least = half } else { most = half }
+    }
+    "${start_of(all, least)}…"
+}
+
+priv fn start_of(all: Vec<str>, count: u64) -> str {
+    let out = ""
+    for n in 0..count { out.push(all[n]) }
+    out
+}
