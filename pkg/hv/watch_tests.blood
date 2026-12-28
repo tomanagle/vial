@@ -1,0 +1,97 @@
+namespace hv
+
+/// What `wait` reports, as text: the token, and `r` with how much there is, `w` or `h`.
+priv fn news(watch: i32, longest: u64) -> Vec<str> needs { bus.Watch } fails { bus.Error } {
+    let events: Vec<bus.News> = []
+    bus.Watch.wait(watch, mut events, longest)?
+    let all: Vec<str> = []
+    for e in events {
+        all.push("${e.token}${if e.readable { "r${e.bytes}" } else { "" }}${if e.writable { "w" } else { "" }}${if e.hangup { "h" } else { "" }}")
+    }
+    all.sort()
+    all
+}
+
+test "sockets say once what changed, and listeners for as long as it's so" {
+    provide { std.sys.Host, Sys, Watches } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = Sys.socketpair(1, 1, 0, mut pair)?
+        let (ours, theirs) = (pair.read, pair.write)
+        let watch = bus.Watch.open_watch()?
+        assert news(watch, 0)?.is_empty()
+
+        bus.Watch.await_changes(watch, ours, 7)?
+        assert news(watch, bus.FOREVER)? == ["7w"] && news(watch, 0)?.is_empty()
+        assert Sys.write_bytes(theirs, b"abc")? == 3
+        assert news(watch, bus.FOREVER)? == ["7r3"] && news(watch, 0)?.is_empty()
+
+        // A later wish takes the place of an earlier one.
+        bus.Watch.await_input(watch, theirs, 9)?
+        assert Sys.write_bytes(ours, b"abc")? == 3
+        assert news(watch, 0)? == ["9r3"] && news(watch, 0)? == ["9r3"]
+
+        discard(Sys.close(theirs))
+        let last = news(watch, bus.FOREVER)?
+        assert last.contains("7r3h")
+        discard(Sys.close(ours))
+        assert news(watch, 0)?.is_empty()
+        bus.Watch.close_watch(watch)
+    }
+}
+
+test "a socket can keep small pieces to itself" {
+    provide { std.sys.Host, Sys, Watches } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = Sys.socketpair(1, 1, 0, mut pair)?
+        let (ours, theirs) = (pair.read, pair.write)
+        let watch = bus.Watch.open_watch()?
+        bus.Watch.await_changes(watch, ours, 7)?
+        assert news(watch, bus.FOREVER)? == ["7w"]
+
+        bus.Watch.await_bytes(watch, ours, 7, 1000000000)?
+        assert Sys.write_bytes(theirs, b"abc")? == 3
+        let began = bus.Watch.now()
+        assert news(watch, 0)?.is_empty() && news(watch, 3000000)?.is_empty()
+        let took = bus.Watch.now() - began
+        assert took >= 3000000 && took < 1000000000
+
+        // What came in the meantime counts, and from now on everything does again.
+        bus.Watch.await_bytes(watch, ours, 7, 1)?
+        assert news(watch, bus.FOREVER)? == ["7r3"] && news(watch, 0)?.is_empty()
+        assert Sys.write_bytes(theirs, b"d")? == 1
+        assert news(watch, bus.FOREVER)? == ["7r4"]
+
+        // The end always counts.
+        bus.Watch.await_bytes(watch, ours, 7, 1000000000)?
+        discard(Sys.close(theirs))
+        assert news(watch, bus.FOREVER)?.contains("7r4h")
+        discard(Sys.close(ours))
+        bus.Watch.close_watch(watch)
+    }
+}
+
+test "another thread can end the wait" {
+    provide { std.sys.Host, Sys, Watches } {
+        let watch = bus.Watch.open_watch()?
+        bus.Watch.wake(watch)
+        bus.Watch.wake(watch)
+        // Both count as one, and nothing is left afterwards.
+        assert news(watch, bus.FOREVER)? == ["${bus.WOKEN}"] && news(watch, 0)?.is_empty()
+        bus.Watch.close_watch(watch)
+    }
+}
+
+test "looking costs no wait" {
+    provide { std.sys.Host, Sys, Watches } {
+        let watch = bus.Watch.open_watch()?
+        let least = std.u64.MAX
+        // Other programs can hold us up, but not every time.
+        for _ in 0..20 {
+            let began = Sys.clock(CLOCK_REALTIME)
+            for _ in 0..100 { let _ = news(watch, 0)? }
+            least = std.num.min(least, Sys.clock(CLOCK_REALTIME).saturating_sub(began) / 100)
+        }
+        assert least < 5000
+        bus.Watch.close_watch(watch)
+    }
+}

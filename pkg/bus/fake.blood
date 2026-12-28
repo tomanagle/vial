@@ -1,0 +1,339 @@
+namespace bus
+
+/// What `Fake` lets a test see and change beyond the guest's memory.
+pub shareable service Outside {
+    fn set_file(bytes: [u8])
+    fn file() -> std.bytes.Bytes
+    /// Gives the socket bytes to read. `end_input` makes it report the end once they are gone.
+    fn feed(bytes: [u8])
+    fn end_input()
+    /// Has the next read get no more than this, even if there's more.
+    fn stop_after(bytes: u64)
+    /// Limits how much more the socket takes before it would block.
+    fn set_room(bytes: u64)
+    fn sent() -> std.bytes.Bytes
+    /// Whether the socket was told that nothing more will come.
+    fn output_ended() -> bool
+    fn closed() -> bool
+    fn is_high(line: u32) -> bool
+    /// What `start`, `connect` and `listen` were asked for, and who `send_to` sent what.
+    fn log() -> Vec<str>
+    /// Makes connections fail with this `errno`, or go on without an outcome with `UNDECIDED`.
+    fn refuse(code: i32)
+    /// Has a datagram arrive at a listening socket.
+    fn deliver(sender: std.sys.SocketAddr, bytes: [u8])
+    /// Has `accept` return this socket once.
+    fn call(fd: i32)
+}
+
+struct World {
+    memory: std.bytes.Bytes
+    file: std.bytes.Bytes
+    input: std.bytes.Bytes
+    ended: bool
+    stop: u64
+    room: u64
+    output: std.bytes.Bytes
+    output_ended: bool
+    closed: bool
+    high: u64
+    log: Vec<str>
+    refusal: i32
+    letters: Vec<(std.sys.SocketAddr, std.bytes.Bytes)>
+    calls: Vec<i32>
+}
+
+/// Where `Fake` has memory.
+pub const FAKE_BASE: u64 = 0x100000
+pub const FAKE_SIZE: u64 = 0x40000
+/// The descriptors that `start`, `connect` and `listen` give, and the port that `listen` finds.
+pub const STARTED: i32 = 40
+pub const CONNECTED: i32 = 41
+pub const LISTENING: i32 = 42
+pub const FREE_PORT: u16 = 50000
+pub const UNDECIDED: i32 = -1
+/// What the Mac's clock always says.
+pub const NOON: u64 = 1700000000000000001
+
+/// Guest memory for tests. There is one file and one socket, whatever descriptor is asked for,
+/// and interrupt lines 0 to 63.
+pub layer Fake: Ram, Sockets, Irq, Outside {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(new_world())
+
+    fn load_u16_le(at: u64) -> u16 { load(world, at, 2).to_u16() }
+    fn load_u32_le(at: u64) -> u32 { load(world, at, 4).to_u32() }
+    fn load_u64_le(at: u64) -> u64 { load(world, at, 8) }
+    fn store_u8(at: u64, value: u8) { store(world, at, value.to_u64(), 1) }
+    fn store_u16_le(at: u64, value: u16) { store(world, at, value.to_u64(), 2) }
+    fn store_u32_le(at: u64, value: u32) { store(world, at, value.to_u64(), 4) }
+    fn store_u64_le(at: u64, value: u64) { store(world, at, value, 8) }
+    fn copy_out(at: u64, mut to: [u8]) fails { Error } {
+        let n = to.len()
+        let got: Result<std.bytes.Bytes, Error> = world.with_mutex { mut w => try w.copy_out(at, n) }
+        let bytes = got?
+        for i in 0..n { to[i] = bytes.byte(i) }
+    }
+    fn copy_in(at: u64, from: [u8]) fails { Error } {
+        let got: Result<(), Error> = world.with_mutex { mut w => try w.copy_in(at, from) }
+        got?
+    }
+    fn file_read(_fd: i32, start: u64, into: [Span]) -> u64 fails { Error } {
+        let got: Result<u64, Error> = world.with_mutex { mut w => try w.file_read(start, into) }
+        got?
+    }
+    fn file_write(_fd: i32, start: u64, from: [Span]) -> u64 fails { Error } {
+        let got: Result<u64, Error> = world.with_mutex { mut w => try w.file_write(start, from) }
+        got?
+    }
+    fn file_append(_fd: i32, from: [Span]) -> u64 fails { Error } {
+        let got: Result<u64, Error> = world.with_mutex { mut w =>
+            let end = w.file.len()
+            try w.file_write(end, from)
+        }
+        got?
+    }
+    fn file_forget(_fd: i32, start: u64, len: u64) fails { Error } {
+        world.with_mutex { mut w =>
+            for n in start..start + len { w.file.set(n, 0) }
+        }
+    }
+    fn supply(_at: u64) {}
+    fn give_back(piece: Span) fails { Error } {
+        let got: Result<(), Error> = world.with_mutex { mut w => try w.copy_in(piece.at, std.bytes.Bytes.zeroed(piece.len).view_of()) }
+        got?
+    }
+
+    fn prepare(_listener: i32) {}
+    fn accept(_listener: i32) -> i32 fails { Error } {
+        let got = world.with_mutex { mut w => (try w.calls.pop()).ok() }
+        got ?? fail .WouldBlock
+    }
+    fn start(program: [str]) -> i32 fails { Error } {
+        world.with_mutex { mut w => w.log.push(program[0].clone()) }
+        STARTED
+    }
+    fn connect(wire: Wire, to: std.sys.SocketAddr) -> i32 fails { Error } {
+        world.with_mutex { mut w => w.log.push("${name(wire)} ${address(to)}") }
+        CONNECTED
+    }
+    fn connected(_fd: i32) fails { Error } {
+        let code = world.with_mutex { mut w => w.refusal }
+        if code == UNDECIDED { fail .WouldBlock }
+        if code != 0 { fail .Refused { code } }
+    }
+    fn listen(wire: Wire, at: std.sys.SocketAddr) -> Listening fails { Error } {
+        world.with_mutex { mut w => w.log.push("listen ${name(wire)} ${address(at)}") }
+        let code = world.with_mutex { mut w => w.refusal }
+        if code != 0 { fail .Refused { code } }
+        let port = match at { .V4 { port, .. } => port, .V6 { port, .. } => port }
+        Listening { fd: LISTENING, port: if port == 0 { FREE_PORT } else { port } }
+    }
+    fn limit(_fd: i32, _room: Room) {}
+    fn is_local(_fd: i32) -> bool { true }
+    fn time() -> u64 { NOON }
+    fn watch_clock() -> i32 fails { Error } { fail .WouldBlock }
+    fn heard_clock(_watch: i32) {}
+    fn pressure() -> u8 { 2 }
+    fn read(_fd: i32, into: [Span]) -> u64 fails { Error } {
+        let got: Result<u64, Error> = world.with_mutex { mut w => try w.stream_read(into) }
+        got?
+    }
+    fn read_bytes(_fd: i32, mut to: [u8]) -> u64 fails { Error } {
+        let room = to.len()
+        let got: Result<std.bytes.Bytes, Error> = world.with_mutex { mut w => try w.take_input(room) }
+        let bytes = got?
+        for i in 0..bytes.len() { to[i] = bytes.byte(i) }
+        bytes.len()
+    }
+    fn write(_fd: i32, from: [Span]) -> u64 fails { Error } {
+        let got: Result<u64, Error> = world.with_mutex { mut w => try w.stream_write(from) }
+        got?
+    }
+    fn write_bytes(_fd: i32, from: [u8]) -> u64 fails { Error } {
+        let got: Result<u64, Error> = world.with_mutex { mut w => try w.send(from) }
+        got?
+    }
+    fn receive(_fd: i32, mut to: [u8]) -> (u64, std.sys.SocketAddr) fails { Error } {
+        let letter = world.with_mutex { mut w => (try w.letters.remove(0)).ok() }
+        let (sender, bytes) = letter ?? fail .WouldBlock
+        for i in 0..bytes.len() { to[i] = bytes.byte(i) }
+        (bytes.len(), sender)
+    }
+    fn send_to(_fd: i32, to: std.sys.SocketAddr, from: [u8]) fails { Error } {
+        let text = std.text.from_utf8_lossy(from)
+        world.with_mutex { mut w => w.log.push("${address(to)} $text") }
+    }
+    fn end_writing(_fd: i32) { world.with_mutex { mut w => w.output_ended = true } }
+    fn close(_fd: i32) { world.with_mutex { mut w => w.closed = true } }
+    fn abort(_fd: i32) { world.with_mutex { mut w => w.closed = true } }
+
+    fn set(line: u32, high: bool) {
+        let bit: u64 = 1 << line.to_u64()
+        world.with_mutex { mut w => w.high = if high { w.high | bit } else { w.high & ~bit } }
+    }
+
+    fn set_file(bytes: [u8]) {
+        world.with_mutex { mut w =>
+            w.file.clear()
+            w.file.push_bytes(bytes)
+        }
+    }
+    fn file() -> std.bytes.Bytes { world.with_mutex { mut w => w.file.clone() } }
+    fn feed(bytes: [u8]) { world.with_mutex { mut w => w.input.push_bytes(bytes) } }
+    fn end_input() { world.with_mutex { mut w => w.ended = true } }
+    fn stop_after(bytes: u64) { world.with_mutex { mut w => w.stop = bytes } }
+    fn set_room(bytes: u64) { world.with_mutex { mut w => w.room = bytes } }
+    fn sent() -> std.bytes.Bytes { world.with_mutex { mut w => w.output.clone() } }
+    fn output_ended() -> bool { world.with_mutex { mut w => w.output_ended } }
+    fn closed() -> bool { world.with_mutex { mut w => w.closed } }
+    fn is_high(line: u32) -> bool { world.with_mutex { mut w => w.high >> line.to_u64() & 1 == 1 } }
+    fn log() -> Vec<str> { world.with_mutex { mut w => w.log.clone() } }
+    fn refuse(code: i32) { world.with_mutex { mut w => w.refusal = code } }
+    fn deliver(sender: std.sys.SocketAddr, bytes: [u8]) {
+        let letter = std.bytes.Bytes.new()
+        letter.push_bytes(bytes)
+        world.with_mutex { mut w => w.letters.push((sender, letter)) }
+    }
+    fn call(fd: i32) { world.with_mutex { mut w => w.calls.push(fd) } }
+}
+
+priv fn name(wire: Wire) -> str {
+    match wire {
+        .Tcp => "tcp"
+        .Udp => "udp"
+        .Ping => "ping"
+    }
+}
+
+priv fn address(at: std.sys.SocketAddr) -> str {
+    match at {
+        .V4 { ip, port } => "$ip:$port"
+        .V6 { ip, port, .. } => "[$ip]:$port"
+    }
+}
+
+priv fn new_world() -> World {
+    World {
+        memory: std.bytes.Bytes.zeroed(FAKE_SIZE)
+        file: std.bytes.Bytes.new()
+        input: std.bytes.Bytes.new()
+        ended: false
+        stop: std.u64.MAX
+        room: std.u64.MAX
+        output: std.bytes.Bytes.new()
+        output_ended: false
+        closed: false
+        high: 0
+        log: []
+        refusal: 0
+        letters: []
+        calls: []
+    }
+}
+
+priv fn offset(at: u64, len: u64) -> u64 fails { Error } {
+    if !inside(FAKE_BASE, FAKE_SIZE, at, len) { fail .OutOfRange }
+    at - FAKE_BASE
+}
+
+priv fn World.copy_out(w: World, at: u64, len: u64) -> std.bytes.Bytes fails { Error } {
+    let from = offset(at, len)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(w.memory.view_range(from, from + len))
+    out
+}
+
+priv fn World.copy_in(mut w: World, at: u64, from: [u8]) fails { Error } {
+    let to = offset(at, from.len())?
+    for i in 0..from.len() { w.memory.set(to + i, from[i]) }
+}
+
+priv fn World.file_read(mut w: World, start: u64, into: [Span]) -> u64 fails { Error } {
+    let done: u64 = 0
+    for s in into {
+        let to = offset(s.at, s.len)?
+        for i in 0..s.len {
+            if start + done >= w.file.len() { return done }
+            w.memory.set(to + i, w.file.byte(start + done))
+            done += 1
+        }
+    }
+    done
+}
+
+priv fn World.file_write(mut w: World, start: u64, from: [Span]) -> u64 fails { Error } {
+    let done: u64 = 0
+    for s in from {
+        let source = offset(s.at, s.len)?
+        if w.file.len() < start + done + s.len { w.file.resize(start + done + s.len, 0) }
+        for i in 0..s.len { w.file.set(start + done + i, w.memory.byte(source + i)) }
+        done += s.len
+    }
+    done
+}
+
+priv fn World.stream_read(mut w: World, into: [Span]) -> u64 fails { Error } {
+    let room: u64 = 0
+    for s in into { room += s.len }
+    let bytes = w.take_input(room)?
+    let done: u64 = 0
+    for s in into {
+        let to = offset(s.at, s.len)?
+        for i in 0..std.num.min(s.len, bytes.len() - done) { w.memory.set(to + i, bytes.byte(done + i)) }
+        done += std.num.min(s.len, bytes.len() - done)
+    }
+    done
+}
+
+priv fn World.take_input(mut w: World, room: u64) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    if w.input.is_empty() {
+        if w.ended { return out }
+        fail .WouldBlock
+    }
+    let n = std.num.min(std.num.min(room, w.input.len()), w.stop)
+    w.stop = std.u64.MAX
+    out.push_bytes(w.input.view_range(0, n))
+    w.input.consume(n)
+    out
+}
+
+priv fn World.stream_write(mut w: World, from: [Span]) -> u64 fails { Error } {
+    let done: u64 = 0
+    for s in from {
+        let source = offset(s.at, s.len)?
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(w.memory.view_range(source, source + s.len))
+        if done > 0 && w.room == 0 { return done }
+        let n = w.send(bytes.view_of())?
+        done += n
+        if n < s.len { return done }
+    }
+    done
+}
+
+priv fn World.send(mut w: World, from: [u8]) -> u64 fails { Error } {
+    let n = std.num.min(from.len(), w.room)
+    if n == 0 && from.len() > 0 { fail .WouldBlock }
+    w.output.push_bytes(from[0..n])
+    if w.room != std.u64.MAX { w.room -= n }
+    n
+}
+
+priv fn load(world: std.sync.Shared<std.sync.Mutex<World>>, at: u64, size: u64) -> u64 {
+    world.with_mutex { mut w =>
+        let v: u64 = 0
+        if inside(FAKE_BASE, FAKE_SIZE, at, size) {
+            for i in 0..size { v = v | w.memory.byte(at - FAKE_BASE + i).to_u64() << i * 8 }
+        }
+        v
+    }
+}
+
+priv fn store(world: std.sync.Shared<std.sync.Mutex<World>>, at: u64, value: u64, size: u64) {
+    world.with_mutex { mut w =>
+        if inside(FAKE_BASE, FAKE_SIZE, at, size) {
+            for i in 0..size { w.memory.set(at - FAKE_BASE + i, (value >> i * 8).to_u8()) }
+        }
+    }
+}

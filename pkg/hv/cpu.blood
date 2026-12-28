@@ -1,0 +1,88 @@
+namespace hv
+
+/// A virtual CPU. Only the thread that created it may use it, except for `stop_cpu`.
+@derive(Copy)
+pub struct Cpu {
+    pub id: u64
+    /// Where the framework describes the last exit.
+    priv exit: u64
+}
+
+/// Why a CPU stopped running the guest.
+@derive(Copy, Eq)
+pub enum Exit {
+    /// `stop_cpu` interrupted it.
+    Stopped
+    /// The guest did something for us to handle. `syndrome` is its `ESR_EL2`.
+    Trap { syndrome: u64, guest: u64 }
+    Timer
+    Unknown { reason: u32 }
+}
+
+/// `X0` to `X30` are 0 to 30.
+pub const REG_PC: u32 = 31
+pub const REG_CPSR: u32 = 34
+pub const SYS_MPIDR_EL1: u16 = 0xc005
+pub const SYS_SCTLR_EL1: u16 = 0xc080
+const SYS_ID_AA64MMFR0_EL1: u16 = 0xc038
+/// Where that register says whether the CPU has `FEAT_ECV`.
+const ECV_SHIFT: u64 = 60
+/// EL1 with its own stack pointer and every interrupt masked: how arm64 Linux expects to start.
+pub const CPSR_BOOT: u64 = 0x3c5
+
+pub fn Cpu.create() -> Cpu needs { Sys } fails { Error } {
+    let id: u64 = 0
+    let exit: u64 = 0
+    checked(Sys.vcpu_create(mut id, mut exit, .None))?
+    Cpu { id, exit }
+}
+
+pub fn Cpu.destroy(cpu: Cpu) needs { Sys } { discard(Sys.vcpu_destroy(cpu.id)) }
+
+/// Runs the guest until something needs handling.
+pub fn Cpu.run(cpu: Cpu) -> Exit needs { Sys } fails { Error } {
+    checked(Sys.vcpu_run(cpu.id))?
+    let reason = Sys.load_u32(cpu.exit, RELAXED)
+    match reason {
+        0 => .Stopped
+        1 => .Trap { syndrome: Sys.load_u64(cpu.exit + 8, RELAXED), guest: Sys.load_u64(cpu.exit + 24, RELAXED) }
+        2 => .Timer
+        _ => .Unknown { reason }
+    }
+}
+
+pub fn Cpu.reg(cpu: Cpu, reg: u32) -> u64 needs { Sys } fails { Error } {
+    let value: u64 = 0
+    checked(Sys.get_reg(cpu.id, reg, mut value))?
+    value
+}
+
+pub fn Cpu.set_reg(cpu: Cpu, reg: u32, value: u64) needs { Sys } fails { Error } {
+    checked(Sys.set_reg(cpu.id, reg, value))?
+}
+
+pub fn Cpu.sys_reg(cpu: Cpu, reg: u16) -> u64 needs { Sys } fails { Error } {
+    let value: u64 = 0
+    checked(Sys.get_sys_reg(cpu.id, reg, mut value))?
+    value
+}
+
+pub fn Cpu.set_sys_reg(cpu: Cpu, reg: u16, value: u64) needs { Sys } fails { Error } {
+    checked(Sys.set_sys_reg(cpu.id, reg, value))?
+}
+
+/// Tells the guest about `FEAT_ECV`, if this Mac has it. Then Linux and its programs can read the clock without
+/// waiting until everything before that is done: 3.5 ns instead of 8.5, several times for each packet. It works
+/// for guests, but the framework doesn't tell them.
+pub fn Cpu.offer_quick_clock(cpu: Cpu) needs { Sys } fails { Error } {
+    let (has, size): (u32, u64) = (0, 4)
+    if Sys.sysctl(b"hw.optional.arm.FEAT_ECV\0", mut has, mut size, 0, 0) != 0 || has == 0 { return }
+    let features = cpu.sys_reg(SYS_ID_AA64MMFR0_EL1)?
+    if features >> ECV_SHIFT == 0 { cpu.set_sys_reg(SYS_ID_AA64MMFR0_EL1, features | 1 << ECV_SHIFT)? }
+}
+
+/// Makes a CPU return from `run`, or from its next `run` if it's not in one. Works from any thread.
+pub fn stop_cpu(id: u64) needs { Sys } {
+    let list = id
+    discard(Sys.vcpus_exit(mut list, 1))
+}

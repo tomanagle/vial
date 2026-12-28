@@ -1,0 +1,162 @@
+namespace hv
+
+/// The C memory orders that `__atomic_load_*` and `__atomic_store_*` take.
+const RELAXED: i32 = 0
+const ACQUIRE: i32 = 2
+const RELEASE: i32 = 3
+
+/// macOS takes at most this many pieces in one read or write.
+const MAX_VECTORS: u64 = 1024
+
+/// A guest's memory, and the sockets that exchange data with it.
+pub layer Mapped(memory: Memory): bus.Ram, bus.Sockets needs { Sys } {
+    fn load_u16_le(at: u64) -> u16 {
+        if memory.has(at, 2) { Sys.load_u16(memory.host_of(at), ACQUIRE) } else { 0 }
+    }
+    fn load_u32_le(at: u64) -> u32 {
+        if memory.has(at, 4) { Sys.load_u32(memory.host_of(at), ACQUIRE) } else { 0 }
+    }
+    fn load_u64_le(at: u64) -> u64 {
+        if memory.has(at, 8) { Sys.load_u64(memory.host_of(at), ACQUIRE) } else { 0 }
+    }
+    fn store_u8(at: u64, value: u8) {
+        if memory.has(at, 1) { Sys.store_u8(memory.host_of(at), value, RELEASE) }
+    }
+    fn store_u16_le(at: u64, value: u16) {
+        if memory.has(at, 2) { Sys.store_u16(memory.host_of(at), value, RELEASE) }
+    }
+    fn store_u32_le(at: u64, value: u32) {
+        if memory.has(at, 4) { Sys.store_u32(memory.host_of(at), value, RELEASE) }
+    }
+    fn store_u64_le(at: u64, value: u64) {
+        if memory.has(at, 8) { Sys.store_u64(memory.host_of(at), value, RELEASE) }
+    }
+    fn copy_out(at: u64, mut to: [u8]) fails { bus.Error } {
+        let from = host_address(memory, at, to.len())?
+        let _ = Sys.copy_out(mut to, from, to.len())
+    }
+    fn copy_in(at: u64, from: [u8]) fails { bus.Error } {
+        let to = host_address(memory, at, from.len())?
+        let _ = Sys.copy_in(to, from, from.len())
+    }
+    fn file_read(fd: i32, offset: u64, into: [bus.Span]) -> u64 fails { bus.Error } {
+        if into.len() == 1 {
+            let to = host_address(memory, into[0].at, into[0].len)?
+            count(try Sys.pread(fd, to, into[0].len, offset.cast_signed()))?
+        } else {
+            let v = vectors(memory, into)?
+            count(try Sys.preadv(fd, v.view_of(), into.len().to_i32(), offset.cast_signed()))?
+        }
+    }
+    fn file_write(fd: i32, offset: u64, from: [bus.Span]) -> u64 fails { bus.Error } {
+        if from.len() == 1 {
+            let source = host_address(memory, from[0].at, from[0].len)?
+            count(try Sys.pwrite(fd, source, from[0].len, offset.cast_signed()))?
+        } else {
+            let v = vectors(memory, from)?
+            count(try Sys.pwritev(fd, v.view_of(), from.len().to_i32(), offset.cast_signed()))?
+        }
+    }
+    fn file_append(fd: i32, from: [bus.Span]) -> u64 fails { bus.Error } { write_from(memory, fd, from)? }
+    fn file_forget(fd: i32, offset: u64, len: u64) fails { bus.Error } {
+        let punch_hole: i32 = 99
+        let hole = std.bytes.Bytes.zeroed(8)
+        hole.push_u64_le(offset)
+        hole.push_u64_le(len)
+        let got = try Sys.change_file(fd, punch_hole, 0, 0, 0, 0, 0, 0, hole.view_of())
+        if got is .Err(e) { fail .Refused { code: e.code } }
+    }
+    fn give_back(piece: bus.Span) fails { bus.Error } {
+        if !bus.inside(memory.guest, memory.size, piece.at, piece.len) { fail .OutOfRange }
+        memory.drop_within(piece)
+    }
+    fn supply(at: u64) { let _ = memory.has(at, 1) }
+
+    fn prepare(listener: i32) {
+        widen(listener, SO_SNDBUF)
+        widen(listener, SO_RCVBUF)
+    }
+    fn accept(listener: i32) -> i32 fails { bus.Error } { take_caller(listener)? }
+    fn start(program: [str]) -> i32 fails { bus.Error } { start_program(program)? }
+    fn connect(wire: bus.Wire, to: std.sys.SocketAddr) -> i32 fails { bus.Error } { dial(wire, to)? }
+    fn connected(fd: i32) fails { bus.Error } { dialed(fd)? }
+    fn listen(wire: bus.Wire, at: std.sys.SocketAddr) -> bus.Listening fails { bus.Error } { listen_at(wire, at)? }
+    fn limit(fd: i32, room: bus.Room) { resize(fd, SO_RCVBUF, if room == .Little { LITTLE_BUFFER } else { SOCKET_BUFFER }) }
+    fn is_local(fd: i32) -> bool { is_peer_local(fd) }
+    fn time() -> u64 { Sys.clock(CLOCK_REALTIME) }
+    fn watch_clock() -> i32 fails { bus.Error } { watch_calendar()? }
+    fn heard_clock(watch: i32) { heard_calendar(watch) }
+    fn pressure() -> u8 { memory_pressure() }
+    fn read(fd: i32, into: [bus.Span]) -> u64 fails { bus.Error } {
+        if into.len() == 1 {
+            let to = host_address(memory, into[0].at, into[0].len)?
+            count(try Sys.read(fd, to, into[0].len))?
+        } else {
+            let v = vectors(memory, into)?
+            count(try Sys.readv(fd, v.view_of(), into.len().to_i32()))?
+        }
+    }
+    fn read_bytes(fd: i32, mut to: [u8]) -> u64 fails { bus.Error } { count(try Sys.read_bytes(fd, mut to))? }
+    fn write(fd: i32, from: [bus.Span]) -> u64 fails { bus.Error } { write_from(memory, fd, from)? }
+    fn write_bytes(fd: i32, from: [u8]) -> u64 fails { bus.Error } { count(try Sys.write_bytes(fd, from))? }
+    fn receive(fd: i32, mut to: [u8]) -> (u64, std.sys.SocketAddr) fails { bus.Error } { receive_from(fd, mut to)? }
+    fn send_to(fd: i32, to: std.sys.SocketAddr, from: [u8]) fails { bus.Error } { send_letter(fd, to, from)? }
+    fn end_writing(fd: i32) { discard(Sys.shutdown(fd, SHUT_WR)) }
+    fn close(fd: i32) { hang_up(fd) }
+    fn abort(fd: i32) { break_off(fd) }
+}
+
+priv fn write_from(memory: Memory, fd: i32, from: [bus.Span]) -> u64 needs { Sys } fails { bus.Error } {
+    if from.len() == 1 {
+        let source = host_address(memory, from[0].at, from[0].len)?
+        count(try Sys.write(fd, source, from[0].len))?
+    } else {
+        let v = vectors(memory, from)?
+        count(try Sys.writev(fd, v.view_of(), from.len().to_i32()))?
+    }
+}
+
+priv fn host_address(memory: Memory, at: u64, len: u64) -> u64 needs { Sys } fails { bus.Error } {
+    if !memory.has(at, len) { fail .OutOfRange }
+    memory.host_of(at)
+}
+
+/// Builds the C array of address and length pairs that `preadv` and `pwritev` take.
+priv fn vectors(memory: Memory, spans: [bus.Span]) -> std.bytes.Bytes needs { Sys } fails { bus.Error } {
+    if spans.len() > MAX_VECTORS { fail .OutOfRange }
+    let out = std.bytes.Bytes.with_capacity(spans.len() * 16)
+    for s in spans {
+        out.push_u64_le(host_address(memory, s.at, s.len)?)
+        out.push_u64_le(s.len)
+    }
+    out
+}
+
+/// Turns a C byte count into ours.
+fn count(got: Result<i64, std.os.Errno>) -> u64 fails { bus.Error } {
+    match got {
+        .Ok(n) => n.cast_unsigned()
+        .Err(e) => fail refusal(e)
+    }
+}
+
+fn refusal(e: std.os.Errno) -> bus.Error {
+    if e.code == EAGAIN { .WouldBlock } else { .Refused { code: e.code } }
+}
+
+const EAGAIN: i32 = 35
+const FIOCLEX: u64 = 0x20006601
+const SHUT_WR: i32 = 1
+const SOL_SOCKET: i32 = 0xffff
+const SO_SNDBUF: i32 = 0x1001
+const SO_RCVBUF: i32 = 0x1002
+const SOCKET_BUFFER: i32 = 262144
+const LITTLE_BUFFER: i32 = 32768
+
+/// Sets the size of one of a socket's buffers. When macOS refuses, it's only slower.
+priv fn widen(fd: i32, buffer: i32) needs { Sys } { resize(fd, buffer, SOCKET_BUFFER) }
+
+priv fn resize(fd: i32, buffer: i32, bytes: i32) needs { Sys } {
+    let size = bytes
+    let _ = (try Sys.setsockopt(fd, SOL_SOCKET, buffer, mut size, 4)).ok()
+}

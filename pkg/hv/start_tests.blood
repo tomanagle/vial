@@ -1,0 +1,48 @@
+namespace hv
+
+/// What `program` sends after it was sent `input` and then the end of its input.
+fn talk(program: [str], input: str) -> str needs { Sys, std.sys.Clock } fails { bus.Error } {
+    let fd = start_program(program)?
+    if !input.is_empty() { let _ = count(try Sys.write_bytes(fd, input))? }
+    discard(Sys.shutdown(fd, SHUT_WR))
+    let out = std.bytes.Bytes.new()
+    let at = Sys.mmap(0, TEST_SIZE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    defer {
+        discard(Sys.munmap(at, TEST_SIZE))
+        discard(Sys.close(fd))
+    }
+    for _ in 0..5000 {
+        let got = try Sys.read(fd, at, TEST_SIZE)
+        match got {
+            .Ok(0) => return out.to_str() ?? "?"
+            .Ok(n) => {
+                let size = n.cast_unsigned()
+                let part = std.bytes.Bytes.zeroed(size)
+                let _ = Sys.copy_out(mut part.slice_mut(0, size), at, size)
+                out.push_bytes(part.view_of())
+            }
+            .Err(e) => {
+                if e.code != EAGAIN { return "errno ${e.code}" }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    "nothing within 5 seconds"
+}
+
+test "a program gets the connection as its input and output" {
+    provide { Sys, std.sys.Host } { assert talk(["/bin/cat", "-u"], "over and back")? == "over and back" }
+}
+
+test "a program gets our environment, and no other files" {
+    provide { Sys, std.sys.Host } {
+        // The script's own name is `$0`, so its first argument is the one after that.
+        let script = r#"test -n "$HOME" && test -e /dev/fd/2 && ls /dev/fd && echo "$1""#
+        let got = talk(["/bin/sh", "-c", script, "sh", "two words"], "")?
+        assert got.starts_with("0\n1\n2\n") && got.ends_with("two words\n") && !got.contains("5\n")
+    }
+}
+
+test "a missing program is reported" {
+    provide { Sys } { assert (try start_program(["/no/such/program"])) is .Err(.Refused { code: 2 }) }
+}

@@ -1,0 +1,49 @@
+namespace hv
+
+// macOS sends a message to a port when the Mac's clock is set, and when it catches up after the Mac was
+// asleep. A kqueue makes that port something that a poller can wait for.
+
+const CLOCK_REALTIME: u32 = 0
+const CLOCK_UPTIME_RAW: u32 = 8
+const PORT_RIGHT_RECEIVE: u32 = 1
+const CALENDAR_CHANGED: i32 = 0
+/// -8, but as it's stored.
+const EVFILT_MACHPORT: u16 = 0xfff8
+const EV_ADD: u16 = 1
+const KEVENT_IMMEDIATE: u32 = 1
+/// `MACH_RCV_MSG | MACH_RCV_TIMEOUT`
+const RECEIVE_NOW: i32 = 0x102
+
+fn watch_calendar() -> i32 needs { Sys } fails { bus.Error } {
+    let port: u32 = 0
+    let code = Sys.new_port(Sys.this_task(), PORT_RIGHT_RECEIVE, mut port)
+    if code == 0 { code = Sys.ask_host(Sys.this_host(), CALENDAR_CHANGED, port) }
+    if code != 0 { fail .Refused { code } }
+    // A `kevent64_s`. Nothing else in it matters here.
+    let change = std.bytes.Bytes.new()
+    change.push_u64_le(port.to_u64())
+    change.push_u16_le(EVFILT_MACHPORT)
+    change.push_u16_le(EV_ADD)
+    change.resize(48, 0)
+    let none: [u8; 48] = [0; 48]
+    try {
+        let queue = Sys.kqueue()?
+        let _ = Sys.kevent(queue, change.view_of(), 1, mut none, 0, 0, 0)?
+        queue
+    } catch { e => fail refusal(e) }
+}
+
+/// Takes the message, and asks for the next one.
+fn heard_calendar(queue: i32) needs { Sys } {
+    let none: [u8; 48] = [0; 48]
+    let event: [u8; 48] = [0; 48]
+    let message: [u8; 256] = [0; 256]
+    // The second time finds nothing, and then the queue isn't readable any more.
+    for _ in 0..2 {
+        let found = Sys.kevent(queue, none, 0, mut event, 1, KEVENT_IMMEDIATE, 0) ?? return
+        if found == 0 { return }
+        let port = std.bytes.load_u32_le(event, 0)
+        let _ = Sys.mach_msg(mut message, RECEIVE_NOW, 0, 256, port, 0, 0)
+        let _ = Sys.ask_host(Sys.this_host(), CALENDAR_CHANGED, port)
+    }
+}

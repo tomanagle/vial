@@ -1,0 +1,213 @@
+namespace hv
+
+const TEST_GUEST: u64 = 0x40000000
+const TEST_SIZE: u64 = 0x10000
+
+test "mapped memory is reached by guest address" {
+    provide { Sys } {
+        let host = Sys.mmap(0, TEST_SIZE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+        assert host != MAP_FAILED
+        provide { Mapped(all_there(host)) } {
+            bus.Ram.store_u64_le(TEST_GUEST + 8, 0x1122334455667788)
+            assert bus.Ram.load_u16_le(TEST_GUEST + 8) == 0x7788
+            assert bus.Ram.load_u32_le(TEST_GUEST + 12) == 0x11223344
+            assert Sys.load_u64(host + 8, ACQUIRE) == 0x1122334455667788
+
+            bus.Ram.copy_in(TEST_GUEST + 100, b"hello")?
+            let out = std.bytes.Bytes.zeroed(7)
+            bus.Ram.copy_out(TEST_GUEST + 99, mut out.slice_mut(0, 7))?
+            assert out.view_of() == b"\0hello\0"
+
+            let end = TEST_GUEST + TEST_SIZE
+            bus.Ram.store_u32_le(end - 2, 1)
+            assert bus.Ram.load_u64_le(end) == 0 && bus.Ram.load_u16_le(TEST_GUEST - 1) == 0
+            assert (try bus.Ram.copy_in(end - 4, b"hello")) is .Err(.OutOfRange)
+        }
+        discard(Sys.munmap(host, TEST_SIZE))
+    }
+}
+
+test "files are read and written in pieces" {
+    provide { Sys, std.sys.Host } {
+        let host = Sys.mmap(0, TEST_SIZE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+        assert host != MAP_FAILED
+        let dir = std.test.TempDir.with_prefix("vial-ram")?
+        defer { let _ = (try dir.close()).ok() }
+        let path = std.path.join(dir.path(), "file")
+        std.sys.write_text(path, "0123456789")?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        provide { Mapped(all_there(host)) } {
+            let pieces = [bus.Span { at: TEST_GUEST, len: 3 }, bus.Span { at: TEST_GUEST + 100, len: 4 }]
+            assert bus.Ram.file_read(raw, 1, pieces)? == 7
+            let out = std.bytes.Bytes.zeroed(4)
+            bus.Ram.copy_out(TEST_GUEST + 100, mut out.slice_mut(0, 4))?
+            assert out.view_of() == b"4567"
+            assert bus.Ram.file_write(raw, 0, [pieces[1], pieces[0]])? == 7
+            assert std.sys.Fs.read_text(path)? == "4567123789"
+            assert bus.Ram.file_read(raw, 8, [bus.Span { at: TEST_GUEST, len: 100 }])? == 2
+            assert bus.Ram.file_write(raw, 0, [bus.Span { at: TEST_GUEST, len: 1 }])? == 1
+            let outside: Result<u64, bus.Error> = try bus.Ram.file_read(raw, 0, [pieces[0], bus.Span { at: 0, len: 1 }])
+            assert outside == Result<u64, bus.Error>.Err(.OutOfRange)
+        }
+        discard(Sys.munmap(host, TEST_SIZE))
+    }
+}
+
+test "adding to a file puts it behind what others added" {
+    provide { Sys, std.sys.Host } {
+        let host = Sys.mmap(0, TEST_SIZE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+        assert host != MAP_FAILED
+        let dir = std.test.TempDir.with_prefix("vial-ram")?
+        defer { let _ = (try dir.close()).ok() }
+        let path = std.path.join(dir.path(), "file")
+        std.sys.write_text(path, "one ")?
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        provide { Mapped(all_there(host)) } {
+            bus.Ram.copy_in(TEST_GUEST, b"two three ")?
+            let other = std.sys.Fs.open(path, .Append)?
+            let written = try std.sys.Fs.write_all(other, b"more ")
+            std.sys.Fs.close_quiet(move other)
+            assert written is .Ok(_)
+            assert bus.Ram.file_append(raw, [bus.Span { at: TEST_GUEST, len: 4 }])? == 4
+            assert bus.Ram.file_append(raw, [bus.Span { at: TEST_GUEST + 4, len: 5 }, bus.Span { at: TEST_GUEST + 9, len: 1 }])? == 6
+            assert std.sys.Fs.read_text(path)? == "one more two three "
+            // The same descriptor can still write anywhere else. On Linux, it couldn't.
+            assert bus.Ram.file_write(raw, 0, [bus.Span { at: TEST_GUEST, len: 3 }])? == 3
+            assert std.sys.Fs.read_text(path)? == "two more two three "
+            assert (try bus.Ram.file_append(raw, [bus.Span { at: 0, len: 1 }])) is .Err(.OutOfRange)
+        }
+        discard(Sys.munmap(host, TEST_SIZE))
+    }
+}
+
+test "a file forgets a part of itself" {
+    provide { Sys, std.sys.Host } {
+        let host = Sys.mmap(0, TEST_SIZE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+        assert host != MAP_FAILED
+        let dir = std.test.TempDir.with_prefix("vial-ram")?
+        defer { let _ = (try dir.close()).ok() }
+        let path = std.path.join(dir.path(), "file")
+        std.sys.write_text(path, "x".repeat(4 * 4096))?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        provide { Mapped(all_there(host)) } {
+            bus.Ram.file_forget(raw, 4096, 8192)?
+            let got = std.sys.Fs.read(path)?
+            assert got.len() == 16384
+            for n in 0..16384 { assert got[n] == (if n >= 4096 && n < 12288 { 0 } else { 'x' }) }
+            // Half a block can't go.
+            assert (try bus.Ram.file_forget(raw, 0, 100)) is .Err(_)
+        }
+        discard(Sys.munmap(host, TEST_SIZE))
+    }
+}
+
+test "a connection keeps what a program sent before it left" {
+    provide { Sys, std.sys.Host } {
+        let host = Sys.mmap(0, TEST_SIZE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+        assert host != MAP_FAILED
+        // The usual temporary directory has a longer name than macOS allows for a socket.
+        let path = "/tmp/vial-test-${std.sys.Process.pid()}.sock"
+        defer { let _ = (try std.sys.Fs.remove(path)).ok() }
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        provide { Mapped(all_there(host)) } {
+            let door = listener.borrow().raw_fd()
+            bus.Sockets.prepare(door)
+            assert (try bus.Sockets.accept(door)) is .Err(.WouldBlock)
+
+            let quick = std.sys.Unix.connect(path)?
+            let sent = try std.sys.Net.send(quick, b"bye")
+            std.sys.Net.close_quiet(move quick)
+            assert sent is .Ok(_)
+            let fd = bus.Sockets.accept(door)?
+            let into = bus.Span { at: TEST_GUEST, len: 100 }
+            assert bus.Sockets.read(fd, [into])? == 3
+            assert bus.Ram.load_u16_le(TEST_GUEST) == 0x7962
+            assert bus.Sockets.read(fd, [into])? == 0
+            bus.Sockets.close(fd)
+
+            let waiting = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move waiting)
+            let quiet = bus.Sockets.accept(door)?
+            assert (try bus.Sockets.read(quiet, [into])) is .Err(.WouldBlock)
+            bus.Sockets.close(quiet)
+        }
+        discard(Sys.munmap(host, TEST_SIZE))
+    }
+}
+
+test "the clock is quiet when nobody sets it" {
+    provide { std.sys.Host, Sys } {
+        let watch = watch_calendar()?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poller, watch, std.sys.Token { raw: 1 }, .of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        heard_calendar(watch)
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(1000000))? == 0
+        std.sys.Poll.close(mut poller)?
+        discard(Sys.close(watch))
+        // Both read the same clock.
+        let first = Sys.clock(CLOCK_REALTIME)
+        assert std.sys.Clock.wall().ns.cast_unsigned() - first < 1000000000
+    }
+}
+
+priv fn all_there(host: u64) -> Memory { Memory { host, guest: TEST_GUEST, size: TEST_SIZE, states: 0 } }
+
+test "memory comes in pieces" {
+    provide { Sys } {
+        let m = Memory.reserve(TEST_GUEST, PIECE * 3)?
+        let second = m.host + PIECE
+        assert new_piece(second)
+        for n in 0..3u64 { m.set_state(n, THERE) }
+        assert m.has(TEST_GUEST, PIECE * 3) && !m.has(TEST_GUEST, PIECE * 3 + 1) && m.has(TEST_GUEST + PIECE * 3, 0)
+        Sys.store_u64(second, 7, RELEASE)
+        Sys.store_u64(second + PIECE - 8, 8, RELEASE)
+        // There's no guest here, so macOS refuses to take the memory away from it. Then it has to stay as it is.
+        m.drop_within(bus.Span { at: TEST_GUEST, len: PIECE * 3 })
+        for n in 0..3u64 { assert m.state(n) == THERE }
+        assert Sys.load_u64(second, ACQUIRE) == 7 && Sys.load_u64(second + PIECE - 8, ACQUIRE) == 8
+        // New memory in the same place starts empty.
+        assert new_piece(second) && Sys.load_u64(second, ACQUIRE) == 0 && Sys.load_u64(second + PIECE - 8, ACQUIRE) == 0
+        m.free()
+    }
+}
+
+test "which pieces are free as a whole" {
+    let m = Memory { host: 0, guest: TEST_GUEST, size: PIECE * 4, states: 0 }
+    assert m.whole_pieces_in(bus.Span { at: TEST_GUEST, len: PIECE * 4 }) == (0, 4)
+    assert m.whole_pieces_in(bus.Span { at: TEST_GUEST + 1, len: PIECE * 3 }) == (1, 3)
+    assert m.whole_pieces_in(bus.Span { at: TEST_GUEST + 1, len: PIECE * 2 - 2 }) == (1, 1)
+    assert m.whole_pieces_in(bus.Span { at: TEST_GUEST + PIECE + 1, len: 10 }) == (2, 2)
+}
+
+test "pieces are made together where there are none" {
+    provide { Sys } {
+        let m = Memory.reserve(TEST_GUEST, PIECE * (TOGETHER * 2 + 2))?
+        assert m.claim(5) && !m.claim(5)
+        assert m.claim_around(5) == (TOGETHER, TOGETHER)
+        for n in TOGETHER..TOGETHER * 2 { assert m.state(n) == CHANGING }
+        // One of the others is there already, or someone else makes it. The rest stays as it was.
+        for taken in [THERE, CHANGING] {
+            m.set_state(2, taken)
+            assert m.claim(1) && m.claim_around(1) == (1, 1)
+            assert m.state(0) == MISSING && m.state(1) == CHANGING && m.state(2) == taken && m.state(3) == MISSING
+            m.set_state(1, MISSING)
+        }
+        // There are only two at the end.
+        assert m.claim(9) && m.claim_around(9) == (9, 1) && m.state(8) == MISSING
+        m.free()
+    }
+}
+
+test "Linux and macOS agree about the size of a piece" {
+    let order = KERNEL_WORDS.split("=")[1].parse_u64() ?? 0
+    assert 4096u64 << order == PIECE
+}

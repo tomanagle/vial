@@ -1,0 +1,234 @@
+namespace hv
+
+/// Programs that work for the guest's graphics card. What they share with the guest appears within `window`, which
+/// are addresses where it has no memory.
+pub layer Renderers(window: bus.Span): bus.Graphics needs { Sys } {
+    fn start_apart(program: [str]) -> i32 fails { bus.Error } { start_with(program, .Apart)? }
+    fn tell(fd: i32, message: [u8], files: [i32], patience: u64) fails { bus.Error } {
+        let sent: u64 = 0
+        let ends = deadline(patience)
+        while sent < message.len() {
+            let got = if sent == 0 && files.len() > 0 {
+                try send_with(fd, message, files)
+            } else {
+                try count(try Sys.write_bytes(fd, message[sent..message.len()]))
+            }
+            match got {
+                .Ok(n) => { sent += n }
+                .Err(.WouldBlock) => wait_until(fd, POLLOUT, ends)?
+                .Err(.Refused { code: EINTR }) => {}
+                .Err(e) => fail e
+            }
+        }
+    }
+    fn hear(fd: i32, mut to: [u8], patience: u64) -> i32 fails { bus.Error } {
+        let file = bus.NO_FILE
+        let got = try hear_all(fd, mut to, mut file, deadline(patience))
+        if got is .Err(e) {
+            if file != bus.NO_FILE { discard(Sys.close(file)) }
+            fail e
+        }
+        file
+    }
+    fn new_board(count: u64) -> bus.Board fails { bus.Error } {
+        let size = std.num.max((count * 4 + bus.SHARED_PAGE - 1) / bus.SHARED_PAGE, 1) * bus.SHARED_PAGE
+        let fd = new_shared_memory(size)?
+        let at = Sys.mmap(0, size, READ_WRITE, SHARED, fd, 0)
+        if at == MAP_FAILED {
+            discard(Sys.close(fd))
+            fail .Refused { code: ENOMEM }
+        }
+        bus.Board { fd, at }
+    }
+    fn board_number(board: bus.Board, index: u64) -> u32 { Sys.load_u32(board.at + index * 4, ACQUIRE) }
+    fn close_board(board: bus.Board) {
+        discard(Sys.munmap(board.at, bus.SHARED_PAGE))
+        discard(Sys.close(board.fd))
+    }
+    fn new_pipe() -> (i32, i32) fails { bus.Error } {
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        try {
+            let _ = Sys.pipe(mut ends)?
+            for fd in [ends.read, ends.write] {
+                let _ = Sys.ioctl(fd, FIOCLEX)?
+                let _ = Sys.set_flags(fd, F_SETFL, 0, 0, 0, 0, 0, 0, O_NONBLOCK)?
+            }
+            // Whoever gets the end to write to must not be ended by it once we're gone.
+            let _ = Sys.set_flags(ends.write, F_SETNOSIGPIPE, 0, 0, 0, 0, 0, 0, 1)?
+        } catch { e => fail refusal(e) }
+        (ends.read, ends.write)
+    }
+    fn empty_pipe(fd: i32) {
+        let some: [u8; 512] = [0; 512]
+        while (try Sys.read_bytes(fd, mut some)) is .Ok(512) {}
+    }
+    fn shared_size(fd: i32) -> u64 {
+        let about: [u8; 144] = [0; 144]
+        if (try Sys.fstat(fd, mut about)) is .Err(_) { return 0 }
+        // Files, folders, sockets and pipes say here what they are. Shared memory has nothing there, and it keeps its size.
+        if std.bytes.load_u16_le(about, 4) & 0xf000 != 0 { return 0 }
+        std.bytes.load_u64_le(about, 96)
+    }
+    fn show(fd: i32, at: u64, size: u64) -> u64 fails { bus.Error } {
+        if !bus.inside(0, window.len, at, size) || size == 0 || (at | size) % bus.SHARED_PAGE != 0 { fail .OutOfRange }
+        let host = Sys.mmap(0, size, READ_WRITE, SHARED, fd, 0)
+        if host == MAP_FAILED { fail .Refused { code: ENOMEM } }
+        let code = Sys.map(host, window.at + at, size, READ_WRITE_ONLY)
+        if code != 0 {
+            discard(Sys.munmap(host, size))
+            fail .Refused { code }
+        }
+        host
+    }
+    fn hide(shown: u64, at: u64, size: u64) {
+        discard(Sys.unmap(window.at + at, size))
+        discard(Sys.munmap(shown, size))
+    }
+    fn close_file(fd: i32) { discard(Sys.close(fd)) }
+}
+
+priv fn hear_all(fd: i32, mut to: [u8], mut file: i32, ends: u64) needs { Sys } fails { bus.Error } {
+    let heard: u64 = 0
+    while heard < to.len() {
+        let part = std.bytes.Bytes.zeroed(to.len() - heard)
+        let got = try receive_with(fd, mut part, mut file)
+        match got {
+            .Ok(0) => fail .Refused { code: ECONNRESET }
+            .Ok(n) => {
+                for i in 0..n { to[heard + i] = part.byte(i) }
+                heard += n
+            }
+            .Err(.WouldBlock) => wait_until(fd, POLLIN, ends)?
+            .Err(.Refused { code: EINTR }) => {}
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv fn deadline(patience: u64) -> u64 needs { Sys } { Sys.clock(CLOCK_UPTIME_RAW).saturating_add(patience) }
+
+/// Waits until `fd` can be read or written.
+priv fn wait_until(fd: i32, what: u16, ends: u64) needs { Sys } fails { bus.Error } {
+    let now = Sys.clock(CLOCK_UPTIME_RAW)
+    if now >= ends { fail .WouldBlock }
+    let milliseconds = std.num.min((ends - now) / 1000000 + 1, 1000000)
+    let files = std.bytes.Bytes.zeroed(8)
+    files.put_u32_le(0, fd.cast_unsigned())
+    files.put_u16_le(4, what)
+    // Whatever comes of it, the next try finds out.
+    let _ = (try Sys.poll(mut files.slice_mut(0, 8), 1, milliseconds.to_i32())).ok()
+}
+
+// `sendmsg` and `recvmsg` want a structure that says where three others are: one with the place of the data, the data
+// itself, and one with the files. All of them are in one piece of memory here.
+
+const MESSAGE_AT: u64 = 0
+const VECTOR_AT: u64 = 64
+const FILES_AT: u64 = 128
+const DATA_AT: u64 = 256
+/// What comes before the files, and how much room there is with them.
+const FILES_HEAD: u64 = 12
+const FILES_ROOM: u64 = 44
+const FILES_MAX: u64 = 8
+
+priv fn message_head(at: u64, len: u64, files_size: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u64_le(at + VECTOR_AT)
+    b.push_u64_le(1)
+    b.push_u64_le(if files_size == 0 { 0 } else { at + FILES_AT })
+    b.push_u64_le(files_size)
+    b.resize(VECTOR_AT, 0)
+    b.push_u64_le(at + DATA_AT)
+    b.push_u64_le(len)
+    b.resize(FILES_AT, 0)
+    b
+}
+
+priv fn send_with(fd: i32, message: [u8], files: [i32]) -> u64 needs { Sys } fails { bus.Error } {
+    if files.len() > FILES_MAX { fail .OutOfRange }
+    let size = DATA_AT + message.len()
+    let at = Sys.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == MAP_FAILED { fail .Refused { code: ENOMEM } }
+    defer discard(Sys.munmap(at, size))
+    let b = message_head(at, message.len(), FILES_HEAD + files.len() * 4)
+    b.push_u32_le((FILES_HEAD + files.len() * 4).to_u32())
+    b.push_u32_le(SOL_SOCKET.cast_unsigned())
+    b.push_u32_le(SCM_RIGHTS)
+    for f in files { b.push_u32_le(f.cast_unsigned()) }
+    b.resize(DATA_AT, 0)
+    b.push_bytes(message)
+    let _ = Sys.copy_in(at, b.view_of(), size)
+    count(try Sys.sendmsg(fd, at + MESSAGE_AT, 0))?
+}
+
+/// Reads up to the length of `to`, and puts a file that comes with it in `file`. More than one file means that the
+/// other end is up to something.
+priv fn receive_with(fd: i32, mut to: std.bytes.Bytes, mut file: i32) -> u64 needs { Sys } fails { bus.Error } {
+    let len = to.len()
+    let size = DATA_AT + len
+    let at = Sys.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == MAP_FAILED { fail .Refused { code: ENOMEM } }
+    defer discard(Sys.munmap(at, size))
+    let _ = Sys.copy_in(at, message_head(at, len, FILES_ROOM).view_of(), FILES_AT)
+    let got = count(try Sys.recvmsg(fd, at + MESSAGE_AT, 0))?
+    let came = std.bytes.Bytes.zeroed(size)
+    let _ = Sys.copy_out(mut came.slice_mut(0, size), at, size)
+    let with = came.view_of()
+    let files_size = std.num.min(std.bytes.load_u32_le(with, 40).to_u64(), FILES_ROOM)
+    let too_many = false
+    if files_size >= FILES_HEAD && std.bytes.load_u32_le(with, FILES_AT + 8) == SCM_RIGHTS {
+        let end = std.num.min(std.bytes.load_u32_le(with, FILES_AT).to_u64(), files_size)
+        let next = FILES_HEAD
+        while next + 4 <= end {
+            let one = std.bytes.load_u32_le(with, FILES_AT + next).cast_signed()
+            next += 4
+            // Programs that we start must not get it too.
+            let _ = (try Sys.ioctl(one, FIOCLEX)).ok()
+            if file == bus.NO_FILE { file = one } else {
+                discard(Sys.close(one))
+                too_many = true
+            }
+        }
+    }
+    if too_many { fail .OutOfRange }
+    for i in 0..got { to.set(i, with[DATA_AT + i]) }
+    got
+}
+
+/// Memory with a file of its own, and no name that others could find it by.
+priv fn new_shared_memory(size: u64) -> i32 needs { Sys } fails { bus.Error } {
+    let random: [u8; 8] = [0; 8]
+    Sys.random(mut random)
+    let name = std.bytes.Bytes.new()
+    name.push_str("/vial.")
+    for b in random { name.push_str("${b % 36}") }
+    name.push_byte(0)
+    try {
+        let fd = Sys.shm_open(name.view_of(), O_RDWR | O_CREAT | O_EXCL, 0, 0, 0, 0, 0, 0, 0o600)?
+        discard(Sys.shm_unlink(name.view_of()))
+        let sized = try {
+            let _ = Sys.ioctl(fd, FIOCLEX)?
+            let _ = Sys.ftruncate(fd, size.cast_signed())?
+        }
+        if sized is .Err(e) {
+            discard(Sys.close(fd))
+            fail e
+        }
+        fd
+    } catch { e => fail refusal(e) }
+}
+
+/// `MAP_SHARED`
+const SHARED: i32 = 1
+/// The guest never runs programs from there.
+const READ_WRITE_ONLY: u64 = 3
+const POLLIN: u16 = 1
+const POLLOUT: u16 = 4
+const SCM_RIGHTS: u32 = 1
+const F_SETNOSIGPIPE: i32 = 73
+const O_RDWR: i32 = 2
+const O_CREAT: i32 = 0x200
+const O_EXCL: i32 = 0x800
+const ECONNRESET: i32 = 54

@@ -1,0 +1,172 @@
+namespace hv
+
+/// The guest's memory comes in pieces of this size. Each is made when the guest or a device first uses it,
+/// and goes back to macOS when Linux says it's free.
+///
+/// macOS frees memory only when nothing uses any of what was made together, so it's made in small pieces. Linux
+/// leaves a few pages of its own in many places, and with larger pieces, all that's free around them would stay.
+const PIECE: u64 = 0x80000
+
+/// Has Linux tell us about free memory from the size of a piece, which is 2^7 of its pages.
+pub const KERNEL_WORDS: str = "page_reporting.page_reporting_order=7"
+
+/// Where there's nothing yet, this many pieces are made at once. That takes one trip from the guest to here
+/// instead of four.
+const TOGETHER: u64 = 4
+
+const READ_WRITE: i32 = 3
+const NO_ACCESS: i32 = 0
+/// `MAP_PRIVATE | MAP_ANON`
+const PRIVATE_ANONYMOUS: i32 = 0x1002
+/// `MAP_NORESERVE`
+const ONLY_ADDRESSES: i32 = 0x40
+/// `MAP_FIXED`
+const REPLACE: i32 = 0x10
+const MAP_FAILED: u64 = 0xffffffffffffffff
+const READ_WRITE_EXEC: u64 = 7
+
+/// `MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED`. The second makes macOS count the memory once, although the
+/// guest and this process both use it.
+const NEW_COUNTED_ONCE: i32 = 0x22000
+/// `VM_FLAGS_OVERWRITE`
+const OVERWRITE: i32 = 0x4000
+const NOT_INHERITED: u32 = 2
+
+const MISSING: u32 = 0
+const CHANGING: u32 = 1
+const THERE: u32 = 2
+
+/// The largest size up to `bytes` that a guest's memory can have.
+pub fn whole_pieces(bytes: u64) -> u64 { bytes / PIECE * PIECE }
+
+/// The memory of a guest.
+@derive(Copy)
+pub struct Memory {
+    /// Where it is for us, and for the guest.
+    host: u64
+    guest: u64
+    size: u64
+    /// Where it says which pieces exist, in four bytes for each. 0 means that they all do.
+    states: u64
+}
+
+/// Finds addresses for `size` bytes, without any memory yet.
+pub fn Memory.reserve(guest: u64, size: u64) -> Memory needs { Sys } fails { Error } {
+    let host = Sys.mmap(0, size, NO_ACCESS, PRIVATE_ANONYMOUS | ONLY_ADDRESSES, -1, 0)
+    if host == MAP_FAILED { fail .NoResources }
+    let states = Sys.mmap(0, states_size(size), READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if states == MAP_FAILED {
+        discard(Sys.munmap(host, size))
+        fail .NoResources
+    }
+    Memory { host, guest, size, states }
+}
+
+/// No CPU or device may run any more.
+pub fn Memory.free(m: Memory) needs { Sys } {
+    discard(Sys.munmap(m.host, m.size))
+    discard(Sys.munmap(m.states, states_size(m.size)))
+}
+
+priv fn states_size(size: u64) -> u64 { size / PIECE * 4 + 4 }
+
+fn Memory.host_of(m: Memory, at: u64) -> u64 { m.host + (at - m.guest) }
+
+fn Memory.state(m: Memory, n: u64) -> u32 needs { Sys } { Sys.load_u32(m.states + n * 4, ACQUIRE) }
+
+fn Memory.set_state(m: Memory, n: u64, to: u32) needs { Sys } { Sys.store_u32(m.states + n * 4, to, RELEASE) }
+
+/// Whether the guest has these addresses. If their memory is missing, this makes it.
+fn Memory.has(m: Memory, at: u64, len: u64) -> bool needs { Sys } {
+    if !bus.inside(m.guest, m.size, at, len) { return false }
+    if m.states == 0 || len == 0 { return true }
+    let first = (at - m.guest) / PIECE
+    let last = (at - m.guest + len - 1) / PIECE
+    // Nearly always, and this is asked several times for each request.
+    if first == last && m.state(first) == THERE { return true }
+    for n in first..last + 1 {
+        if m.state(n) != THERE { m.make(n) }
+    }
+    true
+}
+
+/// If macOS doesn't have the memory, this ends the program, like a computer that loses its power. To go on
+/// without what a device or a CPU wanted to write there would ruin data without anyone noticing.
+priv fn Memory.make(m: Memory, n: u64) needs { Sys } {
+    while !m.claim(n) {
+        if m.state(n) == THERE { return }
+        discard(Sys.let_others_run())
+    }
+    let (first, count) = m.claim_around(n)
+    let made = true
+    for i in first..first + count { made = made && new_piece(m.host + i * PIECE) }
+    if !made || Sys.map(m.host + first * PIECE, m.guest + first * PIECE, count * PIECE, READ_WRITE_EXEC) != 0 {
+        let _ = (try Sys.write_bytes(2, b"viald: macOS has no memory left for the virtual machine\n")).ok()
+        Sys.abort()
+    }
+    for i in first..first + count { m.set_state(i, THERE) }
+}
+
+/// Whether piece `n` was missing. Then only the caller may make it.
+fn Memory.claim(m: Memory, n: u64) -> bool needs { Sys } {
+    let found = MISSING
+    Sys.swap_u32(m.states + n * 4, mut found, CHANGING, ACQUIRE, ACQUIRE)
+}
+
+/// Also claims the pieces around `n`, which the caller has claimed, but only if all of them are missing.
+/// Returns the first that the caller has now, and how many.
+fn Memory.claim_around(m: Memory, n: u64) -> (u64, u64) needs { Sys } {
+    let first = n / TOGETHER * TOGETHER
+    if (first + TOGETHER) * PIECE > m.size { return (n, 1) }
+    for i in first..first + TOGETHER {
+        if i == n || m.claim(i) { continue }
+        for back in first..i {
+            if back != n { m.set_state(back, MISSING) }
+        }
+        return (n, 1)
+    }
+    (first, TOGETHER)
+}
+
+/// Gives the pieces that are in `span` as a whole back to macOS.
+fn Memory.drop_within(m: Memory, span: bus.Span) needs { Sys } {
+    if m.states == 0 { return }
+    let (first, end) = m.whole_pieces_in(span)
+    for n in first..end { m.drop_piece(n) }
+}
+
+/// The first piece that `span` has all of, and the one after the last. `span` is within the memory.
+fn Memory.whole_pieces_in(m: Memory, span: bus.Span) -> (u64, u64) {
+    let first = (span.at - m.guest + PIECE - 1) / PIECE
+    (first, std.num.max(first, (span.at - m.guest + span.len) / PIECE))
+}
+
+priv fn Memory.drop_piece(m: Memory, n: u64) needs { Sys } {
+    let found = THERE
+    if !Sys.swap_u32(m.states + n * 4, mut found, CHANGING, ACQUIRE, ACQUIRE) { return }
+    if Sys.unmap(m.guest + n * PIECE, PIECE) != 0 {
+        // The guest still has it, so it has to stay ours too.
+        return m.set_state(n, THERE)
+    }
+    // Nothing else may get these addresses. If this fails, the memory stays until the guest needs new one.
+    let _ = Sys.mmap(m.host + n * PIECE, PIECE, NO_ACCESS, PRIVATE_ANONYMOUS | ONLY_ADDRESSES | REPLACE, -1, 0)
+    m.set_state(n, MISSING)
+}
+
+/// How short of memory macOS says it is. See `bus.Sockets.pressure`.
+fn memory_pressure() -> u8 needs { Sys } {
+    let (level, size): (u32, u64) = (0, 4)
+    if Sys.sysctl(b"kern.memorystatus_vm_pressure_level\0", mut level, mut size, 0, 0) != 0 { return 1 }
+    std.num.clamp(level, 1, 4).to_u8()
+}
+
+/// Puts a piece of new memory at a host address.
+fn new_piece(at: u64) -> bool needs { Sys } {
+    let me = Sys.this_task()
+    let (size, memory): (u64, u32) = (PIECE, 0)
+    if Sys.new_memory(me, mut size, 0, NEW_COUNTED_ONCE | READ_WRITE, mut memory, 0) != 0 { return false }
+    let to = at
+    let placed = Sys.place_memory(me, mut to, PIECE, 0, OVERWRITE, memory, 0, 0, READ_WRITE, READ_WRITE, NOT_INHERITED) == 0
+    discard(Sys.forget_port(me, memory))
+    placed
+}

@@ -1,0 +1,15 @@
+namespace hv
+
+test "success is not an error" {
+    assert Error.from_code(0) is .None
+}
+
+test "a denied call says which entitlement is missing" {
+    let e = Error.from_code(-85377017)
+    assert e == Option.Some(Error.Denied)
+    assert Error.Denied.explain().contains("com.apple.security.hypervisor")
+}
+
+test "an unlisted code is kept" {
+    assert Error.from_code(-1) == Option.Some(Error.Unknown { code: 0xffffffff })
+}

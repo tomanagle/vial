@@ -1,0 +1,51 @@
+namespace hv
+
+/// Creates this process's one virtual machine, which can have addresses up to `end`. Pair it with `destroy_vm`.
+pub fn create_vm(end: u64) needs { Sys } fails { Error } {
+    let usual: u32 = 0
+    checked(Sys.default_ipa_bits(mut usual))?
+    if end <= 1 << usual.to_u64() { return checked(Sys.vm_create(0))? }
+    let config = Sys.vm_config_create()
+    if config == 0 { fail .NoResources }
+    defer Sys.os_release(config)
+    checked(Sys.set_ipa_bits(config, bits_for(end)))?
+    checked(Sys.vm_create(config))?
+}
+
+/// The end of the addresses that a virtual machine can have on this Mac.
+pub fn last_address() -> u64 needs { Sys } fails { Error } {
+    let bits: u32 = 0
+    checked(Sys.max_ipa_bits(mut bits))?
+    1 << bits.to_u64()
+}
+
+/// How many bits an address has that comes before `end`.
+fn bits_for(end: u64) -> u32 {
+    let bits: u32 = 0
+    while bits < 63 && 1 << bits.to_u64() < end { bits += 1 }
+    bits
+}
+
+/// How much memory this Mac has.
+pub fn mac_memory() -> u64 needs { Sys } {
+    let (bytes, size): (u64, u64) = (0, 8)
+    if Sys.sysctl_wide(b"hw.memsize\0", mut bytes, mut size, 0, 0) != 0 { 0 } else { bytes }
+}
+
+/// Every CPU must be gone first.
+pub fn destroy_vm() needs { Sys } { discard(Sys.vm_destroy()) }
+
+/// Adds the interrupt controller, a GICv3 that runs inside macOS. Call it before creating any CPU.
+pub fn create_gic(distributor: u64, redistributors: u64) needs { Sys } fails { Error } {
+    let config = Sys.gic_config_create()
+    if config == 0 { fail .NoResources }
+    defer Sys.os_release(config)
+    checked(Sys.gic_config_distributor(config, distributor))?
+    checked(Sys.gic_config_redistributors(config, redistributors))?
+    checked(Sys.gic_create(config))?
+}
+
+/// Device interrupts, numbered as the GIC numbers them (32 is the first).
+pub layer Gic: bus.Irq needs { Sys } {
+    fn set(line: u32, high: bool) { discard(Sys.gic_set_spi(line, high)) }
+}

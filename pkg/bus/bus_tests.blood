@@ -1,0 +1,38 @@
+namespace bus
+
+test "a span must fit entirely" {
+    assert inside(0x1000, 0x100, 0x1000, 0x100)
+    assert inside(0x1000, 0x100, 0x10ff, 1)
+    assert !inside(0x1000, 0x100, 0x10ff, 2)
+    assert !inside(0x1000, 0x100, 0xfff, 1)
+}
+
+test "an address near the top of the range does not wrap around" {
+    assert !inside(0x1000, 0x100, std.u64.MAX, 8)
+    assert !inside(0x1000, 0x100, 0x1000, std.u64.MAX)
+}
+
+test "fake memory refuses addresses it doesn't have" {
+    provide { Fake } {
+        Ram.store_u32_le(FAKE_BASE + 4, 0xaabbccdd)
+        assert Ram.load_u16_le(FAKE_BASE + 6) == 0xaabb
+        let end = FAKE_BASE + FAKE_SIZE
+        Ram.store_u32_le(end - 2, 1)
+        assert Ram.load_u32_le(end - 2) == 0 && Ram.load_u16_le(end - 2) == 0
+        assert (try Ram.copy_in(end - 1, b"ab")) is .Err(_)
+    }
+}
+
+test "fake sockets block, move bytes and end" {
+    provide { Fake } {
+        let there = Span { at: FAKE_BASE, len: 8 }
+        assert (try Sockets.read(0, [there])) is .Err(_)
+        Outside.feed(b"hello")
+        assert Sockets.read(0, [there])? == 5
+        Outside.set_room(3)
+        assert Sockets.write(0, [Span { at: FAKE_BASE, len: 5 }])? == 3
+        assert Outside.sent().view_of() == b"hel"
+        Outside.end_input()
+        assert Sockets.read(0, [there])? == 0
+    }
+}

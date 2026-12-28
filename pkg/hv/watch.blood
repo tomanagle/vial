@@ -1,0 +1,83 @@
+namespace hv
+
+// `std.sys.Poll` can't look without waiting: macOS takes its timeout of 0 for a very short sleep, which costs 11 µs.
+// With `KEVENT_IMMEDIATE` it costs 0.15 µs, and a busy machine looks 40,000 times a second.
+
+const EVENT_SIZE: u64 = 48
+/// The most to collect at once.
+const EVENTS_MAX: i32 = 64
+
+/// -1, -2 and -10, but as they're stored.
+const EVFILT_READ: u16 = 0xffff
+const EVFILT_WRITE: u16 = 0xfffe
+const EVFILT_USER: u16 = 0xfff6
+const NOTE_TRIGGER: u32 = 0x1000000
+const NOTE_LOWAT: u32 = 1
+const EINTR: i32 = 4
+
+/// Kernel queues of macOS.
+pub layer Watches: bus.Watch needs { Sys } {
+    fn open_watch() -> i32 fails { bus.Error } {
+        let got = try Sys.kqueue()
+        let watch = match got { .Ok(fd) => fd, .Err(e) => fail refusal(e) }
+        change(watch, 0, EVFILT_USER, EV_ADD | std.os.EV_CLEAR, 0, bus.WOKEN, 0)?
+        watch
+    }
+    fn await_input(watch: i32, fd: i32, token: u64) fails { bus.Error } {
+        change(watch, fd.to_u64(), EVFILT_READ, EV_ADD, 0, token, 0)?
+    }
+    fn await_changes(watch: i32, fd: i32, token: u64) fails { bus.Error } {
+        for filter in [EVFILT_READ, EVFILT_WRITE] {
+            change(watch, fd.to_u64(), filter, EV_ADD | std.os.EV_CLEAR, 0, token, 0)?
+        }
+    }
+    fn await_bytes(watch: i32, fd: i32, token: u64, least: u64) fails { bus.Error } {
+        change(watch, fd.to_u64(), EVFILT_READ, EV_ADD | std.os.EV_CLEAR, NOTE_LOWAT, token, least)?
+    }
+    fn wait(watch: i32, mut news: Vec<bus.News>, longest: u64) fails { bus.Error } {
+        let none: [u8; 48] = [0; 48]
+        let found: [u8; 3072] = [0; 3072]
+        let flags = if longest == 0 { KEVENT_IMMEDIATE } else { 0 }
+        let got = if longest == 0 || longest == bus.FOREVER {
+            try Sys.kevent(watch, none, 0, mut found, EVENTS_MAX, flags, 0)
+        } else {
+            let time: [u64; 2] = [longest / 1000000000, longest % 1000000000]
+            try Sys.kevent_within(watch, none, 0, mut found, EVENTS_MAX, flags, time)
+        }
+        match got {
+            .Ok(n) => { for i in 0..n.to_u64() { news.push(news_at(found, i * EVENT_SIZE)) } }
+            .Err(e) => if e.code != EINTR { fail refusal(e) }
+        }
+    }
+    fn now() -> u64 { Sys.clock(CLOCK_UPTIME_RAW) }
+    fn wake(watch: i32) { let _ = (try change(watch, 0, EVFILT_USER, 0, NOTE_TRIGGER, bus.WOKEN, 0)).ok() }
+    fn close_watch(watch: i32) { discard(Sys.close(watch)) }
+}
+
+/// Reads a `kevent64_s`.
+priv fn news_at(b: [u8], at: u64) -> bus.News {
+    let filter = std.bytes.load_u16_le(b, at + 8)
+    let flags = std.bytes.load_u16_le(b, at + 10)
+    bus.News {
+        token: std.bytes.load_u64_le(b, at + 24)
+        readable: filter == EVFILT_READ
+        writable: filter == EVFILT_WRITE
+        hangup: flags & std.os.EV_EOF != 0
+        error: flags & std.os.EV_ERROR != 0
+        bytes: if filter == EVFILT_READ { std.bytes.load_u64_le(b, at + 16) } else { 0 }
+    }
+}
+
+priv fn change(watch: i32, what: u64, filter: u16, flags: u16, notes: u32, token: u64, data: u64) needs { Sys } fails { bus.Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(what)
+    b.push_u16_le(filter)
+    b.push_u16_le(flags)
+    b.push_u32_le(notes)
+    b.push_u64_le(data)
+    b.push_u64_le(token)
+    b.resize(EVENT_SIZE, 0)
+    let none: [u8; 48] = [0; 48]
+    let got = try Sys.kevent(watch, b.view_of(), 1, mut none, 0, 0, 0)
+    if got is .Err(e) { fail refusal(e) }
+}

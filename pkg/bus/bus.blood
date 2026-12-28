@@ -1,0 +1,210 @@
+namespace bus
+
+/// A run of guest memory.
+@derive(Copy, Eq)
+pub struct Span {
+    pub at: u64
+    pub len: u64
+}
+
+/// The guest's memory, by guest physical address.
+///
+/// The guest picks many of the addresses that devices use, so none can be trusted. Loads outside
+/// its memory give 0, stores there do nothing, and the bulk calls fail.
+pub shareable service Ram {
+    /// Loads see everything the guest wrote before the value they return.
+    fn load_u16_le(at: u64) -> u16
+    fn load_u32_le(at: u64) -> u32
+    fn load_u64_le(at: u64) -> u64
+    /// Once the guest sees a store, it also sees every store before it.
+    fn store_u8(at: u64, value: u8)
+    fn store_u16_le(at: u64, value: u16)
+    fn store_u32_le(at: u64, value: u32)
+    fn store_u64_le(at: u64, value: u64)
+    /// Fills `to` from guest memory.
+    fn copy_out(at: u64, mut to: [u8]) fails { Error }
+    fn copy_in(at: u64, from: [u8]) fails { Error }
+    /// Reads a file at `offset` straight into guest memory. Returns fewer bytes only at its end.
+    fn file_read(fd: i32, offset: u64, into: [Span]) -> u64 fails { Error }
+    fn file_write(fd: i32, offset: u64, from: [Span]) -> u64 fails { Error }
+    /// Adds to the end of a file, which has to be open for that. Nothing gets lost when others do so too.
+    fn file_append(fd: i32, from: [Span]) -> u64 fails { Error }
+    /// Gives back what a part of a file takes of the disk. It's all zeros from then on. Both numbers have to be
+    /// multiples of 4096.
+    fn file_forget(fd: i32, offset: u64, len: u64) fails { Error }
+    /// Lets the host use the memory in `piece` for something else. The guest can use it again whenever it
+    /// likes, and finds zeros there, or what it had there before.
+    fn give_back(piece: Span) fails { Error }
+    /// Makes the memory around `at`, which a CPU wanted to use and which isn't there.
+    fn supply(at: u64)
+}
+
+/// Host sockets, by descriptor. None of these calls wait: they fail with `.WouldBlock` instead.
+pub shareable service Sockets {
+    /// Gives a listening socket large buffers. Its connections inherit them.
+    fn prepare(listener: i32)
+    /// Takes the next connection. It doesn't block if the listener doesn't.
+    fn accept(listener: i32) -> i32 fails { Error }
+    /// Starts a program with a new socket as its input and output, and returns the other end.
+    fn start(program: [str]) -> i32 fails { Error }
+    /// Starts to connect to `to`. The socket becomes writable once `connected` knows how it went.
+    /// With `.Udp` and `.Ping` there's nothing to wait for.
+    fn connect(wire: Wire, to: std.sys.SocketAddr) -> i32 fails { Error }
+    /// Fails with `.WouldBlock` as long as there's no outcome.
+    fn connected(fd: i32) fails { Error }
+    /// Waits for connections or datagrams at `at`. Port 0 takes any that's free.
+    fn listen(wire: Wire, at: std.sys.SocketAddr) -> Listening fails { Error }
+    /// Sets how much a socket holds that nobody has read yet. With little room, the other end has to wait more often,
+    /// and then sends more at once.
+    fn limit(fd: i32, room: Room)
+    /// Whether the other end of a connection is on this Mac, and not further away.
+    fn is_local(fd: i32) -> bool
+    /// Reads what there is straight into guest memory. Returns 0 at the end of the stream.
+    fn read(fd: i32, into: [Span]) -> u64 fails { Error }
+    fn read_bytes(fd: i32, mut to: [u8]) -> u64 fails { Error }
+    /// Writes guest memory, and returns how much the socket took.
+    fn write(fd: i32, from: [Span]) -> u64 fails { Error }
+    fn write_bytes(fd: i32, from: [u8]) -> u64 fails { Error }
+    /// Reads one datagram, and says who sent it.
+    fn receive(fd: i32, mut to: [u8]) -> (u64, std.sys.SocketAddr) fails { Error }
+    fn send_to(fd: i32, to: std.sys.SocketAddr, from: [u8]) fails { Error }
+    /// Tells the other end that nothing more will come. It can still send.
+    fn end_writing(fd: i32)
+    fn close(fd: i32)
+    /// Closes a connection so that the other end sees that it broke off.
+    fn abort(fd: i32)
+    /// What the Mac's clock says, in nanoseconds since 1970.
+    fn time() -> u64
+    /// A file that becomes readable when that clock jumps, such as when the Mac wakes up.
+    fn watch_clock() -> i32 fails { Error }
+    /// Gets that file ready for the next time.
+    fn heard_clock(watch: i32)
+    /// How short of memory the Mac is: 1 when it isn't, 2 when it is, and 4 when it's very short.
+    fn pressure() -> u8
+}
+
+/// What a socket on a network speaks.
+@derive(Copy, Eq)
+pub enum Wire {
+    Tcp
+    Udp
+    /// Echo requests, and the answers to them.
+    Ping
+}
+
+@derive(Copy, Eq)
+pub enum Room {
+    Usual
+    Little
+}
+
+@derive(Copy)
+pub struct Listening {
+    pub fd: i32
+    pub port: u16
+    /// It hears from other computers too, although it was asked not to. macOS lets only root have a
+    /// low port on one address, and everyone on all of them.
+    pub too_open: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// The guest doesn't have all of that memory.
+    OutOfRange
+    /// There was nothing to read, or no room to write. Try again once the socket is ready.
+    WouldBlock
+    /// macOS refused, with this `errno`.
+    Refused { code: i32 }
+}
+
+/// The `errno`, or 0 when macOS had no part in it.
+pub fn Error.code(e: Error) -> i32 { if e is .Refused { code } { code } else { 0 } }
+
+/// Waits for sockets to become ready, for one thread. A `watch` is a file.
+pub shareable service Watch {
+    fn open_watch() -> i32 fails { Error }
+    /// Reports `fd` with `token` when it has something to read, for as long as that's so.
+    fn await_input(watch: i32, fd: i32, token: u64) fails { Error }
+    /// Reports `fd` with `token` each time it gets something to read, or room to write.
+    fn await_changes(watch: i32, fd: i32, token: u64) fails { Error }
+    /// From now on, reports `fd` only once it has `least` bytes to read, or ends. Then it has to be one of those
+    /// that `await_changes` is about. If it has that much already, it gets reported again.
+    fn await_bytes(watch: i32, fd: i32, token: u64, least: u64) fails { Error }
+    /// Adds what happened to `news`. Without anything new it waits, for up to `longest` nanoseconds.
+    /// Closing a file ends its reports, but some may be in `news` already.
+    fn wait(watch: i32, mut news: Vec<News>, longest: u64) fails { Error }
+    /// Nanoseconds on a clock that never jumps.
+    fn now() -> u64
+    /// Has `wait` return, with news for `WOKEN`. Any thread can call it.
+    fn wake(watch: i32)
+    fn close_watch(watch: i32)
+}
+
+/// The token of `Watch.wake`.
+pub const WOKEN: u64 = 0
+
+/// Has `Watch.wait` wait for as long as it takes.
+pub const FOREVER: u64 = 18446744073709551615
+
+/// What a `Watch` has to say about a file.
+@derive(Copy)
+pub struct News {
+    pub token: u64
+    pub readable: bool
+    pub writable: bool
+    pub hangup: bool
+    pub error: bool
+    /// How much there was to read.
+    pub bytes: u64
+}
+
+/// Programs that draw and compute for the guest, each in a process of its own, and the memory that they share with it.
+///
+/// A program in the guest may have taken one over, so nothing that they say can be trusted. No call waits for one
+/// longer than it says.
+pub shareable service Graphics {
+    /// Starts a program, and returns our end of a socket. The program has the other one as file 3.
+    fn start_apart(program: [str]) -> i32 fails { Error }
+    /// Sends all of `message`, and files with it. Waits up to `patience` nanoseconds for room.
+    fn tell(fd: i32, message: [u8], files: [i32], patience: u64) fails { Error }
+    /// Fills `to` with what comes next. Returns the file that came with it, or `NO_FILE`.
+    fn hear(fd: i32, mut to: [u8], patience: u64) -> i32 fails { Error }
+    /// Makes `count` numbers, all 0, that others can change when they get the file.
+    fn new_board(count: u64) -> Board fails { Error }
+    fn board_number(board: Board, index: u64) -> u32
+    fn close_board(board: Board)
+    /// Where to read, and where to write. Neither ever waits.
+    fn new_pipe() -> (i32, i32) fails { Error }
+    fn empty_pipe(fd: i32)
+    /// How much shared memory a file is. It's 0 for every other kind of file, because those could become smaller.
+    fn shared_size(fd: i32) -> u64
+    /// Has the guest find the shared memory `fd` at `at` from now on. All numbers have to be multiples of
+    /// `SHARED_PAGE`. Returns what `hide` needs.
+    fn show(fd: i32, at: u64, size: u64) -> u64 fails { Error }
+    fn hide(shown: u64, at: u64, size: u64)
+    fn close_file(fd: i32)
+}
+
+/// Numbers in memory that several programs share.
+@derive(Copy, Eq)
+pub struct Board {
+    pub fd: i32
+    pub at: u64
+}
+
+pub const NO_FILE: i32 = -1
+
+/// macOS shares memory in pieces of this size.
+pub const SHARED_PAGE: u64 = 16384
+
+/// Interrupt lines into the guest.
+pub shareable service Irq {
+    /// Holds `line` high or low. The guest is interrupted for as long as it's high.
+    fn set(line: u32, high: bool)
+}
+
+/// Whether `size` bytes at `at` fall inside `len` bytes at `base`.
+@inline
+pub fn inside(base: u64, len: u64, at: u64, size: u64) -> bool {
+    at >= base && size <= len && at - base <= len - size
+}

@@ -1,0 +1,214 @@
+namespace hv
+
+/// Starts to connect a new socket.
+fn dial(wire: bus.Wire, to: std.sys.SocketAddr) -> i32 needs { Sys } fails { bus.Error } {
+    let fd = open_socket(wire, to)?
+    if wire == .Tcp && is_this_mac(to) {
+        // See `hang_up`. When macOS refuses, the port only comes back later.
+        let changes_when_done = SONPX_SETOPTSHUT | SONPX_SETOPTSHUT << 32
+        let _ = (try Sys.set_linger(fd, SOL_SOCKET, SO_NP_EXTENSIONS, mut changes_when_done, 8)).ok()
+    }
+    let (address, size) = std.os.sockaddr_encode(to)
+    let got = try Sys.connect(fd, address, size)
+    if got is .Err(e) && e.code != EINPROGRESS {
+        discard(Sys.close(fd))
+        fail refusal(e)
+    }
+    fd
+}
+
+/// How `dial` went.
+fn dialed(fd: i32) needs { Sys } fails { bus.Error } {
+    let code: i32 = 0
+    let size: u32 = 4
+    try { let _ = Sys.getsockopt(fd, SOL_SOCKET, SO_ERROR, mut code, mut size)? } catch { e => fail refusal(e) }
+    if code != 0 { fail .Refused { code } }
+    // News about an earlier try may come late, and then this one is still under way.
+    let address = no_address()
+    size = ADDRESS_MAX
+    if (try Sys.getpeername(fd, mut address, mut size)) is .Err(_) { fail .WouldBlock }
+}
+
+fn listen_at(wire: bus.Wire, at: std.sys.SocketAddr) -> bus.Listening needs { Sys } fails { bus.Error } {
+    let got = try bind_to(wire, at)
+    match got {
+        .Ok(fd) => bus.Listening { fd, port: port_of(fd) }
+        .Err(.Refused { code: EACCES }) => {
+            let anywhere = match at {
+                .V4 { ip, port } => {
+                    if ip.bits() >> 24 != 127 { fail .Refused { code: EACCES } }
+                    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+                }
+                .V6 { ip, port, .. } => {
+                    if ip != std.sys.Ipv6Addr.LOCALHOST { fail .Refused { code: EACCES } }
+                    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, port)
+                }
+            }
+            let fd = bind_to(wire, anywhere)?
+            bus.Listening { fd, port: port_of(fd), too_open: true }
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn bind_to(wire: bus.Wire, at: std.sys.SocketAddr) -> i32 needs { Sys } fails { bus.Error } {
+    let fd = open_socket(wire, at)?
+    // The two kinds of addresses have ports of their own, and each is asked for by itself.
+    if at is .V6 { .. } { switch_on(fd, IPPROTO_IPV6, IPV6_V6ONLY) }
+    if wire == .Tcp { switch_on(fd, SOL_SOCKET, SO_REUSEADDR) }
+    let (address, size) = std.os.sockaddr_encode(at)
+    try {
+        let _ = Sys.bind(fd, address, size)?
+        if wire == .Tcp { let _ = Sys.listen(fd, BACKLOG)? }
+    } catch {
+        e => {
+            discard(Sys.close(fd))
+            fail refusal(e)
+        }
+    }
+    fd
+}
+
+/// A new socket that never waits, for addresses like `at`.
+priv fn open_socket(wire: bus.Wire, at: std.sys.SocketAddr) -> i32 needs { Sys } fails { bus.Error } {
+    let family = if at is .V4 { .. } { AF_INET } else { AF_INET6 }
+    let (kind, protocol): (i32, i32) = match wire {
+        .Tcp => (SOCK_STREAM, 0)
+        .Udp => (SOCK_DGRAM, 0)
+        .Ping => (SOCK_DGRAM, IPPROTO_ICMP)
+    }
+    try {
+        let fd = Sys.socket(family, kind, protocol)?
+        let _ = Sys.ioctl(fd, FIOCLEX)?
+        let _ = Sys.set_flags(fd, F_SETFL, 0, 0, 0, 0, 0, 0, O_NONBLOCK)?
+        if wire == .Tcp { switch_on(fd, IPPROTO_TCP, TCP_NODELAY) }
+        fd
+    } catch {
+        e => fail refusal(e)
+    }
+}
+
+/// Takes the next connection at `listener`.
+fn take_caller(listener: i32) -> i32 needs { Sys } fails { bus.Error } {
+    let fd = 0
+    try { fd = Sys.accept(listener, .None, .None)? } catch { e => fail refusal(e) }
+    // Programs that we start must not keep it open. This can't fail on a socket.
+    let _ = (try Sys.ioctl(fd, FIOCLEX)).ok()
+    // What it carries was already cut up well at the other end. A Unix socket refuses, and is fine.
+    switch_on(fd, IPPROTO_TCP, TCP_NODELAY)
+    fd
+}
+
+fn is_peer_local(fd: i32) -> bool needs { Sys } {
+    let address = no_address()
+    let size = ADDRESS_MAX
+    let got = try Sys.getpeername(fd, mut address, mut size)
+    if got is .Err(_) { return false }
+    is_this_mac(std.os.sockaddr_decode(address, size) ?? return false)
+}
+
+priv fn is_this_mac(at: std.sys.SocketAddr) -> bool {
+    match at {
+        .V4 { ip, .. } => ip.bits() >> 24 == 127
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST
+    }
+}
+
+fn receive_from(fd: i32, mut to: [u8]) -> (u64, std.sys.SocketAddr) needs { Sys } fails { bus.Error } {
+    let address = no_address()
+    let size = ADDRESS_MAX
+    let got = count(try Sys.recvfrom(fd, mut to, 0, mut address, mut size))?
+    (got, std.os.sockaddr_decode(address, size) ?? fail .Refused { code: EAFNOSUPPORT })
+}
+
+fn send_letter(fd: i32, to: std.sys.SocketAddr, from: [u8]) needs { Sys } fails { bus.Error } {
+    let (address, size) = std.os.sockaddr_encode(to)
+    let _ = count(try Sys.sendto(fd, from, 0, address, size))?
+}
+
+/// Closes a file or a connection.
+///
+/// After a TCP connection, macOS keeps the port of the end that closed first for 30 seconds, in case something is still on
+/// its way. It has 16,384 such ports for all programs, so a container could use them up with 550 connections a second.
+/// Nothing is on its way inside this Mac once both ends are done, so those connections give their port back at once.
+fn hang_up(fd: i32) needs { Sys } {
+    let state: i32 = 0
+    let size: u32 = 4
+    let known = try Sys.getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, mut state, mut size)
+    // For connections with others, macOS refuses to change anything now.
+    if known is .Ok(_) && state & 0xff == TCPS_TIME_WAIT { break_off(fd) } else { discard(Sys.close(fd)) }
+}
+
+/// Closes a TCP connection in the way that tells the other end it broke off.
+fn break_off(fd: i32) needs { Sys } {
+    // Linger, for no time.
+    let linger: u64 = 1
+    let _ = (try Sys.set_linger(fd, SOL_SOCKET, SO_LINGER, mut linger, 8)).ok()
+    discard(Sys.close(fd))
+}
+
+/// The port a socket has.
+priv fn port_of(fd: i32) -> u16 needs { Sys } {
+    let address = no_address()
+    let size = ADDRESS_MAX
+    let _ = (try Sys.getsockname(fd, mut address, mut size)).ok()
+    match std.os.sockaddr_decode(address, size) ?? return 0 {
+        .V4 { port, .. } => port
+        .V6 { port, .. } => port
+    }
+}
+
+priv fn no_address() -> std.os.SockAddrIn { std.os.sockaddr_encode(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0)).0 }
+
+/// Turns on a setting of a socket. When macOS refuses, it's only slower or less convenient.
+priv fn switch_on(fd: i32, level: i32, name: i32) needs { Sys } {
+    let on: i32 = 1
+    let _ = (try Sys.setsockopt(fd, level, name, mut on, 4)).ok()
+}
+
+/// Lets this process have as many open files as macOS allows. Every connection takes one, and the
+/// usual limit is 256.
+pub fn raise_file_limit() needs { Sys } {
+    for most in [MANY_FILES, OPEN_MAX] {
+        let wanted = FileLimit { now: most, most }
+        if Sys.setrlimit(RLIMIT_NOFILE, wanted) == 0 { return }
+    }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct FileLimit {
+    now: u64
+    most: u64
+}
+
+/// The most that a process gets on a Mac with little memory, and what every macOS allows.
+const MANY_FILES: u64 = 61440
+const OPEN_MAX: u64 = 10240
+const RLIMIT_NOFILE: i32 = 8
+
+/// Room for any kind of address.
+const ADDRESS_MAX: u32 = 128
+const BACKLOG: i32 = 1024
+const AF_INET: i32 = 2
+const AF_INET6: i32 = 30
+const SOCK_DGRAM: i32 = 2
+const IPPROTO_ICMP: i32 = 1
+const IPPROTO_TCP: i32 = 6
+const IPPROTO_IPV6: i32 = 41
+const TCP_NODELAY: i32 = 1
+const IPV6_V6ONLY: i32 = 27
+const SO_REUSEADDR: i32 = 4
+const SO_ERROR: i32 = 0x1007
+/// Counts in clock ticks, and we only ask for none.
+const SO_LINGER: i32 = 0x80
+/// Lets options change even after both ends are done. The upper half says which flags are meant.
+const SO_NP_EXTENSIONS: i32 = 0x1083
+const SONPX_SETOPTSHUT: u64 = 1
+/// Starts with the connection's state, in a byte.
+const TCP_CONNECTION_INFO: i32 = 0x106
+/// Both ends are done, and each knows it of the other.
+const TCPS_TIME_WAIT: i32 = 10
+const EACCES: i32 = 13
+const EINPROGRESS: i32 = 36
+const EAFNOSUPPORT: i32 = 47

@@ -1,0 +1,67 @@
+namespace hv
+
+/// What this Mac offers, and proof that a guest ran.
+@derive(Copy, Eq)
+pub struct Probe {
+    pub max_vcpus: u32
+    pub ipa_bits: u32
+    /// The guest computes 42. Anything else means it did not run correctly.
+    pub answer: u64
+}
+
+pub service Prober {
+    fn probe() -> Probe fails { Error }
+}
+
+const PAGE: u64 = 16384
+const GUEST_BASE: u64 = 0x40000000
+/// `mov x0, #42`
+const MOV_X0_42: u32 = 0xd2800540
+/// `hvc #0`, which hands control back to us.
+const HVC_0: u32 = 0xd4000002
+
+/// Creates a VM with one page and one CPU, runs two instructions in it, and takes it down again.
+pub layer Prober.Live: Prober needs { Sys } {
+    fn probe() -> Probe fails { Error } {
+        let max_vcpus: u32 = 0
+        checked(Sys.max_vcpus(mut max_vcpus))?
+        let ipa_bits: u32 = 0
+        checked(Sys.max_ipa_bits(mut ipa_bits))?
+
+        create_vm(GUEST_BASE + PAGE)?
+        defer destroy_vm()
+        Probe { max_vcpus, ipa_bits, answer: run_guest()? }
+    }
+}
+
+priv fn discard(_code: i32) {}
+
+priv fn run_guest() -> u64 needs { Sys } fails { Error } {
+    let host = map_ram(GUEST_BASE, PAGE)?
+    defer unmap_ram(host, GUEST_BASE, PAGE)
+    Sys.store_u32(host, MOV_X0_42, RELEASE)
+    Sys.store_u32(host + 4, HVC_0, RELEASE)
+
+    let cpu = Cpu.create()?
+    defer cpu.destroy()
+    cpu.set_reg(REG_PC, GUEST_BASE)?
+    cpu.set_reg(REG_CPSR, CPSR_BOOT)?
+    let _ = cpu.run()?
+    cpu.reg(0)?
+}
+
+/// Gives the guest `size` bytes of memory at `guest` and returns their host address.
+priv fn map_ram(guest: u64, size: u64) -> u64 needs { Sys } fails { Error } {
+    let host = Sys.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if host == MAP_FAILED { fail .NoResources }
+    if Error.from_code(Sys.map(host, guest, size, READ_WRITE_EXEC)) is .Some(e) {
+        discard(Sys.munmap(host, size))
+        fail e
+    }
+    host
+}
+
+priv fn unmap_ram(host: u64, guest: u64, size: u64) needs { Sys } {
+    discard(Sys.unmap(guest, size))
+    discard(Sys.munmap(host, size))
+}

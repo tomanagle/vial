@@ -1,0 +1,101 @@
+namespace hv
+
+/// Starts a program with one end of a new socket as its input and output, and returns the other end.
+/// It gets our environment and standard error, and no other open files.
+fn start_program(program: [str]) -> i32 needs { Sys } fails { bus.Error } { start_with(program, .AsInput)? }
+
+/// Where a program finds its end of the socket.
+@derive(Copy, Eq)
+enum Place {
+    /// As its input and output.
+    AsInput
+    /// As file 3, with nothing to read as its input. Programs that it starts itself don't get to talk to us then.
+    Apart
+}
+
+fn start_with(program: [str], place: Place) -> i32 needs { Sys } fails { bus.Error } {
+    // Without this, each one that ends would stay around until we ask how it went.
+    let _ = Sys.signal(SIGCHLD, IGNORE)
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    try { let _ = Sys.socketpair(AF_UNIX, SOCK_STREAM, 0, mut ends)? } catch { e => fail refusal(e) }
+    let (ours, theirs) = (ends.read, ends.write)
+    widen(ours, SO_SNDBUF)
+    widen(ours, SO_RCVBUF)
+    let code = spawn(program, theirs, place)
+    discard(Sys.close(theirs))
+    let ready = try {
+        let _ = Sys.ioctl(ours, FIOCLEX)?
+        // Reading or writing must never hold up the thread that serves every connection.
+        let _ = Sys.set_flags(ours, F_SETFL, 0, 0, 0, 0, 0, 0, O_NONBLOCK)?
+    }
+    if code != 0 || ready is .Err(_) {
+        discard(Sys.close(ours))
+        fail .Refused { code }
+    }
+    ours
+}
+
+/// Returns an `errno`, which is 0 when the program started.
+priv fn spawn(program: [str], socket: i32, place: Place) -> i32 needs { Sys } {
+    // The list of addresses comes first, with a 0 at its end, and then the texts.
+    let texts = std.bytes.Bytes.new()
+    let lists = std.bytes.Bytes.new()
+    let names = (program.len + 1) * 8
+    let size = names
+    for word in program { size += word.len() + 1 }
+    let at = Sys.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == MAP_FAILED { return ENOMEM }
+    for word in program {
+        lists.push_u64_le(at + names + texts.len())
+        texts.push_str(word)
+        texts.push_byte(0)
+    }
+    lists.push_u64_le(0)
+    lists.push_bytes(texts.view_of())
+    let _ = Sys.copy_in(at, lists.view_of(), size)
+    defer { let _ = Sys.munmap(at, size) }
+
+    let actions: u64 = 0
+    let attributes: u64 = 0
+    let _ = Sys.actions_init(mut actions)
+    defer { let _ = Sys.actions_destroy(mut actions) }
+    let _ = Sys.attributes_init(mut attributes)
+    defer { let _ = Sys.attributes_destroy(mut attributes) }
+    // It may want to know when programs of its own end, which we don't.
+    let signals: u32 = 1 << (SIGCHLD - 1).to_u32()
+    let (input, output) = match place {
+        .AsInput => (Sys.actions_copy(mut actions, socket, 0), Sys.actions_copy(mut actions, socket, 1))
+        .Apart => (Sys.actions_copy(mut actions, socket, APART), open_nothing(mut actions))
+    }
+    for step in [
+        input
+        output
+        Sys.attributes_flags(mut attributes, CLOSE_THE_REST | RESET_SIGNALS)
+        Sys.attributes_reset_signals(mut attributes, mut signals)
+        Sys.actions_keep(mut actions, 2)
+    ] {
+        if step != 0 { return step }
+    }
+    let pid: i32 = 0
+    Sys.spawn(mut pid, at + names, mut actions, mut attributes, at, Sys.load_u64(Sys.environment(), RELAXED))
+}
+
+priv fn open_nothing(mut actions: u64) -> i32 needs { Sys } {
+    let code = Sys.actions_open(mut actions, 0, b"/dev/null\0", 0, 0)
+    if code != 0 { code } else { Sys.actions_open(mut actions, 1, b"/dev/null\0", 1, 0) }
+}
+
+/// The file that a program with `Place.Apart` has its socket as.
+const APART: i32 = 3
+const SIGCHLD: i32 = 20
+/// `SIG_IGN`
+const IGNORE: u64 = 1
+const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+const F_SETFL: i32 = 4
+const O_NONBLOCK: u64 = 4
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT`
+const CLOSE_THE_REST: i16 = 0x4000
+/// `POSIX_SPAWN_SETSIGDEF`
+const RESET_SIGNALS: i16 = 4
+const ENOMEM: i32 = 12

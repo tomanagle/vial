@@ -1,0 +1,119 @@
+namespace hv
+
+const NOWHERE: bus.Span = bus.Span { at: 0x1000000000, len: 0x100000 }
+/// Enough for anything that comes at all, in nanoseconds.
+const LONG: u64 = 5000000000
+const SHORT: u64 = 20000000
+
+/// Two ends of a socket, neither of which ever waits by itself.
+fn two_ends() -> (i32, i32) needs { Sys } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = (try Sys.socketpair(AF_UNIX, SOCK_STREAM, 0, mut ends)).ok()
+    for fd in [ends.read, ends.write] { let _ = (try Sys.set_flags(fd, F_SETFL, 0, 0, 0, 0, 0, 0, O_NONBLOCK)).ok() }
+    (ends.read, ends.write)
+}
+
+test "a program that's apart has its socket as file 3, and nothing to read" {
+    provide { Sys } {
+        provide { Renderers(NOWHERE) } {
+            let fd = bus.Graphics.start_apart(["/bin/sh", "-c", "cat; echo $(cat <&3) $(echo /dev/fd/*) >&3"])?
+            bus.Graphics.tell(fd, b"hello\n", [], LONG)?
+            discard(Sys.shutdown(fd, SHUT_WR))
+            let answer: [u8; 5] = [0; 5]
+            assert bus.Graphics.hear(fd, mut answer, LONG)? == bus.NO_FILE
+            assert std.text.from_utf8_lossy(answer) == "hello"
+            bus.Graphics.close_file(fd)
+        }
+    }
+}
+
+test "numbers on a board can be changed by whoever gets its file" {
+    provide { Sys } {
+        provide { Renderers(NOWHERE) } {
+            let (here, there) = two_ends()
+            let board = bus.Graphics.new_board(64)?
+            assert bus.Graphics.shared_size(board.fd) == bus.SHARED_PAGE
+            assert bus.Graphics.board_number(board, 63) == 0
+
+            bus.Graphics.tell(here, b"take this", [board.fd], LONG)?
+            let words: [u8; 9] = [0; 9]
+            let file = bus.Graphics.hear(there, mut words, LONG)?
+            assert file != bus.NO_FILE && file != board.fd
+            assert std.text.from_utf8_lossy(words) == "take this"
+
+            let at = Sys.mmap(0, bus.SHARED_PAGE, READ_WRITE, SHARED, file, 0)
+            assert at != MAP_FAILED
+            Sys.store_u32(at + 63 * 4, 77, RELEASE)
+            assert bus.Graphics.board_number(board, 63) == 77 && bus.Graphics.board_number(board, 62) == 0
+            discard(Sys.munmap(at, bus.SHARED_PAGE))
+            for fd in [here, there, file] { bus.Graphics.close_file(fd) }
+            bus.Graphics.close_board(board)
+        }
+    }
+}
+
+test "only shared memory counts as shared memory" {
+    provide { Sys } {
+        provide { Renderers(NOWHERE) } {
+            let (read, write) = bus.Graphics.new_pipe()?
+            let (here, there) = two_ends()
+            for fd in [read, here, 2] { assert bus.Graphics.shared_size(fd) == 0 }
+            for fd in [read, write, here, there] { bus.Graphics.close_file(fd) }
+            assert bus.Graphics.shared_size(read) == 0
+        }
+    }
+}
+
+test "nothing waits longer than asked for a program that's silent, gone, or doesn't listen" {
+    provide { Sys } {
+        provide { Renderers(NOWHERE) } {
+            let (here, there) = two_ends()
+            let few: [u8; 4] = [0; 4]
+            assert (try bus.Graphics.hear(here, mut few, SHORT)) is .Err(.WouldBlock)
+            // Half of a message is not a message.
+            bus.Graphics.tell(there, b"ab", [], LONG)?
+            assert (try bus.Graphics.hear(here, mut few, SHORT)) is .Err(.WouldBlock)
+            let much = std.bytes.Bytes.zeroed(4000000)
+            assert (try bus.Graphics.tell(here, much.view_of(), [], SHORT)) is .Err(.WouldBlock)
+            bus.Graphics.close_file(there)
+            assert (try bus.Graphics.hear(here, mut few, LONG)) is .Err(.Refused { .. })
+            bus.Graphics.close_file(here)
+        }
+    }
+}
+
+test "more files than one are refused, and don't stay open" {
+    provide { Sys } {
+        provide { Renderers(NOWHERE) } {
+            let (here, there) = two_ends()
+            let (read, write) = bus.Graphics.new_pipe()?
+            let few: [u8; 1] = [0; 1]
+            bus.Graphics.tell(there, b"x", [write, write, write], LONG)?
+            assert (try bus.Graphics.hear(here, mut few, LONG)) is .Err(.OutOfRange)
+            bus.Graphics.close_file(write)
+            // The pipe only ends once nobody has its other end any more.
+            assert (try Sys.read_bytes(read, mut few)) is .Ok(0)
+            for fd in [here, there, read] { bus.Graphics.close_file(fd) }
+        }
+    }
+}
+
+test "a pipe that's emptied doesn't wait, and is ready again" {
+    provide { Sys } {
+        provide { Renderers(NOWHERE) } {
+            let (read, write) = bus.Graphics.new_pipe()?
+            bus.Graphics.empty_pipe(read)
+            let much = std.bytes.Bytes.zeroed(1024)
+            let _ = (try Sys.write_bytes(write, much.view_of())).ok()
+            bus.Graphics.empty_pipe(read)
+            let few: [u8; 1] = [0; 1]
+            assert (try Sys.read_bytes(read, mut few)) is .Err(_)
+            bus.Graphics.close_file(read)
+            bus.Graphics.close_file(write)
+        }
+    }
+}
+
+test "an address needs as many bits as its end does" {
+    assert bits_for(1 << 36) == 36 && bits_for((1 << 36) + 1) == 37 && bits_for(1) == 0
+}

@@ -1,0 +1,168 @@
+namespace hv
+
+/// Why Hypervisor.framework refused a call.
+@derive(Copy, Eq)
+pub enum Error { Failed, Busy, BadArgument, NoResources, NoDevice, Denied, Fault, Unsupported, Unknown { code: u32 } }
+
+/// `.None` when `code` is success.
+pub fn Error.from_code(code: i32) -> Option<Error> {
+    let bits: u32 = code.cast_unsigned()
+    match bits {
+        0 => .None
+        0xfae94001 => .Some(.Failed)
+        0xfae94002 => .Some(.Busy)
+        0xfae94003 => .Some(.BadArgument)
+        0xfae94005 => .Some(.NoResources)
+        0xfae94006 => .Some(.NoDevice)
+        0xfae94007 => .Some(.Denied)
+        0xfae94008 => .Some(.Fault)
+        0xfae9400f => .Some(.Unsupported)
+        _ => .Some(.Unknown { code: bits })
+    }
+}
+
+/// What went wrong, in words a user can act on.
+pub fn Error.explain(e: Error) -> str {
+    match e {
+        .Failed => "macOS could not complete the request"
+        .Busy => "the virtual machine is busy"
+        .BadArgument => "macOS rejected an argument"
+        .NoResources => "macOS is out of virtual machine resources"
+        .NoDevice => "there is no virtual machine"
+        .Denied => "macOS denied access; the program needs signing with the com.apple.security.hypervisor entitlement"
+        .Fault => "the guest used an address it does not have"
+        .Unsupported => "this Mac does not support virtual machines"
+        .Unknown { code } => "macOS returned error $code"
+    }
+}
+
+priv fn checked(code: i32) fails { Error } {
+    if Error.from_code(code) is .Some(e) { fail e }
+}
+
+/// Hypervisor.framework, plus the C calls that reach guest memory through its host address.
+///
+/// Every address is a plain number. `Mapped` checks the ones a guest can influence.
+pub shareable extern service Sys {
+    fn vm_create(config: u64) -> i32 = "hv_vm_create"
+    fn vm_config_create() -> u64 = "hv_vm_config_create"
+    fn default_ipa_bits(mut bits: u32) -> i32 = "hv_vm_config_get_default_ipa_size"
+    fn set_ipa_bits(config: u64, bits: u32) -> i32 = "hv_vm_config_set_ipa_size"
+    fn vm_destroy() -> i32 = "hv_vm_destroy"
+    fn max_vcpus(mut count: u32) -> i32 = "hv_vm_get_max_vcpu_count"
+    fn max_ipa_bits(mut bits: u32) -> i32 = "hv_vm_config_get_max_ipa_size"
+    fn map(host: u64, guest: u64, size: u64, flags: u64) -> i32 = "hv_vm_map"
+    fn unmap(guest: u64, size: u64) -> i32 = "hv_vm_unmap"
+    fn new_memory(task: u32, mut size: u64, offset: u64, rights: i32, mut memory: u32, parent: u32) -> i32 = "mach_make_memory_entry_64"
+    fn place_memory(
+        task: u32
+        mut at: u64
+        size: u64
+        mask: u64
+        flags: i32
+        memory: u32
+        offset: u64
+        copy: i32
+        allowed: i32
+        most_allowed: i32
+        inherit: u32
+    ) -> i32 = "mach_vm_map"
+    fn abort() = "abort"
+    fn let_others_run() -> i32 = "sched_yield"
+    fn forget_port(task: u32, port: u32) -> i32 = "mach_port_deallocate"
+
+    fn vcpu_create(mut vcpu: u64, mut exit: u64, config: Option<std.ffi.Ptr<u8>>) -> i32 = "hv_vcpu_create"
+    fn vcpu_destroy(vcpu: u64) -> i32 = "hv_vcpu_destroy"
+    fn vcpu_run(vcpu: u64) -> i32 = "hv_vcpu_run"
+    fn vcpus_exit(mut first: u64, count: u32) -> i32 = "hv_vcpus_exit"
+    fn get_reg(vcpu: u64, reg: u32, mut value: u64) -> i32 = "hv_vcpu_get_reg"
+    fn set_reg(vcpu: u64, reg: u32, value: u64) -> i32 = "hv_vcpu_set_reg"
+    fn get_sys_reg(vcpu: u64, reg: u16, mut value: u64) -> i32 = "hv_vcpu_get_sys_reg"
+    fn set_sys_reg(vcpu: u64, reg: u16, value: u64) -> i32 = "hv_vcpu_set_sys_reg"
+
+    fn gic_config_create() -> u64 = "hv_gic_config_create"
+    fn gic_config_distributor(config: u64, guest: u64) -> i32 = "hv_gic_config_set_distributor_base"
+    fn gic_config_redistributors(config: u64, guest: u64) -> i32 = "hv_gic_config_set_redistributor_base"
+    fn gic_create(config: u64) -> i32 = "hv_gic_create"
+    fn gic_set_spi(interrupt: u32, high: bool) -> i32 = "hv_gic_set_spi"
+    fn os_release(object: u64) = "os_release"
+
+    fn clock(which: u32) -> u64 = "clock_gettime_nsec_np"
+    fn sysctl(@ptr name: [u8], mut value: u32, mut size: u64, new: u64, new_size: u64) -> i32 = "sysctlbyname"
+    fn sysctl_wide(@ptr name: [u8], mut value: u64, mut size: u64, new: u64, new_size: u64) -> i32 = "sysctlbyname"
+    fn this_host() -> u32 = "mach_host_self"
+    fn this_task() -> u32 = "task_self_trap"
+    fn new_port(task: u32, right: u32, mut port: u32) -> i32 = "mach_port_allocate"
+    fn ask_host(host: u32, about: i32, port: u32) -> i32 = "host_request_notification"
+    fn mach_msg(@ptr mut message: [u8], options: i32, send_size: u32, receive_size: u32, port: u32, timeout: u32, notify: u32) -> i32 = "mach_msg"
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue"
+    fn kevent(queue: i32, @ptr changes: [u8], changes_count: i32, @ptr mut events: [u8], events_count: i32, flags: u32, timeout: u64) -> i32 fails { std.os.Errno } = "kevent64"
+    fn kevent_within(queue: i32, @ptr changes: [u8], changes_count: i32, @ptr mut events: [u8], events_count: i32, flags: u32, @ptr timeout: [u64]) -> i32 fails { std.os.Errno } = "kevent64"
+
+    fn mmap(at: u64, size: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn munmap(at: u64, size: u64) -> i32 = "munmap"
+    fn copy_out(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], size: u64) -> u64 = "memcpy"
+    fn pread(fd: i32, to: u64, size: u64, offset: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn preadv(fd: i32, @ptr vectors: [u8], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "preadv"
+    fn pwrite(fd: i32, from: u64, size: u64, offset: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    fn pwritev(fd: i32, @ptr vectors: [u8], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "pwritev"
+    fn read(fd: i32, to: u64, size: u64) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, from: u64, size: u64) -> i64 fails { std.os.Errno } = "write"
+    fn write_bytes(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn writev(fd: i32, @ptr vectors: [u8], count: i32) -> i64 fails { std.os.Errno } = "writev"
+    fn read_bytes(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn readv(fd: i32, @ptr vectors: [u8], count: i32) -> i64 fails { std.os.Errno } = "readv"
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(fd: i32, address: std.os.SockAddrIn, size: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn bind(fd: i32, address: std.os.SockAddrIn, size: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn getsockname(fd: i32, mut address: std.os.SockAddrIn, mut size: u32) -> i32 fails { std.os.Errno } = "getsockname"
+    fn getpeername(fd: i32, mut address: std.os.SockAddrIn, mut size: u32) -> i32 fails { std.os.Errno } = "getpeername"
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: i32, mut size: u32) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn set_linger(fd: i32, level: i32, name: i32, mut value: u64, size: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn recvfrom(fd: i32, mut to: [u8], flags: i32, mut address: std.os.SockAddrIn, mut size: u32) -> i64 fails { std.os.Errno } = "recvfrom"
+    fn sendto(fd: i32, from: [u8], flags: i32, address: std.os.SockAddrIn, size: u32) -> i64 fails { std.os.Errno } = "sendto"
+    fn setrlimit(which: i32, limit: FileLimit) -> i32 = "setrlimit"
+    fn accept(fd: i32, address: Option<std.ffi.Ptr<u8>>, size: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "accept"
+    fn ioctl(fd: i32, request: u64) -> i32 fails { std.os.Errno } = "ioctl"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn close(fd: i32) -> i32 = "close"
+    fn setsockopt(fd: i32, level: i32, name: i32, mut value: i32, size: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn socketpair(family: i32, kind: i32, protocol: i32, mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "socketpair"
+    fn pipe(mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe"
+    fn fstat(fd: i32, @ptr mut to: [u8]) -> i32 fails { std.os.Errno } = "fstat"
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn shm_open(@ptr name: [u8], flags: i32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, mode: u64) -> i32 fails { std.os.Errno } = "shm_open"
+    fn shm_unlink(@ptr name: [u8]) -> i32 = "shm_unlink"
+    fn sendmsg(fd: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn poll(@ptr mut files: [u8], count: u32, milliseconds: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn random(mut to: [u8]) = "arc4random_buf"
+    /// macOS looks for the last argument on the stack, which is where it ends up after eight others.
+    fn set_flags(fd: i32, command: i32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, flags: u64) -> i32 fails { std.os.Errno } = "fcntl"
+    fn change_file(fd: i32, command: i32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, @ptr how: [u8]) -> i32 fails { std.os.Errno } = "fcntl"
+    fn signal(signal: i32, handler: u64) -> u64 = "signal"
+    /// Where the address of the environment is.
+    fn environment() -> u64 = "_NSGetEnviron"
+    /// The addresses of the path, and of two lists of texts that each end with a 0.
+    fn spawn(mut pid: i32, path: u64, mut actions: u64, mut attributes: u64, arguments: u64, environment: u64) -> i32 = "posix_spawn"
+    fn attributes_init(mut attributes: u64) -> i32 = "posix_spawnattr_init"
+    fn attributes_destroy(mut attributes: u64) -> i32 = "posix_spawnattr_destroy"
+    fn attributes_flags(mut attributes: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn attributes_reset_signals(mut attributes: u64, mut signals: u32) -> i32 = "posix_spawnattr_setsigdefault"
+    fn actions_init(mut actions: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn actions_destroy(mut actions: u64) -> i32 = "posix_spawn_file_actions_destroy"
+    fn actions_copy(mut actions: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn actions_open(mut actions: u64, as_fd: i32, @ptr path: [u8], flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
+    fn actions_keep(mut actions: u64, fd: i32) -> i32 = "posix_spawn_file_actions_addinherit_np"
+    fn load_u16(at: u64, order: i32) -> u16 = "__atomic_load_2"
+    fn load_u32(at: u64, order: i32) -> u32 = "__atomic_load_4"
+    fn load_u64(at: u64, order: i32) -> u64 = "__atomic_load_8"
+    /// Stores `value` if `expected` is there, and otherwise puts what's there in `expected`.
+    fn swap_u32(at: u64, mut expected: u32, value: u32, order: i32, order_if_not: i32) -> bool = "__atomic_compare_exchange_4"
+    fn store_u8(at: u64, value: u8, order: i32) = "__atomic_store_1"
+    fn store_u16(at: u64, value: u16, order: i32) = "__atomic_store_2"
+    fn store_u32(at: u64, value: u32, order: i32) = "__atomic_store_4"
+    fn store_u64(at: u64, value: u64, order: i32) = "__atomic_store_8"
+}
