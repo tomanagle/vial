@@ -2,7 +2,11 @@
 
 Vial will run Linux containers on a Mac, as an open source replacement for OrbStack and Docker Desktop. It's written in [Blood](https://github.com/anomalyco/blood).
 
-**Vial isn't ready for real projects yet.** The standard `docker` command can pull and push images and run containers with it: `run`, `ps`, `logs`, `exec`, `cp`, `stats` and `commit` work, among others, and so do `docker build` and Docker Compose. Containers reach the internet, your Mac and each other, publish ports, and use volumes and folders of your Mac. Images for Intel CPUs run too, but use ones for ARM where you can: they're about twice as fast. Vial says so when you ask for something it can't do. The [plan](docs/plan.md) lists what's next.
+**Vial isn't ready for real projects yet.** The [plan](docs/plan.md) lists what's left to check.
+
+Use the standard `docker` command to build, pull and push images and run containers. Vial supports `docker build`, Docker Compose and commands such as `ps`, `logs`, `exec`, `cp`, `stats` and `commit`. It runs both ARM and Intel images.
+
+Containers can reach the internet, your Mac and each other, publish ports, and use volumes and folders on your Mac. Vial tells you when you ask for something it can't do.
 
 ## Build it
 
@@ -82,7 +86,7 @@ docker run --gpus all …            # or: --device /dev/dri
 
 In Compose, it's `gpus: all`. Linux machines always have it. The image needs Mesa's Vulkan driver: `mesa-vulkan-drivers` in Debian 13, Ubuntu and Fedora, or `mesa-vulkan-virtio` and `vulkan-loader` in Alpine 3.24. llama.cpp with Vulkan is one program that works.
 
-CUDA and PyTorch can't use it, and OpenGL runs on the CPU. Programs made for Metal are faster directly on your Mac: on an M5 Pro, llama.cpp read prompts three times as fast there. The [plan](docs/plan.md#gpu-access) has the numbers.
+CUDA and PyTorch can't use it, and OpenGL runs on the CPU.
 
 ### Let projects sleep
 
@@ -94,7 +98,7 @@ services:
     labels: { vial.sleep: 15m }
 ```
 
-All of its containers then stop where they are, and go on when someone opens one of its ports, another project needs it, or you use `docker exec`. That takes a few milliseconds. Jobs that run at certain times don't wake it, so leave the label out for projects that have some. `docker ps` shows its containers as running, and `vial status` says what's asleep. `vial sleep NAME` and `vial wake NAME` do it at once, for a project or for a container that isn't part of one.
+All of its containers then stop where they are, and go on when someone opens one of its ports, another project needs it, or you use `docker exec`. Jobs that run at certain times don't wake it, so leave the label out for projects that have some. `docker ps` shows its containers as running, and `vial status` says what's asleep. Use `vial sleep NAME` and `vial wake NAME` for a project or a container that isn't part of one.
 
 ### Let agents use it
 
@@ -128,9 +132,9 @@ This prevents accidents, but it doesn't lock an agent in: one that can run comma
 | `bench/start.sh` | Compares starting, and memory while nothing happens, with OrbStack. It restarts OrbStack, so it refuses while containers run there |
 | `bench/docker.sh` | Compares everyday `docker` commands with OrbStack |
 | `bench/build.sh` | Compares how long `docker build` takes with OrbStack |
-| `bench/network.sh` | Compares how fast containers, the Mac and published ports reach each other with OrbStack |
-| `bench/files.sh` | Compares how fast containers use folders of the Mac with OrbStack |
-| `bench/intel.sh` | Compares how fast programs for Intel CPUs run with OrbStack. The first time, OrbStack writes about 500 MB for it |
+| `bench/network.sh` | Measures traffic between containers and your Mac, including through published ports, in Vial and OrbStack |
+| `bench/files.sh` | Times file operations in shared Mac folders in Vial and OrbStack |
+| `bench/intel.sh` | Times Intel programs in Vial and OrbStack. The first time, OrbStack writes about 500 MB for it |
 | `make boot-test` | Boots that kernel in QEMU with Vial's first process |
 
 ## Licence
