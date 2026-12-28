@@ -1,0 +1,128 @@
+namespace domains
+
+/// What we need of macOS that Blood's library doesn't have.
+shareable extern service Mac {
+    fn connect(mut connection: u64) -> i32 = "DNSServiceCreateConnection"
+    fn descriptor(connection: u64) -> i32 = "DNSServiceRefSockFD"
+    fn process(connection: u64) -> i32 = "DNSServiceProcessResult"
+    fn register(
+        connection: u64
+        mut record: u64
+        flags: u32
+        interface: u32
+        @ptr name: [u8]
+        kind: u16
+        class: u16
+        size: u16
+        @ptr data: [u8]
+        ttl: u32
+        done: std.ffi.CFn<u64>
+        context: u64
+    ) -> i32 = "DNSServiceRegisterRecord"
+    fn unregister(connection: u64, record: u64, flags: u32) -> i32 = "DNSServiceRemoveRecord"
+    fn forget(connection: u64) = "DNSServiceRefDeallocate"
+
+    fn peer(fd: i32, @ptr mut at: [u8], mut size: u32) -> i32 = "getpeername"
+    fn here(fd: i32, @ptr mut at: [u8], mut size: u32) -> i32 = "getsockname"
+    fn set_option(fd: i32, level: i32, name: i32, @ptr value: [u8], size: u32) -> i32 = "setsockopt"
+    fn signal(number: i32, how: u64) -> u64 = "signal"
+}
+
+shareable extern service Callback { @c_symbol("vial_name_registered") fn name_registered() -> std.ffi.CFn<u64>; }
+
+/// macOS wants to tell someone how it went. There's nothing to do about a name that it doesn't take.
+@c_fn("vial_name_registered")
+priv fn name_registered(_connection: u64, _record: u64, _flags: u32, _error: i32, _context: u64) {}
+
+/// One end's address of a connection, without its port.
+@derive(Copy, Eq)
+struct Address { six: bool, hi: u64, lo: u64 }
+
+fn Address.v4(ip: u32) -> Address { Address { six: false, hi: 0, lo: ip.to_u64() } }
+
+fn Address.is_loopback(a: Address) -> bool { if a.six { a.hi == 0 && a.lo == 1 } else { a.lo >> 24 == 127 } }
+
+/// Reads a `sockaddr`.
+fn read_address(at: [u8]) -> Option<Address> {
+    let (v4, v6): (u8, u8) = (2, 30)
+    if at[1] == v4 { return .Some(Address.v4(std.bytes.load_u32_be(at, 4))) }
+    if at[1] != v6 { return .None }
+    let (hi, lo) = (std.bytes.load_u64_be(at, 8), std.bytes.load_u64_be(at, 16))
+    // An IPv4 address in the clothes of IPv6.
+    .Some(if hi == 0 && lo >> 32 == 0xffff { Address.v4((lo & 0xffffffff).to_u32()) } else { Address { six: true, hi, lo } })
+}
+
+fn address_of(fd: i32, theirs: bool) -> Option<Address> needs { Mac } {
+    let at: [u8; 128] = [0; 128]
+    let size: u32 = 128
+    let got = if theirs { Mac.peer(fd, mut at, mut size) } else { Mac.here(fd, mut at, mut size) }
+    if got != 0 { return .None }
+    read_address(at)
+}
+
+/// Small answers shouldn't wait for more to go with them.
+fn send_at_once(fd: i32) needs { Mac } {
+    let (tcp, no_delay): (i32, i32) = (6, 1)
+    let _ = Mac.set_option(fd, tcp, no_delay, b"\x01\0\0\0", 4)
+}
+
+/// macOS only gives a connection within the Mac 8 KB, and two programs that wait for each other all the time are slow.
+fn widen(fd: i32) needs { Mac } {
+    let socket: i32 = 0xffff
+    for buffer in [0x1001i32, 0x1002] { let _ = Mac.set_option(fd, socket, buffer, b"\0\0\x04\0", 4) }
+}
+
+/// Has closing a socket break the connection off, so that the other side notices.
+fn break_off(fd: i32) needs { Mac } {
+    let (socket, linger): (i32, i32) = (0xffff, 0x80)
+    let _ = Mac.set_option(fd, socket, linger, b"\x01\0\0\0\0\0\0\0", 8)
+}
+
+/// The names that lead here, which only this Mac knows.
+struct Registry {
+    /// 0 if there's none.
+    connection: u64
+    /// Each name, and its records for IPv4 and IPv6. Without the second, programs that ask for both would wait 5 seconds.
+    records: Map<str, (u64, u64)>
+}
+
+const REGISTERED: u32 = 0x20
+const THIS_MAC_ONLY: u32 = 0xffffffff
+const TTL: u32 = 10
+
+fn Registry.new() -> Registry { Registry { connection: 0, records: Map.new() } }
+
+/// Returns whether macOS answers.
+fn Registry.open(mut r: Registry) -> bool needs { Mac } {
+    if r.connection == 0 && Mac.connect(mut r.connection) != 0 { r.connection = 0 }
+    r.connection != 0
+}
+
+fn Registry.close(mut r: Registry) needs { Mac } {
+    if r.connection != 0 { Mac.forget(r.connection) }
+    r = Registry.new()
+}
+
+/// Has exactly these names lead here.
+fn Registry.update(mut r: Registry, names: Map<str, bool>) needs { Mac, Callback } {
+    for (name, (v4, v6)) in r.records.entries() {
+        if names.contains(name) { continue }
+        for record in [v4, v6] { if record != 0 { let _ = Mac.unregister(r.connection, record, 0) } }
+        let _ = r.records.remove(name)
+    }
+    for name in names.keys() {
+        if r.records.contains(name) { continue }
+        let full = std.bytes.Bytes.new()
+        full.push_str(name)
+        full.push_bytes(b".\0")
+        let (a, aaaa): (u16, u16) = (1, 28)
+        r.records.insert(name.clone(), (r.add(full, a, b"\x7f\0\0\x01"), r.add(full, aaaa, b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01")))
+    }
+}
+
+priv fn Registry.add(r: Registry, name: std.bytes.Bytes, kind: u16, data: [u8]) -> u64 needs { Mac, Callback } {
+    let record: u64 = 0
+    let internet: u16 = 1
+    let code = Mac.register(r.connection, mut record, REGISTERED, THIS_MAC_ONLY, name.view_of(), kind, internet, data.len.to_u16(), data, TTL, Callback.name_registered(), 0)
+    if code == 0 { record } else { 0 }
+}

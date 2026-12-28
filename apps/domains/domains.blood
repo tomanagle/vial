@@ -1,0 +1,39 @@
+/// Local domains: `web.vial.local` in a browser leads to the container `web`, also with HTTPS.
+///
+/// This program runs on the Mac, for as long as the engine is connected to its standard input and output. The engine
+/// says which names there are and where each container is. See `server.blood` for how they talk.
+///
+/// It has the keys for certificates, which never go into the VM. The first certificate is made when someone asks for one,
+/// and nobody trusts it until `vial trust`.
+namespace domains
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Mac, Callback } {
+        match (try start()) {
+            .Ok(_) => 0
+            .Err(e) => {
+                std.sys.Stdio.eprintln("domains: ${e.what}")
+                1
+            }
+        }
+    }
+}
+
+priv fn start() needs { std.sys.Host, Mac, Callback } fails { Broken } {
+    // Whoever hangs up while we write to them would end us otherwise.
+    let (pipe, ignore): (i32, u64) = (13, 1)
+    let _ = Mac.signal(pipe, ignore)
+    let home = std.sys.Env.var_non_empty("VIAL_HOME") ?? "${std.sys.home_dir() ?? fail Broken { what: "could not find the home folder" }}/.vial"
+    // `vial trust` needs the certificate before anyone asked for a page.
+    if std.os.args().len() == 2 && std.os.args()[1] == "authority" {
+        let _ = Authority.open("$home/domains", std.sys.Clock.wall().ns / SECOND.to_i64())?
+        return
+    }
+    let ports: [u16; 2] = [80, 443]
+    if std.sys.Env.var_non_empty("VIAL_DOMAINS") is .Some(text) {
+        if text == "off" { return }
+        let words = text.split(" ")
+        for n in 0..2 { ports[n] = std.num.parse_u16(words.get(n) ?? "") ?? fail Broken { what: "VIAL_DOMAINS has to be `off` or two ports, such as `80 443`" } }
+    }
+    serve("$home/domains", "$home/run/deliver.sock", ports)?
+}

@@ -1,0 +1,367 @@
+namespace domains
+
+// Each connection from this Mac goes through some of these stages. It gets one connection to a container, and both end
+// together. What a container answers is passed on without a look at it, except after a request to change protocols.
+
+/// One connection, and the one to a container that goes with it.
+linear struct Visit {
+    /// Goes up each time the entry is used again, so that late news about an old one isn't mistaken.
+    round: u64
+    stage: Stage
+    /// Where it came in.
+    secure: bool
+    /// The caller has no fast AES.
+    chacha: bool
+    /// Whether it's from this Mac. Others only get to what a container publishes.
+    near: bool
+    /// The container that publishes the port, if any.
+    published: Option<Published>
+    caller: End
+    inside: End
+    lock: Lock
+    /// What came from the caller and wasn't looked at yet, and what's still encrypted.
+    got: std.bytes.Bytes
+    sealed: std.bytes.Bytes
+    /// What's left of the request that's on its way.
+    body: http1.Body
+    /// What the caller asked for, and how we compare that. And the name that leads to, which can be shorter.
+    host: str
+    name: str
+    container: str
+    /// When we asked the engine for the first time, and when to do something if nothing happens. 0 is never.
+    since: u64
+    due: u64
+    /// Whether a request went to the container, and whether it said anything.
+    asked: bool
+    answered: bool
+    /// The caller wants to change protocols. The start of the container's answer says whether it does.
+    changing: bool
+    answer: std.bytes.Bytes
+    /// What the caller gets to read instead of an answer from a container.
+    trouble: Option<Page>
+    /// A caller with encryption knows that this is the end.
+    parted: bool
+    busy: bool
+}
+
+@derive(Copy, Eq)
+enum Stage {
+    Free
+    /// It hasn't said yet what it wants.
+    Greeting
+    /// The engine looks for the container.
+    Finding
+    /// Both sides agree on keys.
+    Shaking
+    /// Requests go to the container.
+    Passing
+    /// Everything goes both ways as it is.
+    Open
+    /// It gets the rest of what we have for it, and that's all.
+    Leaving
+}
+
+/// One of a visit's sockets.
+struct End {
+    fd: i32
+    readable: bool
+    writable: bool
+    /// Nothing more comes from here, and it knows that nothing more comes from the other side.
+    ended: bool
+    told: bool
+    /// What it had no room for yet, from `sent` on.
+    rest: std.bytes.Bytes
+    sent: u64
+}
+
+fn End.new(fd: i32) -> End { End { fd, readable: false, writable: false, ended: false, told: false, rest: std.bytes.Bytes.new(), sent: 0 } }
+fn End.waits(e: End) -> u64 { e.rest.len() - e.sent }
+
+/// The encryption of a connection.
+linear struct Lock { shaking: Option<tls.ServerHandshake>, session: Option<tls.Session> }
+
+fn Lock.none() -> Lock { Lock { shaking: .None, session: .None } }
+
+fn Lock.drop(move l: Lock) {
+    let Lock { shaking, session } = move l
+    match move shaking {
+        .Some(hs) => { let _ = tls.ServerHandshake.abort(move hs) }
+        .None => {}
+    }
+    match move session {
+        .Some(s) => s.abort()
+        .None => {}
+    }
+}
+
+/// Puts a session back that was taken out to be used.
+fn Lock.keep(mut l: Lock, move s: tls.Session) {
+    match move std.mem.replace(mut l.session, .Some(move s)) {
+        .Some(old) => old.abort()
+        .None => {}
+    }
+}
+
+const NO_FILE: i32 = -1
+/// How much to read at once, and to hold for someone who's slow.
+const CHUNK: u64 = 131072
+const HOLD: u64 = 262144
+/// The most that the start of a request may take. Web servers have limits from 8 KB on.
+const HEAD_MAX: u64 = 262144
+/// How often to go on with one visit before looking at the others.
+const ROUNDS: u64 = 16
+
+const SECOND: u64 = 1000000000
+/// How long someone may take to say what they want. Browsers open connections before they need them.
+const PATIENCE: u64 = 120 * SECOND
+/// How long to wait for that where a container publishes the port. It may be one that speaks first.
+const SILENCE: u64 = SECOND / 10
+/// How long to wait for a program in a container to listen, and how often to look.
+const STARTING: u64 = 3 * SECOND
+const AGAIN: u64 = SECOND / 20
+/// How long the last bytes may take to someone who doesn't close the connection.
+const GOODBYE: u64 = 2 * SECOND
+
+fn Visit.new(round: u64, fd: i32, secure: bool, near: bool, move published: Option<Published>) -> Visit {
+    Visit {
+        round, stage: .Greeting, secure, chacha: false, near, published, caller: End.new(fd), inside: End.new(NO_FILE), lock: Lock.none()
+        got: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), body: .Sized { left: 0 }, host: "", name: "", container: "", since: 0, due: 0
+        asked: false, answered: false, changing: false, answer: std.bytes.Bytes.new(), trouble: .None, parted: false, busy: false
+    }
+}
+
+/// Fills an entry that nobody uses.
+fn Visit.none(round: u64) -> Visit {
+    let v = Visit.new(round, NO_FILE, false, false, .None)
+    v.stage = .Free
+    v
+}
+
+fn Visit.drop(move v: Visit) {
+    let Visit { lock, .. } = move v
+    lock.drop()
+}
+
+/// How a socket call went.
+@derive(Copy, Eq)
+enum Step { Moved, Blocked, Ended, Broken }
+
+priv fn step_of(e: std.sys.IoError) -> Step {
+    match e.kind {
+        .WouldBlock => .Blocked
+        .Other(code) => if code == std.os.EINTR { .Moved } else { .Broken }
+        _ => .Broken
+    }
+}
+
+priv fn read_from(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got = try std.sys.Net.recv_upto(f, mut into, CHUNK)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => if n == 0 { .Ended } else { .Moved }
+        .Err(e) => step_of(e)
+    }
+}
+
+/// Reads what the caller sent into `got`. Returns whether there was anything.
+fn Visit.hear(mut v: Visit) -> bool needs { std.sys.Net } fails { Over } {
+    if !v.caller.readable || v.caller.ended || v.got.len() >= HEAD_MAX || v.inside.waits() >= HOLD { return false }
+    // Nobody is interested any more.
+    if v.stage == .Leaving { v.got.clear() }
+    let open = v.lock.session is .Some(_) || v.stage == .Shaking
+    let step = if open { read_from(v.caller.fd, mut v.sealed) } else { read_from(v.caller.fd, mut v.got) }
+    match step {
+        .Moved => if v.lock.session is .Some(_) { v.unseal()? }
+        .Blocked => {
+            v.caller.readable = false
+            return false
+        }
+        .Ended => { v.caller.ended = true }
+        .Broken => fail .Broken
+    }
+    true
+}
+
+/// The visit can't go on.
+@derive(Copy, Eq)
+enum Over { Done, Broken }
+
+/// Decrypts what came.
+fn Visit.unseal(mut v: Visit) fails { Over } {
+    match move std.mem.replace(mut v.lock.session, .None) {
+        .None => {}
+        .Some(session) => {
+            let s = move session
+            let ended: Result<bool, tls.Error> = try {
+                loop {
+                    match s.open(mut v.sealed, mut v.got, mut v.caller.rest)? {
+                        .NeedMore => break false
+                        .PeerClosed => break true
+                        _ => {}
+                    }
+                }
+            }
+            v.lock.keep(move s)
+            match ended {
+                .Ok(over) => if over { v.caller.ended = true }
+                .Err(_) => fail .Broken
+            }
+        }
+    }
+}
+
+/// Puts something on its way to the caller.
+fn Visit.say(mut v: Visit, text: [u8]) fails { Over } {
+    match move std.mem.replace(mut v.lock.session, .None) {
+        .None => v.caller.rest.push_bytes(text)
+        .Some(session) => {
+            let s = move session
+            let got: Result<(), tls.Error> = try {
+                let at: u64 = 0
+                while at < text.len {
+                    let end = std.num.min(at + PIECE, text.len)
+                    v.caller.rest.reserve(tls.sealed_len(end - at))
+                    s.seal(text[at..end], mut v.caller.rest)?
+                    at = end
+                }
+            }
+            v.lock.keep(move s)
+            if got is .Err(_) { fail .Broken }
+        }
+    }
+}
+
+/// The most that TLS has in one record.
+const PIECE: u64 = 16384
+
+/// Sends what waits for one end. Returns whether that got anywhere.
+fn End.flush(mut e: End) -> bool needs { std.sys.Net } fails { Over } {
+    if e.fd == NO_FILE || !e.writable || e.waits() == 0 { return false }
+    let f = std.os.from_raw(e.fd)
+    let got = try std.sys.Net.send_from(f, e.rest, e.sent)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => {
+            e.sent += n
+            if e.waits() == 0 {
+                // One that was large once doesn't have to stay so.
+                if e.rest.cap() > 2 * HOLD { e.rest = std.bytes.Bytes.new() } else { e.rest.clear() }
+                e.sent = 0
+            }
+        }
+        .Err(err) => match step_of(err) {
+            .Blocked => {
+                e.writable = false
+                return false
+            }
+            .Moved => {}
+            _ => fail .Broken
+        }
+    }
+    true
+}
+
+/// Tells one end that nothing more comes, once it has everything.
+fn End.end(mut e: End) needs { std.sys.Net } {
+    if e.told || e.fd == NO_FILE || e.waits() > 0 { return }
+    e.told = true
+    let f = std.os.from_raw(e.fd)
+    let _ = (try std.sys.Net.shutdown_write(f)).ok()
+    let _ = std.os.into_raw(move f)
+}
+
+/// Reads what the container sent. Returns whether there was anything.
+fn Visit.listen(mut v: Visit) -> bool needs { std.sys.Net } fails { Over } {
+    if v.inside.fd == NO_FILE || !v.inside.readable || v.inside.ended || v.caller.waits() >= HOLD { return false }
+    // Without encryption or a decision to make, it goes straight to where it's sent from.
+    let straight = !v.changing && v.lock.session is .None
+    let step = if straight { read_from(v.inside.fd, mut v.caller.rest) } else { read_from(v.inside.fd, mut v.answer) }
+    match step {
+        .Moved => { v.answered = true }
+        .Blocked => {
+            v.inside.readable = false
+            return false
+        }
+        .Ended => { v.inside.ended = true }
+        .Broken => fail .Broken
+    }
+    if !straight { v.decide()? }
+    true
+}
+
+/// Finds out whether the container agrees to change protocols, and passes on what it said.
+priv fn Visit.decide(mut v: Visit) fails { Over } {
+    while v.changing {
+        let size = http1.head_size(v.answer.view_of()) ?? if v.inside.ended || v.answer.len() > HEAD_MAX { v.answer.len() } else { return }
+        let status: u16 = match (try http1.Response.parse(v.answer.view_range(0, size))) {
+            .Ok(r) => r.status
+            // Whatever that is, the caller knows better.
+            .Err(_) => SWITCHING
+        }
+        // Others below 200 come before the real answer.
+        if status >= 200 || status == SWITCHING { v.changing = false }
+        if status == SWITCHING { v.stage = .Open }
+        if v.changing {
+            v.say(v.answer.view_range(0, size))?
+            v.answer.consume(size)
+        }
+    }
+    v.say(v.answer.view_of())?
+    v.answer.clear()
+}
+
+const SWITCHING: u16 = 101
+
+/// Why a request can't go to the container. `Elsewhere` is for one that's about another name.
+enum Refusal { Bad { page: Page }, Elsewhere }
+
+priv fn bad(code: u16, why: str) -> Refusal { .Bad { page: Page { code, title: "This request doesn't work", text: why.clone(), names: [] } } }
+
+/// Passes on what there is of the caller's requests. Returns whether there was anything.
+fn Visit.pass_requests(mut v: Visit) -> bool fails { Refusal } {
+    let before = v.got.len()
+    while !v.got.is_empty() && !v.changing {
+        if !v.body.is_done() {
+            let waste = std.bytes.Bytes.new()
+            let used = v.body.take(v.got.view_of(), mut waste) ?? fail bad(400, "The request's body makes no sense.")
+            if used == 0 { break }
+            v.inside.rest.push_bytes(v.got.view_range(0, used))
+            v.got.consume(used)
+            continue
+        }
+        let size = http1.head_size(v.got.view_of()) ?? {
+            if v.got.len() >= HEAD_MAX { fail bad(431, "The start of the request is too long.") }
+            break
+        }
+        let r = http1.Request.parse(v.got.view_range(0, size)) ?? fail bad(400, "That isn't HTTP.")
+        // One connection is about one name. For others, callers open their own.
+        if r.fields.count("host") > 1 { fail bad(400, "It has two hosts.") }
+        if plain_name(r.fields.get("host") ?? "") != v.name { fail .Elsewhere }
+        v.body = r.body() ?? fail bad(400, "It isn't clear where the request ends.")
+        v.changing = r.fields.get("upgrade") is .Some(_) && r.fields.lists("connection", "upgrade")
+        // Everything stays as it was sent, and what we have to add goes to the end.
+        v.inside.rest.push_bytes(v.got.view_range(0, size - 2))
+        for (name, value) in [("x-forwarded-for", "127.0.0.1"), ("x-forwarded-proto", if v.secure { "https" } else { "http" })] {
+            // Another proxy in front of us knows more.
+            if r.fields.get(name) is .None { v.inside.rest.push_str("$name: $value\r\n") }
+        }
+        v.inside.rest.push_str("\r\n")
+        v.got.consume(size)
+        v.asked = true
+    }
+    v.got.len() != before
+}
+
+/// Passes everything on as it is.
+fn Visit.pass_all(mut v: Visit) -> bool {
+    if v.got.is_empty() { return false }
+    if v.inside.waits() == 0 {
+        v.inside.rest = std.mem.replace(mut v.got, std.bytes.Bytes.new())
+        v.inside.sent = 0
+    } else {
+        v.inside.rest.push_bytes(v.got.view_of())
+        v.got.clear()
+    }
+    true
+}

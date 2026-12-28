@@ -1,0 +1,24 @@
+Package {
+    name: "domains"
+    entry: "domains.main"
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs, .Clock, .Random, .Net] }
+        Dep { name: "http1" }
+        Dep { name: "ports" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "DNSServiceCreateConnection"
+            "DNSServiceRefSockFD"
+            "DNSServiceProcessResult"
+            "DNSServiceRegisterRecord"
+            "DNSServiceRemoveRecord"
+            "DNSServiceRefDeallocate"
+            "vial_name_registered"
+            "getpeername"
+            "getsockname"
+            "setsockopt"
+            "signal"
+        ]
+    }
+}

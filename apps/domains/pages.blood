@@ -1,0 +1,21 @@
+namespace domains
+
+/// What someone gets to see when there's no container to answer.
+struct Page { code: u16, title: str, text: str, names: Vec<str> }
+
+/// The whole answer. The connection ends after it.
+fn Page.show(p: Page) -> std.bytes.Bytes {
+    let body = "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"color-scheme\" content=\"light dark\"><title>${escape(p.title)}</title>\n<style>body{font:16px/1.5 system-ui;max-width:40em;margin:15vh auto;padding:0 1em}h1{font-size:1.4em}li{margin:.3em 0}</style>\n<h1>${escape(p.title)}</h1>\n"
+    if !p.text.is_empty() { body.push("<p>${escape(p.text)}</p>\n") }
+    if !p.names.is_empty() {
+        body.push("<ul>\n")
+        for n in p.names { body.push("<li><a href=\"//${escape(n)}/\">${escape(n)}</a></li>\n") }
+        body.push("</ul>\n")
+    }
+    let out = std.bytes.Bytes.new()
+    http1.push_response(mut out, p.code, [("content-type", "text/html; charset=utf-8"), ("content-length", "${body.len()}"), ("cache-control", "no-store"), ("connection", "close")])
+    out.push_str(body)
+    out
+}
+
+fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }

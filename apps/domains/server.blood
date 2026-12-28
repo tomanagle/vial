@@ -1,0 +1,672 @@
+namespace domains
+
+/// Everything at once, on one thread that never waits for anything but the next event.
+linear struct Server {
+    poller: std.sys.Poller
+    /// The socket that leads to the agent in the VM.
+    agent: str
+    /// Where the authority's key and certificate are.
+    folder: str
+    registry: Registry
+    names: Map<str, bool>
+    published: Vec<Published>
+    doors: Vec<Door>
+    /// What we last told the engine about them.
+    told: str
+    visits: Vec<Visit>
+    free: Vec<u64>
+    /// Those with more to do right now, and those with something to do at some time.
+    busy: Vec<u64>
+    timed: Vec<u64>
+    authority: Option<Authority>
+    leaf_key: [u8; 32]
+    keys: Vec<Key>
+    input: std.bytes.Bytes
+    now: u64
+}
+
+/// What it takes to speak for a name.
+linear struct Key { name: str, chacha: bool, server: tls.TlsServer }
+
+const INPUT: u64 = 1
+const REGISTRY: u64 = 2
+const DOORS: u64 = 16
+/// How often to try again to get a port that another program has.
+const RETRY: u64 = 5 * SECOND
+const KEYS_MAX: u64 = 256
+
+/// Something that we can't go on without.
+struct Broken { what: str }
+
+fn serve(folder: str, agent: str, ports: [u16; 2]) needs { std.sys.Host, Mac, Callback } fails { Broken } {
+    let poller = std.sys.Poll.open() ?? fail Broken { what: "could not wait for events" }
+    let leaf_key = random_key() ?? fail Broken { what: "macOS has no random numbers" }
+    let s = Server {
+        poller, agent: agent.clone(), folder: folder.clone(), registry: Registry.new(), names: Map.new(), published: [], doors: [], told: "", visits: Vec.new_linear<Visit>(), free: [], busy: []
+        timed: [], authority: .None, leaf_key, keys: Vec.new_linear<Key>(), input: std.bytes.Bytes.new(), now: std.sys.Clock.now()
+    }
+    for secure in [false, true] {
+        let port = ports[if secure { 1 } else { 0 }]
+        s.doors.push(Door { port, secure, fd: NO_FILE, taken: false, retry: 0 })
+    }
+    let ended = try s.run()
+    s.close()
+    ended?
+}
+
+fn random_key() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let key: [u8; 32] = [0; 32]
+    loop {
+        let some = std.sys.Random.bytes(32)?
+        for n in 0..32 { key[n] = some[n] }
+        // One in 2^32 numbers is too large.
+        if tls.p256_scalar_valid(key) { return key }
+    }
+}
+
+priv fn Server.close(move s: Server) needs { std.sys.Host, Mac } {
+    let Server { visits, keys, registry, .. } = move s
+    visits.drain_with { move v => v.drop() }
+    keys.drain_with { move k => k.drop() }
+    let known = registry
+    known.close()
+}
+
+priv fn Key.drop(move k: Key) {
+    let Key { server, .. } = move k
+    server.close()
+}
+
+priv fn Server.run(mut s: Server) needs { std.sys.Host, Mac, Callback } fails { Broken } {
+    std.sys.Poll.register(mut s.poller, 0, std.sys.Token { raw: INPUT }, .of(.Readable)) ?? fail Broken { what: "could not wait for the engine" }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut s.poller, mut events, s.time_left()) ?? fail Broken { what: "could not wait for events" }
+        s.now = std.sys.Clock.now()
+        for e in events {
+            if e.token.raw == INPUT {
+                let n = std.sys.Stdio.read_in(mut s.input) ?? fail Broken { what: "could not hear the engine" }
+                // It's over, and so are we.
+                if n == 0 { return }
+                while next_line(mut s.input) is .Some(line) { s.hear(line)? }
+            } else if e.token.raw == REGISTRY {
+                s.hear_registry()
+            } else if e.token.raw < DOORS + s.doors.len() {
+                s.open_up(e.token.raw - DOORS)
+            } else {
+                s.wake(e)
+            }
+        }
+        for key in std.mem.replace(mut s.busy, []) {
+            if s.find(key) is .Some(i) {
+                s.visits[i].busy = false
+                s.advance(i)
+            }
+        }
+        s.look_at_clock()?
+    }
+}
+
+fn next_line(mut from: std.bytes.Bytes) -> Option<str> {
+    let end = std.bytes.find_byte(from.view_of(), 0, from.len(), '\n')
+    if end == from.len() { return .None }
+    let line = std.text.from_utf8_lossy(from.view_range(0, end))
+    from.consume(end + 1)
+    .Some(line)
+}
+
+// What the engine says:
+//
+//   names NAME…                            these lead here from now on, and no others
+//   at QUESTION IP PORT                    where the container is that we asked for
+//   secure QUESTION IP PORT                the same, and the container has its own certificate
+//   later QUESTION WHY…                    it isn't ready yet
+//   none QUESTION WHY…                     there's nothing to connect to
+//   publish NUMBER ADDRESS PORT IP INSIDE  whatever comes to a port of ours and isn't for a name goes there
+//   retract NUMBER
+//
+// And what we say:
+//
+//   find QUESTION plain|secure NAME
+//   ok NUMBER                              the answer to `publish`
+//   no NUMBER REASON
+//   doors PORT=yes|no…                     whether we have our ports. Others may have them already
+
+priv fn Server.hear(mut s: Server, line: str) needs { std.sys.Host, Mac, Callback } fails { Broken } {
+    let words = line.split(" ")
+    let rest = if words.len() > 2 { line[words[0].len() + words[1].len() + 2..line.len()].clone() } else { "" }
+    let number = words.get(1) ?? ""
+    match words[0] {
+        "names" => {
+            s.names = Map.new()
+            // Whoever finds a name should also find an open door.
+            let known: Map<str, bool> = Map.new()
+            for n in 1..words.len() {
+                if words[n].is_empty() { continue }
+                for one in [words[n].clone(), plain_name(words[n])] { known.insert(one.clone(), true) }
+                s.names.insert(plain_name(words[n]), true)
+            }
+            if known.is_empty() {
+                s.register(known)
+                s.watch_doors()?
+            } else {
+                known.insert(HOME.clone(), true)
+                s.names.insert(HOME.clone(), true)
+                s.watch_doors()?
+                s.register(known)
+            }
+        }
+        "publish" => {
+            let address = std.sys.IpAddr.parse(words.get(2) ?? "") ?? fail Broken { what: "the engine publishes nonsense" }
+            let port = std.num.parse_u16(words.get(3) ?? "") ?? 0
+            s.published.push(Published { number: number.clone(), port, address, target: "${words.get(4) ?? ""} ${words.get(5) ?? ""}" })
+            s.watch_doors()?
+            if s.doors.any({ d => d.port == port && d.fd != NO_FILE }) { tell("ok $number")? } else {
+                s.published.retain({ p => p.number != number })
+                s.watch_doors()?
+                tell("no $number in-use")?
+            }
+        }
+        "retract" => {
+            s.published.retain({ p => p.number != number })
+            s.watch_doors()?
+        }
+        _ => {
+            let i = s.find(std.num.parse_u64(number) ?? return) ?? return
+            if s.visits[i].stage != .Finding { return }
+            match words[0] {
+                "at" => s.found(i, rest)
+                "secure" => s.go_to(i, rest)
+                "later" => {
+                    if s.now - s.visits[i].since < STARTING { s.set_due(i, s.now + AGAIN) } else { s.show(i, Page { code: 502, title: "Nothing answers here yet", text: rest, names: [] }) }
+                }
+                _ => s.show(i, Page { code: 502, title: "Nothing answers here", text: rest, names: [] })
+            }
+            s.advance(i)
+        }
+    }
+}
+
+/// Where a list of all names is.
+const HOME: str = "vial.local"
+
+priv fn tell(line: str) needs { std.sys.Stdio } fails { Broken } {
+    std.sys.Stdio.write_out("$line\n") ?? fail Broken { what: "could not tell the engine something" }
+}
+
+// Names
+
+/// Has macOS know these names.
+priv fn Server.register(mut s: Server, names: Map<str, bool>) needs { std.sys.Host, Mac, Callback } {
+    if s.registry.connection == 0 {
+        if names.is_empty() || !s.registry.open() { return }
+        let _ = (try std.sys.Poll.register(mut s.poller, Mac.descriptor(s.registry.connection), std.sys.Token { raw: REGISTRY }, .of(.Readable))).ok()
+    }
+    s.registry.update(names)
+}
+
+/// macOS says how it went with a name, which doesn't matter, or its service has restarted.
+priv fn Server.hear_registry(mut s: Server) needs { std.sys.Host, Mac, Callback } {
+    if s.registry.connection != 0 && Mac.process(s.registry.connection) != 0 {
+        let names: Map<str, bool> = Map.new()
+        for name in s.registry.records.keys() { names.insert(name.clone(), true) }
+        s.registry.close()
+        s.register(names)
+    }
+}
+
+// Ports
+
+/// Has our ports for as long as there's something behind them, and tells the engine when that works or stops working.
+priv fn Server.watch_doors(mut s: Server) needs { std.sys.Host } fails { Broken } {
+    for d in 0..s.doors.len() {
+        let port = s.doors[d].port
+        let wanted = !s.names.is_empty() || s.published.any({ p => p.port == port })
+        if !wanted && s.doors[d].fd != NO_FILE {
+            std.sys.Net.close_quiet(std.os.from_raw(s.doors[d].fd))
+            s.doors[d].fd = NO_FILE
+        }
+        s.doors[d].retry = 0
+        if wanted && s.doors[d].fd == NO_FILE {
+            match (try open_door(port)) {
+                .Ok(fd) => {
+                    s.doors[d].fd = fd
+                    s.doors[d].taken = false
+                    std.sys.Poll.register(mut s.poller, fd, std.sys.Token { raw: DOORS + d }, .of(.Readable)) ?? fail Broken { what: "could not wait for connections" }
+                }
+                .Err(_) => {
+                    s.doors[d].taken = true
+                    s.doors[d].retry = s.now + RETRY
+                }
+            }
+        }
+    }
+    let state = "doors"
+    for d in s.doors { state.push(" ${d.port}=${if d.taken { "no" } else { "yes" }}") }
+    if state != s.told {
+        tell(state)?
+        s.told = state
+    }
+}
+
+/// macOS only lets us have a low port on all addresses. This one is for IPv4, too.
+priv fn open_door(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, port), std.sys.ListenOptions { backlog: 1024 })?
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    std.os.into_raw(move fd)
+}
+
+/// Lets everyone in who waits at a door, if they may.
+priv fn Server.open_up(mut s: Server, d: u64) needs { std.sys.Host, Mac } {
+    let door = s.doors[d].clone()
+    while door.fd != NO_FILE {
+        let l = std.os.from_raw(door.fd)
+        let got = try std.sys.Net.accept_nonblocking(l)
+        let _ = std.os.into_raw(move l)
+        let fd = match move got {
+            .Ok(caller) => std.os.into_raw(move caller)
+            .Err(_) => return
+        }
+        let near = address_of(fd, true) is .Some(a) && a.is_loopback()
+        let published = s.publisher(door.port, fd, near)
+        if !near && published is .None {
+            break_off(fd)
+            std.sys.Net.close_quiet(std.os.from_raw(fd))
+            continue
+        }
+        send_at_once(fd)
+        // Only this Mac knows our names, so nobody else can mean one.
+        let named = near && !s.names.is_empty()
+        let i = s.add(fd, door.secure, near, published.clone())
+        if named { s.set_due(i, s.now + if published is .Some(_) { SILENCE } else { PATIENCE }) } else if published is .Some(p) { s.go_to(i, p.target.clone()) }
+        s.advance(i)
+    }
+}
+
+/// The container that wants what came to a port and isn't for a name.
+priv fn Server.publisher(s: Server, port: u16, fd: i32, near: bool) -> Option<Published> needs { Mac } {
+    let here = address_of(fd, false) ?? return .None
+    for p in s.published {
+        let (at, any) = match p.address {
+            .V4(ip) => (Address.v4(ip.bits()), ip.bits() == 0)
+            .V6(ip) => (Address { six: true, hi: ip.hi, lo: ip.lo }, ip.hi == 0 && ip.lo == 0)
+        }
+        let fits = if any { at.six == here.six } else if at.is_loopback() { near && at.six == here.six } else { at == here }
+        if p.port == port && fits { return .Some(p.clone()) }
+    }
+    .None
+}
+
+// Visits
+
+priv fn Server.add(mut s: Server, fd: i32, secure: bool, near: bool, move published: Option<Published>) -> u64 needs { std.sys.Host } {
+    let i = (try s.free.pop()).ok() ?? s.visits.len()
+    let round = if i < s.visits.len() { (s.visits[i].round & 0x7fffffff) + 1 } else { 1 }
+    let new = Visit.new(round, fd, secure, near, move published)
+    if i < s.visits.len() { std.mem.replace(mut s.visits[i], move new).drop() } else { s.visits.push_linear(move new) }
+    s.watch(fd, key_of(round, i, false))
+    i
+}
+
+priv fn key_of(round: u64, i: u64, inside: bool) -> u64 { round << 32 | i << 1 | if inside { 1 } else { 0 } }
+
+priv fn Server.find(s: Server, key: u64) -> Option<u64> {
+    let i = (key & 0xffffffff) >> 1
+    if i < s.visits.len() && s.visits[i].round == key >> 32 && s.visits[i].stage != .Free { .Some(i) } else { .None }
+}
+
+/// Hearing about each change once is enough, because we remember it.
+priv fn Server.watch(mut s: Server, fd: i32, key: u64) needs { std.sys.Host } {
+    let _ = (try std.sys.Poll.register(mut s.poller, fd, std.sys.Token { raw: key }, std.sys.Interest.of(.Readable).with(.Writable).with(.Edge))).ok()
+}
+
+priv fn Server.wake(mut s: Server, e: std.sys.PollEvent) needs { std.sys.Host, Mac } {
+    let i = s.find(e.token.raw) ?? return
+    let over = e.hangup || e.error
+    if e.token.raw & 1 == 1 {
+        if e.readable || over { s.visits[i].inside.readable = true }
+        if e.writable || over { s.visits[i].inside.writable = true }
+    } else {
+        if e.readable || over { s.visits[i].caller.readable = true }
+        if e.writable || over { s.visits[i].caller.writable = true }
+    }
+    s.advance(i)
+}
+
+priv fn Server.set_due(mut s: Server, i: u64, at: u64) {
+    if s.visits[i].due == 0 { s.timed.push(key_of(s.visits[i].round, i, false)) }
+    s.visits[i].due = at
+}
+
+/// How long until something has to happen by itself.
+priv fn Server.time_left(s: Server) -> Option<u64> {
+    if !s.busy.is_empty() { return .Some(0) }
+    let first = std.u64.MAX
+    for key in s.timed { if s.find(key) is .Some(i) && s.visits[i].due != 0 { first = std.num.min(first, s.visits[i].due) } }
+    for d in s.doors { if d.retry != 0 { first = std.num.min(first, d.retry) } }
+    if first == std.u64.MAX { .None } else { .Some(if first > s.now { first - s.now } else { 0 }) }
+}
+
+priv fn Server.look_at_clock(mut s: Server) needs { std.sys.Host, Mac } fails { Broken } {
+    if s.doors.any({ d => d.retry != 0 && d.retry <= s.now }) { s.watch_doors()? }
+    for key in std.mem.replace(mut s.timed, []) {
+        let i = s.find(key) ?? continue
+        if s.visits[i].due == 0 { continue }
+        if s.visits[i].due > s.now {
+            s.timed.push(key)
+            continue
+        }
+        s.visits[i].due = 0
+        match s.visits[i].stage {
+            .Greeting => match s.visits[i].published {
+                .Some(p) => {
+                    s.go_to(i, p.target.clone())
+                    s.advance(i)
+                }
+                .None => s.end(i, false)
+            }
+            .Finding => s.ask(i)?
+            _ => s.end(i, false)
+        }
+    }
+}
+
+/// Does what there is to do for a visit.
+priv fn Server.advance(mut s: Server, i: u64) needs { std.sys.Host, Mac } {
+    for _ in 0..ROUNDS {
+        let got = try s.go_on(i)
+        match got {
+            .Ok(true) => {}
+            .Ok(false) => {
+                if s.settle(i) { s.end(i, false) }
+                return
+            }
+            .Err(e) => {
+                s.end(i, e == .Broken)
+                return
+            }
+        }
+    }
+    if !s.visits[i].busy {
+        s.visits[i].busy = true
+        s.busy.push(key_of(s.visits[i].round, i, false))
+    }
+}
+
+/// One step each way. Returns whether that got anywhere.
+priv fn Server.go_on(mut s: Server, i: u64) -> bool needs { std.sys.Host, Mac } fails { Over } {
+    let moved = s.visits[i].caller.flush()?
+    moved = s.visits[i].inside.flush()? || moved
+    moved = s.visits[i].hear()? || moved
+    moved = match s.visits[i].stage {
+        .Greeting => s.greet(i)?
+        .Shaking => s.shake(i)?
+        .Passing => s.pass(i)
+        .Open => s.visits[i].pass_all()
+        _ => false
+    } || moved
+    s.visits[i].listen()? || moved
+}
+
+/// Finds out what a new caller wants.
+priv fn Server.greet(mut s: Server, i: u64) -> bool needs { std.sys.Host, Mac } fails { Over } {
+    if s.visits[i].got.is_empty() { return false }
+    let host: Option<str> = if s.visits[i].secure {
+        match read_hello(s.visits[i].got.view_of()) {
+            .More => return false
+            .Whole { name, chacha } => {
+                s.visits[i].chacha = chacha
+                name
+            }
+            .NotTls => .None
+        }
+    } else {
+        match http1.head_size(s.visits[i].got.view_of()) {
+            .Some(size) => match (try http1.Request.parse(s.visits[i].got.view_range(0, size))) {
+                .Ok(r) => .Some(r.fields.get("host") ?? "")
+                .Err(_) => .None
+            }
+            .None => if looks_like_http(s.visits[i].got) { return false } else { .None }
+        }
+    }
+    s.visits[i].due = 0
+    let asked_for = host ?? ""
+    let name = find_name(s.names, asked_for)
+    if name is .Some(n) && (n != HOME || plain_name(asked_for) == HOME || s.visits[i].published is .None) {
+        s.visits[i].name = plain_name(asked_for)
+        s.visits[i].container = n.clone()
+        s.visits[i].host = asked_for.clone()
+        s.visits[i].since = s.now
+        if n == HOME {
+            let known = s.names.keys()
+            known.retain({ k => k != HOME })
+            std.slice.sort(mut known)
+            let found = plain_name(asked_for) == HOME
+            s.show(i, Page { code: if found { 200 } else { 404 }, title: if found { "Containers" } else { "There's no $asked_for" }, text: "", names: known })
+        } else {
+            s.visits[i].stage = .Finding
+            s.ask(i) ?? fail .Broken
+        }
+        return true
+    }
+    if s.visits[i].published is .Some(p) {
+        s.go_to(i, p.target.clone())
+        return true
+    }
+    // There's no certificate for a name that isn't ours.
+    if s.visits[i].secure { fail .Broken }
+    s.show(i, if host is .Some(_) { Page { code: 404, title: "No container has this name", text: "", names: [] } } else { Page { code: 400, title: "That isn't HTTP", text: "", names: [] } })
+    true
+}
+
+/// Whether the start of a request may still be coming. They all begin with a word in capitals.
+fn looks_like_http(got: std.bytes.Bytes) -> bool {
+    if got.len() >= HEAD_MAX { return false }
+    for n in 0..std.num.min(got.len(), 24) {
+        let b = got.byte(n)
+        if b == ' ' { return n > 0 }
+        if !(b >= 'A' && b <= 'Z' || b == '-') { return false }
+    }
+    got.len() < 24
+}
+
+/// Asks the engine where the container is.
+priv fn Server.ask(mut s: Server, i: u64) needs { std.sys.Stdio } fails { Broken } {
+    tell("find ${key_of(s.visits[i].round, i, false)} ${if s.visits[i].secure { "secure" } else { "plain" }} ${s.visits[i].container}")?
+}
+
+/// The engine knows where the container is.
+priv fn Server.found(mut s: Server, i: u64, target: str) needs { std.sys.Host, Mac } {
+    s.connect(i, target)
+    s.start(i)
+}
+
+/// Starts to talk to the caller, with keys first if it wants that.
+priv fn Server.start(mut s: Server, i: u64) needs { std.sys.Host } {
+    if !s.visits[i].secure || s.visits[i].lock.session is .Some(_) {
+        s.visits[i].stage = .Passing
+        return
+    }
+    if (try s.prepare(i)) is .Err(_) { s.visits[i].stage = .Leaving } else { s.visits[i].stage = .Shaking }
+    s.visits[i].sealed = std.mem.replace(mut s.visits[i].got, std.bytes.Bytes.new())
+    s.set_due(i, s.now + PATIENCE)
+}
+
+/// Passes everything on to somewhere as it is.
+priv fn Server.go_to(mut s: Server, i: u64, target: str) needs { std.sys.Host, Mac } {
+    s.visits[i].due = 0
+    s.connect(i, target)
+    s.visits[i].stage = .Open
+}
+
+/// Connects to a program in a container. The agent reads a line that says which.
+priv fn Server.connect(mut s: Server, i: u64, target: str) needs { std.sys.Host, Mac } {
+    let got = try std.sys.Unix.connect(s.agent)
+    match move got {
+        .Ok(new) => {
+            let _ = (try std.sys.Net.set_nonblocking(new, true)).ok()
+            let fd = std.os.into_raw(move new)
+            widen(fd)
+            s.visits[i].inside = End.new(fd)
+            s.visits[i].inside.rest.push_str("tcp $target\n")
+            s.watch(fd, key_of(s.visits[i].round, i, true))
+        }
+        // It looks as if the container had hung up, and we say so.
+        .Err(_) => { s.visits[i].inside.ended = true }
+    }
+}
+
+/// Has the caller read a page, once it can.
+priv fn Server.show(mut s: Server, i: u64, page: Page) needs { std.sys.Host } {
+    s.visits[i].trouble = .Some(page.clone())
+    s.start(i)
+}
+
+/// Gets a certificate for the name that a caller wants, and starts a handshake.
+priv fn Server.prepare(mut s: Server, i: u64) needs { std.sys.Host } fails { Broken } {
+    let name = lower(s.visits[i].host)
+    let chacha = s.visits[i].chacha
+    let at: Option<u64> = .None
+    for k in 0..s.keys.len() { if s.keys[k].name == name && s.keys[k].chacha == chacha { at = .Some(k) } }
+    let k = at ?? {
+        if s.keys.len_linear() >= KEYS_MAX { std.mem.replace(mut s.keys, Vec.new_linear<Key>()).drain_with { move k => k.drop() } }
+        let server = s.speak_for(name, chacha)?
+        s.keys.push_linear(Key { name, chacha, server: move server })
+        s.keys.len() - 1
+    }
+    let seed = random_key() ?? fail Broken { what: "macOS has no random numbers" }
+    let hs = s.keys[k].server.handshake(seed)
+    match move std.mem.replace(mut s.visits[i].lock.shaking, .Some(move hs)) {
+        .Some(old) => { let _ = tls.ServerHandshake.abort(move old) }
+        .None => {}
+    }
+}
+
+priv fn Server.speak_for(mut s: Server, name: str, chacha: bool) -> tls.TlsServer needs { std.sys.Host } fails { Broken } {
+    let now = std.sys.Clock.wall().ns / SECOND.to_i64()
+    if s.authority is .None { s.authority = .Some(Authority.open(s.folder, now)?) }
+    let a = s.authority ?? fail Broken { what: "there's no authority" }
+    a.speak_for(name, chacha, s.leaf_key, now)?
+}
+
+/// Goes on with agreeing on keys.
+priv fn Server.shake(mut s: Server, i: u64) -> bool fails { Over } {
+    let before = s.visits[i].sealed.len()
+    let hs = match move std.mem.replace(mut s.visits[i].lock.shaking, .None) {
+        .Some(hs) => move hs
+        .None => fail .Broken
+    }
+    let got = try hs.step(mut s.visits[i].sealed, mut s.visits[i].caller.rest)
+    match move got {
+        .Ok(.NeedMore { hs }) => {
+            match move std.mem.replace(mut s.visits[i].lock.shaking, .Some(move hs)) {
+                .Some(old) => { let _ = tls.ServerHandshake.abort(move old) }
+                .None => {}
+            }
+            s.visits[i].sealed.len() != before
+        }
+        .Ok(.Established { session, peer }) => {
+            s.visits[i].lock.keep(move session)
+            s.visits[i].due = 0
+            // Someone who insists on HTTP/2 gets a direct line. A server for that knows it without encryption, too.
+            s.visits[i].stage = if peer.alpn is .Some(p) && p == "h2" && s.visits[i].trouble is .None { .Open } else { .Passing }
+            s.visits[i].unseal()?
+            true
+        }
+        .Err(_) => {
+            // It gets to know what was wrong.
+            s.leave(i)
+            true
+        }
+    }
+}
+
+/// Passes requests on, or answers them ourselves.
+priv fn Server.pass(mut s: Server, i: u64) -> bool needs { std.sys.Host } {
+    if s.visits[i].trouble is .Some(page) {
+        // The page is for the first request, but nobody reads it before asking.
+        if s.visits[i].got.is_empty() { return false }
+        let _ = (try s.visits[i].say(page.show().view_of())).ok()
+        s.leave(i)
+        return true
+    }
+    let got = try s.visits[i].pass_requests()
+    match got {
+        .Ok(moved) => moved
+        .Err(refusal) => {
+            if s.visits[i].asked {
+                // It still gets the answers that it waits for, and then has to connect again.
+                s.visits[i].got.clear()
+                s.visits[i].caller.ended = true
+                return true
+            }
+            s.visits[i].trouble = .Some(match refusal {
+                .Bad { page } => page
+                .Elsewhere => Page { code: 421, title: "This connection is for another name", text: "", names: [] }
+            })
+            true
+        }
+    }
+}
+
+priv fn Server.leave(mut s: Server, i: u64) {
+    s.visits[i].stage = .Leaving
+    s.set_due(i, s.now + GOODBYE)
+}
+
+/// Passes on that one side is done. Returns whether both are.
+priv fn Server.settle(mut s: Server, i: u64) -> bool needs { std.sys.Host } {
+    let stage = s.visits[i].stage
+    if s.visits[i].caller.ended {
+        if stage is .Greeting | .Shaking { return true }
+        if stage is .Passing | .Open {
+            s.visits[i].got.clear()
+            s.visits[i].inside.end()
+        }
+    }
+    if s.visits[i].inside.ended && stage is .Passing | .Open {
+        if stage == .Passing && s.visits[i].asked && !s.visits[i].answered {
+            let page = Page { code: 502, title: "The container doesn't answer", text: "It closed the connection without an answer.", names: [] }
+            let _ = (try s.visits[i].say(page.show().view_of())).ok()
+        }
+        s.part(i)
+        if stage == .Passing && s.visits[i].caller.told { s.leave(i) }
+        // Whoever closes a connection while something still comes in breaks it off, and then the caller may lose the end.
+        return s.visits[i].caller.told && s.visits[i].caller.ended
+    }
+    if stage == .Leaving {
+        s.part(i)
+        return s.visits[i].caller.told && s.visits[i].caller.ended
+    }
+    false
+}
+
+/// Tells the caller that nothing more comes, once it has everything.
+priv fn Server.part(mut s: Server, i: u64) needs { std.sys.Host } {
+    if !s.visits[i].parted {
+        s.visits[i].parted = true
+        match move std.mem.replace(mut s.visits[i].lock.session, .None) {
+            .Some(session) => {
+                let last = move session
+                last.close_notify_in_place(mut s.visits[i].caller.rest)
+                s.visits[i].lock.keep(move last)
+            }
+            .None => {}
+        }
+        let _ = (try s.visits[i].caller.flush()).ok()
+    }
+    s.visits[i].caller.end()
+}
+
+/// Closes both connections. If one broke off, so does the other.
+priv fn Server.end(mut s: Server, i: u64, broken: bool) needs { std.sys.Host, Mac } {
+    for fd in [s.visits[i].caller.fd, s.visits[i].inside.fd] {
+        if fd == NO_FILE { continue }
+        if broken { break_off(fd) }
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+    let round = s.visits[i].round
+    std.mem.replace(mut s.visits[i], Visit.none(round)).drop()
+    s.free.push(i)
+}

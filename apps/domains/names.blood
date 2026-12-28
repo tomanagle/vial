@@ -1,0 +1,113 @@
+namespace domains
+
+/// How a name is compared: in small letters, and with `-` for `_`, which many programs don't take in a name. A dot at
+/// the end or a port changes nothing. Empty if it isn't a name at all.
+pub fn plain_name(host: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(host.len())
+    for b in std.bytes.of_str(host) {
+        if b == ':' { break }
+        let small = if b >= 'A' && b <= 'Z' { b + 32 } else if b == '_' { '-' } else { b }
+        if !(small >= 'a' && small <= 'z' || small >= '0' && small <= '9' || small == '-' || small == '.') { return "" }
+        out.push_byte(small)
+    }
+    let text = out.into_str_lossy()
+    (try text.strip_suffix(".")).ok() ?? text
+}
+
+/// Which of `names` a host means: itself, or the longest one that it's a part of, so that `api.web.vial.local`
+/// reaches `web.vial.local`.
+pub fn find_name(names: Map<str, bool>, host: str) -> Option<str> {
+    let at = plain_name(host)
+    while !at.is_empty() {
+        if names.contains(at) { return .Some(at) }
+        let dot = at.find(".") ?? break
+        at = at[dot + 1..at.len()].clone()
+    }
+    .None
+}
+
+/// What we need to know from the first message of a TLS client, once all of that is in `bytes`: the name that it asks
+/// for, and whether it wants ChaCha20 most. Those that do have no fast AES, like the `curl` that comes with macOS.
+pub enum Hello { More, Whole { name: Option<str>, chacha: bool }, NotTls }
+
+/// More than any client says before it hears from us.
+pub const HELLO_MAX: u64 = 65536
+
+pub fn read_hello(bytes: [u8]) -> Hello {
+    // It may come in several records, each with 5 bytes in front.
+    let message = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        if bytes.len > at && bytes[at] != 22 || bytes.len > at + 1 && bytes[at + 1] != 3 { return .NotTls }
+        if bytes.len < at + 5 { return if bytes.len > HELLO_MAX { .NotTls } else { .More } }
+        let size = std.bytes.load_u16_be(bytes, at + 3).to_u64()
+        let end = std.num.min(at + 5 + size, bytes.len)
+        message.push_bytes(bytes[at + 5..end])
+        if message.len() >= 1 && message.byte(0) != 1 { return .NotTls }
+        if message.len() >= 4 && message.len() >= 4 + size_of_hello(message) { break }
+        if bytes.len < at + 5 + size { return if bytes.len > HELLO_MAX { .NotTls } else { .More } }
+        at += 5 + size
+    }
+    let chacha = false
+    let name = name_in(message.view_range(4, 4 + size_of_hello(message)), mut chacha)
+    .Whole { name, chacha }
+}
+
+priv fn size_of_hello(message: std.bytes.Bytes) -> u64 { std.bytes.load_u32_be(message.view_of(), 0).to_u64() & 0xffffff }
+
+/// Goes over parts of a message that say how long they are.
+priv struct Reader { at: u64, end: u64 }
+
+priv fn Reader.skip(mut r: Reader, n: u64) -> Option<u64> {
+    if n > r.end - r.at { return .None }
+    let was = r.at
+    r.at += n
+    .Some(was)
+}
+
+/// A part with its length in `width` bytes in front.
+priv fn Reader.part(mut r: Reader, b: [u8], width: u64) -> Option<Reader> {
+    let head = r.skip(width) ?? return .None
+    let size: u64 = 0
+    for n in 0..width { size = size << 8 | b[head + n].to_u64() }
+    let at = r.skip(size) ?? return .None
+    .Some(Reader { at, end: at + size })
+}
+
+priv fn name_in(b: [u8], mut chacha: bool) -> Option<str> {
+    let r = Reader { at: 0, end: b.len }
+    // The version and 32 random bytes, then the session, the ciphers and the ways to compress.
+    let _ = r.skip(34) ?? return .None
+    let _ = r.part(b, 1) ?? return .None
+    let ciphers = r.part(b, 2) ?? return .None
+    while ciphers.end - ciphers.at >= 2 {
+        let cipher = std.bytes.load_u16_be(b, ciphers.at)
+        // The best one comes first, but maybe after some that nobody knows.
+        if cipher >= 0x1301 && cipher <= 0x1303 {
+            chacha = cipher == 0x1303
+            break
+        }
+        ciphers.at += 2
+    }
+    let _ = r.part(b, 1) ?? return .None
+    let all = r.part(b, 2) ?? return .None
+    while all.at < all.end {
+        let kind = all.skip(2) ?? return .None
+        let body = all.part(b, 2) ?? return .None
+        if std.bytes.load_u16_be(b, kind) != 0 { continue }
+        let list = body.part(b, 2) ?? return .None
+        while list.at < list.end {
+            let what = list.skip(1) ?? return .None
+            let name = list.part(b, 2) ?? return .None
+            if b[what] == 0 { return (try std.bytes.to_str(b[name.at..name.end])).ok() }
+        }
+    }
+    .None
+}
+
+/// English letters only, as in names.
+fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(text) { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.into_str_lossy()
+}

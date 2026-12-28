@@ -1,0 +1,92 @@
+namespace domains
+
+test "names are compared the way people mean them" {
+    assert plain_name("My_Web.Vial.LOCAL.") == "my-web.vial.local"
+    assert plain_name("web.vial.local:8080") == "web.vial.local"
+    assert plain_name("<script>") == "" && plain_name("[::1]:80") == "" && plain_name("") == ""
+}
+
+test "a part of a name leads to it" {
+    let names: Map<str, bool> = Map.new()
+    for n in ["web.vial.local", "web.shop.vial.local", "vial.local"] { names.insert(n.clone(), true) }
+    assert find_name(names, "api.web.shop.vial.local") is .Some(n) && n == "web.shop.vial.local"
+    assert find_name(names, "WEB.vial.local:80") is .Some(n) && n == "web.vial.local"
+    assert find_name(names, "nobody.vial.local") is .Some(n) && n == "vial.local"
+    assert find_name(names, "localhost") is .None
+    assert find_name(names, "myweb.vial.locals") is .None
+}
+
+/// A first message for `web.vial.local`, in records of `piece` bytes.
+fn hello(name: str, piece: u64, ciphers: [u8]) -> std.bytes.Bytes {
+    let server = std.bytes.Bytes.new()
+    server.push_u16_be((name.len() + 3).to_u16())
+    server.push_byte(0)
+    server.push_u16_be(name.len().to_u16())
+    server.push_str(name)
+    let more = std.bytes.Bytes.new()
+    // Something else first.
+    for (kind, body) in [(43u16, bytes_of(b"\x02\x03\x04")), (0u16, server)] {
+        more.push_u16_be(kind)
+        more.push_u16_be(body.len().to_u16())
+        more.push_bytes(body.view_of())
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_u16_be(0x0303)
+    for n in 0u8..32 { text.push_byte(n) }
+    text.push_bytes(b"\x04abcd")
+    text.push_u16_be(ciphers.len.to_u16())
+    text.push_bytes(ciphers)
+    text.push_bytes(b"\x01\x00")
+    text.push_u16_be(more.len().to_u16())
+    text.push_bytes(more.view_of())
+    let message = std.bytes.Bytes.new()
+    message.push_u32_be(1 << 24 | text.len().to_u32())
+    message.push_bytes(text.view_of())
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < message.len() {
+        let end = std.num.min(at + piece, message.len())
+        out.push_bytes(b"\x16\x03\x01")
+        out.push_u16_be((end - at).to_u16())
+        out.push_bytes(message.view_range(at, end))
+        at = end
+    }
+    out
+}
+
+fn bytes_of(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(text)
+    out
+}
+
+test "the name that a client asks for" {
+    for piece in [1u64, 2, 3, 7, 50, 1000] {
+        let all = hello("web.vial.local", piece, b"\x13\x01")
+        assert read_hello(all.view_of()) is .Whole { name: .Some(name), chacha: false } && name == "web.vial.local"
+        for n in 0..all.len() { assert read_hello(all.view_range(0, n)) is .More }
+    }
+}
+
+fn likes(ciphers: [u8]) -> bool { read_hello(hello("a.local", 1000, ciphers).view_of()) is .Whole { chacha: true, .. } }
+
+test "the cipher that a client likes most" {
+    assert likes(b"\x13\x03\x13\x02\x13\x01") && likes(b"\x2a\x2a\xc0\x2f\x13\x03\x13\x01")
+    assert !likes(b"\x13\x02\x13\x03\x13\x01") && !likes(b"\x2a\x2a\x13\x01\x13\x03") && !likes(b"\xc0\x2f") && !likes(b"")
+}
+
+test "what isn't one" {
+    assert read_hello(b"GET / HTTP/1.1\r\n") is .NotTls
+    assert read_hello(b"\x16\x03\x01\x00\x01\x02") is .NotTls
+    assert read_hello(b"S") is .NotTls
+}
+
+test "a broken first message is no trouble" {
+    let good = hello("web.vial.local", 1000, b"\x13\x01")
+    let random = std.rand.seeded(1)
+    for _ in 0..20000 {
+        let bad = bytes_of(good.view_of())
+        for _ in 0..random.below(4) + 1 { bad.set(random.below(bad.len()), random.below(256).to_u8()) }
+        let _ = read_hello(bad.view_range(0, random.below(bad.len()) + 1))
+    }
+}

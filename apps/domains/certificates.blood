@@ -1,0 +1,153 @@
+namespace domains
+
+/// Signs a certificate for each name. A Mac that trusts it takes them, and its own certificate says that it can't
+/// speak for anything outside `.local`, which nobody on the internet has. So whoever gets hold of the key can't
+/// pretend to be a bank.
+struct Authority { key: [u8; 32], certificate: Vec<u8> }
+
+const DAY: i64 = 86400
+/// macOS takes 825 days at most, and browsers less.
+const LEAF_DAYS: i64 = 397
+const AUTHORITY_DAYS: i64 = 3650
+/// The part of all names that the authority can sign for.
+const REALM: str = "local"
+
+/// Makes an authority that starts a day ago, in case a clock is a little wrong. `now` is in seconds since 1970.
+fn Authority.new(key: [u8; 32], serial: [u8], now: i64) -> Authority {
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(key, mut point)
+    let ecdsa_with_sha256 = part(0x30, [part(6, [bytes(b"\x2a\x86\x48\xce\x3d\x04\x03\x02")])])
+    let common_name = bytes(b"\x55\x04\x03")
+    let name = part(0x30, [part(0x31, [part(0x30, [part(6, [common_name]), part(12, [bytes(std.bytes.of_str(NAME))])])])])
+    let curve = part(0x30, [part(6, [bytes(b"\x2a\x86\x48\xce\x3d\x02\x01")]), part(6, [bytes(b"\x2a\x86\x48\xce\x3d\x03\x01\x07")])])
+    let id: [u8; 32] = std.crypto.sha256(point)
+    let yes = part(1, [bytes(b"\xff")])
+    // A subtree is a kind of name, and what it starts or ends with. Every IP address is excluded.
+    let names = part(0xa0, [part(0x30, [part(0x82, [bytes(std.bytes.of_str(REALM))])])])
+    let addresses = part(0xa1, [part(0x30, [part(0x87, [std.bytes.Bytes.zeroed(8)])]), part(0x30, [part(0x87, [std.bytes.Bytes.zeroed(32)])])])
+    let extensions = part(0xa3, [part(0x30, [
+        extension(b"\x55\x1d\x0e", .None, part(4, [bytes(id[0..20])]))
+        extension(b"\x55\x1d\x13", .Some(yes.clone()), part(0x30, [yes.clone(), part(2, [bytes(b"\x00")])]))
+        extension(b"\x55\x1d\x0f", .Some(yes.clone()), part(3, [bytes(b"\x02\x04")]))
+        extension(b"\x55\x1d\x1e", .Some(yes.clone()), part(0x30, [names, addresses]))
+    ])])
+    let number = bytes(serial)
+    // It has to be positive, and not start with a zero.
+    number.set(0, number.byte(0) & 0x7f | 0x40)
+    let to_sign = part(0x30, [
+        part(0xa0, [part(2, [bytes(b"\x02")])])
+        part(2, [number])
+        ecdsa_with_sha256.clone()
+        name.clone()
+        part(0x30, [time(now - DAY), time(now + AUTHORITY_DAYS * DAY)])
+        name
+        part(0x30, [curve, part(3, [bytes(b"\x00"), bytes(point)])])
+        extensions
+    ])
+    let digest: [u8; 32] = std.crypto.sha256(to_sign.view_of())
+    let signature = tls.ecdsa_p256_sign(key, digest)
+    let all = part(0x30, [to_sign, ecdsa_with_sha256, part(3, [bytes(b"\x00"), bytes(signature)])])
+    Authority { key, certificate: all.view_of().to_vec() }
+}
+
+/// Reads the authority from a folder, or puts a new one there.
+fn Authority.open(folder: str, now: i64) -> Authority needs { std.sys.Fs, std.sys.Random } fails { Broken } {
+    if read_authority(folder, now) is .Some(a) { return a }
+    let key = random_key() ?? fail Broken { what: "macOS has no random numbers" }
+    let serial = std.sys.Random.bytes(16) ?? fail Broken { what: "macOS has no random numbers" }
+    let a = Authority.new(key, serial, now)
+    let _ = (try std.sys.Fs.create_dir_mode(folder, 0o700)).ok()
+    let pem = tls.p256_pkcs8_pem(key) ?? fail Broken { what: "could not write down a key" }
+    // A key without its certificate gets replaced, so the certificate comes last.
+    for (name, text) in [("ca.key", pem), ("ca.pem", tls.cert_pem(a.certificate))] {
+        write_for_us("$folder/$name", text) ?? fail Broken { what: "could not write to $folder" }
+    }
+    a
+}
+
+/// Writes a file that only we can read, all of it or nothing.
+priv fn write_for_us(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = std.path.OsPath.from_str("$path.new")
+    let _ = (try std.sys.Fs.remove("$path.new")).ok()
+    let fd = std.sys.Fs.open_mode_os(next, .CreateNew, 0o600)?
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    wrote?
+    std.sys.Fs.rename("$path.new", path)?
+}
+
+/// `.None` if there's none, or it's about to run out.
+priv fn read_authority(folder: str, now: i64) -> Option<Authority> needs { std.sys.Fs } {
+    let pem = std.sys.Fs.read("$folder/ca.pem") ?? return .None
+    let chain = tls.cfg_chain_pem(pem) ?? return .None
+    let certificate = chain.get(0) ?? return .None
+    let known = tls.Cert.parse_anchor(certificate) ?? return .None
+    if known.not_after < now + LEAF_DAYS * DAY { return .None }
+    let secret = std.sys.Fs.read("$folder/ca.key") ?? return .None
+    let key = tls.ServerKey.from_pem(secret) ?? return .None
+    let scalar = tls.ServerKey.into_p256_secret(move key) ?? return .None
+    let out = scalar.expose()
+    scalar.wipe()
+    .Some(Authority { key: out, certificate })
+}
+
+/// What it takes to be `name` to someone who trusts us.
+fn Authority.speak_for(a: Authority, name: str, chacha: bool, key: [u8; 32], now: i64) -> tls.TlsServer needs { std.sys.Random } fails { Broken } {
+    let serial = std.sys.Random.bytes(16) ?? fail Broken { what: "macOS has no random numbers" }
+    let number: [u8; 16] = [0; 16]
+    for n in 0..16 { number[n] = serial[n] }
+    number[0] = number[0] & 0x7f | 0x40
+    let second: i64 = 1000000000
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: (now - DAY) * second }, not_after: std.time.Timestamp { ns: (now + LEAF_DAYS * DAY) * second } }
+    let nothing = Broken { what: "could not make a certificate for $name" }
+    let certificate = tls.cert_leaf_p256(name, validity, a.certificate, a.key, key, number) ?? fail nothing
+    let identity = tls.ServerIdentity { chain: [certificate], key: tls.ServerKey.p256(key) ?? fail nothing, names: [name.clone()] }
+    // We only know HTTP/1.1. Those who take nothing but HTTP/2 can still talk to the container about it.
+    let suites: Vec<tls.CipherSuite> = if chacha { [.ChaCha20Poly1305Sha256, .Aes128GcmSha256, .Aes256GcmSha384] } else { [] }
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1", "h2"], suites }) ?? fail nothing
+}
+
+/// What macOS shows for it.
+const NAME: str = "Vial local domains"
+
+priv fn extension(id: [u8], critical: Option<std.bytes.Bytes>, value: std.bytes.Bytes) -> std.bytes.Bytes {
+    let parts: Vec<std.bytes.Bytes> = [part(6, [bytes(id)])]
+    if critical is .Some(yes) { parts.push(yes.clone()) }
+    parts.push(part(4, [value.clone()]))
+    part(0x30, parts)
+}
+
+/// One element the way certificates are written: what it is, its size, and what's in it.
+fn part(tag: u8, inside: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let size: u64 = 0
+    for i in inside { size += i.len() }
+    let out = std.bytes.Bytes.with_capacity(size + 4)
+    out.push_byte(tag)
+    if size < 128 { out.push_byte(size.to_u8()) } else if size < 256 {
+        out.push_byte(0x81)
+        out.push_byte(size.to_u8())
+    } else {
+        out.push_byte(0x82)
+        out.push_u16_be(size.to_u16())
+    }
+    for i in inside { out.push_bytes(i.view_of()) }
+    out
+}
+
+fn bytes(from: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(from.len)
+    out.push_bytes(from)
+    out
+}
+
+/// Seconds since 1970 as `YYMMDDHHMMSSZ`, which is right for the years from 1950 to 2049.
+fn time(at: i64) -> std.bytes.Bytes {
+    let date = std.time.civil_from_days(at / DAY)
+    let second = at % DAY
+    let out = ""
+    for n in [(date.year % 100).to_i64(), date.month.to_i64(), date.day.to_i64(), second / 3600, second / 60 % 60, second % 60] {
+        if n < 10 { out.push("0") }
+        out.push("$n")
+    }
+    part(23, [bytes(std.bytes.of_str("${out}Z"))])
+}
