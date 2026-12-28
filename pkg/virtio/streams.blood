@@ -1,0 +1,936 @@
+namespace virtio
+
+/// Every open connection between a host socket and the guest, and the two queues that carry them.
+/// One thread owns it.
+///
+/// It never watches or closes a socket itself. The owner watches those in `added` for as long as
+/// they're open, tells `wake` each time one becomes ready, and closes the ones in `finished`.
+pub struct Streams {
+    priv guest: u64
+    priv services: Vec<Service>
+    /// Buffers the guest offers us to fill, and packets it sends.
+    priv to_guest: Queue
+    priv from_guest: Queue
+    priv all: Vec<Stream>
+    /// Where each stream is in `all`, by key.
+    priv index: std.Map<u64, u64>
+    /// The keys of streams that may have something for the guest.
+    priv busy: Vec<u64>
+    /// Packets that wait for a buffer. They go before anything else.
+    priv waiting: Vec<Note>
+    /// Sockets to watch from now on, each with the key to give to `wake`.
+    pub added: Vec<(i32, u64)>
+    /// The keys of streams that gather, and sockets to ask for less news about because of it, or for all again.
+    priv gathering: Vec<u64>
+    priv retuned: Vec<(i32, u64)>
+    /// Sockets that nothing uses any more, and whether their connection broke off.
+    pub finished: Vec<(i32, bool)>
+    /// How many of the connections the guest made lead to a program, and to somewhere else.
+    priv programs: u64
+    priv visits: u64
+    /// The connection of each address that sends datagrams to a port the guest listens on.
+    priv senders: std.Map<str, u64>
+    priv next_port: u32
+    priv chain: Chain
+    priv slots: Vec<Slot>
+    priv spans: Vec<bus.Span>
+    priv header: std.bytes.Bytes
+    priv letter: std.bytes.Bytes
+    priv bundle: Bundle
+    /// How much this turn moved, and how many turns came since the last one that moved a lot.
+    priv moved: u64
+    priv quiet: u64
+    /// When a turn last moved anything, and how many did so soon after the one before.
+    priv active: u64
+    priv steady: u64
+    /// When this turn began, and which one it is.
+    priv now: u64
+    priv turns: u64
+    /// Some stream needs the guest to hear from us now. See `report`.
+    priv pressing: bool
+}
+
+/// Packets of one stream whose data goes to its socket with one call, because each call costs time.
+/// The guest gets them back after that. Every turn starts and ends without any.
+struct Bundle {
+    key: u64
+    heads: Vec<u16>
+    spans: Vec<bus.Span>
+    len: u64
+}
+
+/// What answers when the guest connects to a port of the host.
+pub enum Service {
+    /// Each connection starts the program, and becomes its input and output.
+    Program { port: u32, words: Vec<str> }
+    /// The guest says on each connection what it wants from the Mac's network. See `Request`.
+    Network { port: u32 }
+}
+
+/// One connection.
+struct Stream {
+    key: u64
+    /// `STREAM` or `DATAGRAMS`.
+    kind: u16
+    role: Role
+    fd: i32
+    phase: Phase
+    /// The other end isn't on this Mac, or doesn't have to be. It should notice when the guest
+    /// breaks off.
+    outside: bool
+    /// The socket may have something to read, at least `due` bytes, and has been closed at the other end.
+    readable: bool
+    due: u64
+    hung_up: bool
+    /// Its key is in `busy`.
+    busy: bool
+    /// How many buffers to fill at once.
+    batch: u64
+    /// How many small pieces came right after each other without an answer from the guest, and when the last one did.
+    pieces: u32
+    heard: u64
+    /// We don't hear about small pieces, and look at `look` by ourselves.
+    gathers: bool
+    look: u64
+    /// What the guest last said it can hold and has passed on, and how much we have sent.
+    window: u32
+    consumed: u32
+    sent: u32
+    /// The host program closed its side, and the guest knows.
+    host_ended: bool
+    /// The guest said that it won't send, or won't receive.
+    guest_ended: bool
+    guest_deaf: bool
+    /// Data from the guest that the socket had no room for, from `backlog_from` on.
+    backlog: std.bytes.Bytes
+    backlog_from: u64
+    /// How much of the guest's data the socket took, and how much of that the guest knows about.
+    passed_on: u32
+    reported: u32
+    /// The last turn in which the guest got news about that, and how often in that one.
+    told: u64
+    news: u64
+    /// How much we hold for it at most, and how much its socket took since it last had no room.
+    room: u32
+    taken: u64
+    /// What the guest gets once it answers, before anything from the socket.
+    first: Vec<std.bytes.Bytes>
+    /// Where to connect to when that fails.
+    other: Option<std.sys.SocketAddr>
+    publication: Option<Publication>
+    /// Whose datagrams these are. They arrive at the socket of the stream `publisher`.
+    sender: Option<std.sys.SocketAddr>
+    publisher: u64
+}
+
+/// Who made a connection, and what for.
+@derive(Copy, Eq)
+enum Role {
+    /// Someone on the host, or beyond it.
+    Caller
+    /// The guest, for a program.
+    Program
+    /// The guest, for something on the network.
+    Visit
+}
+
+@derive(Copy, Eq)
+enum Phase {
+    /// We asked the guest to accept.
+    Calling
+    /// The guest has to say what it wants.
+    Asking
+    /// The guest waits until we have what it wants.
+    Connecting
+    /// The guest listens on a port of the Mac.
+    Listening
+    /// The guest wants to know what time it is.
+    Telling
+    /// The guest wants to know how short of memory the Mac is.
+    Weighing
+    Open
+    /// The guest is gone. What it sent still has to reach the host program.
+    Leaving
+}
+
+/// A packet for the guest, and its data.
+struct Note {
+    packet: Packet
+    text: std.bytes.Bytes
+    /// How much of the text is on its way.
+    done: u64
+}
+
+/// A buffer that the guest lets us fill: a packet's header goes to `at`, and `room` bytes behind it.
+@derive(Copy)
+struct Slot {
+    head: u16
+    at: u64
+    room: u64
+}
+
+const NO_SOCKET: i32 = -1
+
+/// How much of the guest's data we hold for each stream. One whose socket took this much without ever being full gets
+/// the wide window, so that the guest doesn't have to wait for us.
+const WINDOW: u32 = 1048576
+const WIDE_WINDOW: u32 = 2097152
+const WIDE_AFTER: u64 = 8388608
+/// Ports we call from. Low numbers are left for services on the host.
+const FIRST_PORT: u32 = 0x40000000
+/// Stop listening to the guest while this many packets wait, so it can't make us hoard them.
+const WAITING_MAX: u64 = 256
+/// Buffers to fill for one stream before looking at the others.
+const TURN_MAX: u64 = 64
+/// The most buffers to fill with one call.
+const BATCH_MAX: u64 = 16
+/// Pass a bundle on once it has this much, or before it has more runs of memory than this.
+const BUNDLE_MAX: u64 = 524288
+const BUNDLE_SPANS_MAX: u64 = 256
+/// End a turn after so much news for the guest about one stream. By then, up to three bundles were passed on, and the
+/// guest has room for one more in the wide window.
+const NEWS_MAX: u64 = 3
+/// After a turn that moved this much, take a few more, because more is likely to come soon. It costs both sides a lot
+/// when we go to sleep and the guest has to wake us.
+const LOT: u64 = 65536
+const LINGER: u64 = 16
+/// Questions and answers are too small for that. But once so many messages came within `SOON` of each other, in
+/// nanoseconds, we wait for the next one awake. That is a waste when messages are further apart, so then we don't.
+const STEADY: u64 = 4
+const SOON: u64 = 50000
+/// So many pieces of less than `LOT` within a `MOMENT` of each other are a stream of small writes. From then on, we look
+/// each time a moment is over, in nanoseconds. macOS only tells us about the end, because its sockets never hold `ENOUGH`.
+const PIECES: u32 = 16
+const MOMENT: u64 = 20000
+const ENOUGH: u64 = 1000000000
+/// How many host programs the guest can have running, and how many other connections.
+const PROGRAMS_MAX: u64 = 64
+const VISITS_MAX: u64 = 16384
+
+pub fn Streams.new(guest: u64, services: Vec<Service>) -> Streams {
+    Streams {
+        guest
+        services: services.clone()
+        to_guest: Queue.closed()
+        from_guest: Queue.closed()
+        all: []
+        index: std.Map.new<u64, u64>()
+        busy: []
+        waiting: []
+        added: []
+        finished: []
+        programs: 0
+        visits: 0
+        senders: std.Map.new<str, u64>()
+        next_port: FIRST_PORT
+        chain: Chain {}
+        slots: []
+        spans: []
+        header: std.bytes.Bytes.new()
+        letter: std.bytes.Bytes.zeroed(LETTER_MAX)
+        bundle: Bundle { key: 0, heads: [], spans: [], len: 0 }
+        moved: 0
+        quiet: LINGER
+        active: 0
+        steady: 0
+        now: 0
+        turns: 0
+        pressing: false
+        gathering: []
+        retuned: []
+    }
+}
+
+/// Starts using the guest's queues.
+pub fn Streams.open(mut s: Streams, to_guest: Queue, from_guest: Queue) {
+    s.to_guest = to_guest
+    s.from_guest = from_guest
+}
+
+/// Stops using them and gives up every connection.
+pub fn Streams.shut(mut s: Streams) {
+    s.open(Queue.closed(), Queue.closed())
+    for i in 0..s.all.len() {
+        if s.all[i].owns_socket() { s.finished.push((s.all[i].fd, false)) }
+    }
+    s.all.clear()
+    s.index = std.Map.new<u64, u64>()
+    s.senders = std.Map.new<str, u64>()
+    s.busy.clear()
+    s.waiting.clear()
+    s.added.clear()
+    s.gathering.clear()
+    s.retuned.clear()
+    s.programs = 0
+    s.visits = 0
+}
+
+/// Asks the guest to accept a connection on `port` for a host program's socket.
+pub fn Streams.connect(mut s: Streams, fd: i32, port: u32) { let _ = s.call(Stream.new(0, STREAM, fd), port) }
+
+/// Asks the guest to accept `new` on `port`. Returns its key.
+fn Streams.call(mut s: Streams, move new: Stream, port: u32) -> u64 {
+    let from = s.next_port
+    s.next_port = if from == std.u32.MAX { FIRST_PORT } else { from + 1 }
+    let key = key_of(from, port)
+    let (fd, shared) = (new.fd, new.sender is .Some(_))
+    s.add(Stream { key, ..new })
+    if !shared { s.added.push((fd, key)) }
+    s.post(key, OP_REQUEST, 0)
+    key
+}
+
+fn Stream.new(key: u64, kind: u16, fd: i32) -> Stream {
+    Stream {
+        key
+        kind
+        role: .Caller
+        fd
+        phase: .Calling
+        outside: false
+        readable: false
+        due: 0
+        hung_up: false
+        busy: false
+        batch: 1
+        pieces: 0
+        heard: 0
+        gathers: false
+        look: 0
+        window: 0
+        consumed: 0
+        sent: 0
+        host_ended: false
+        guest_ended: false
+        guest_deaf: false
+        backlog: std.bytes.Bytes.new()
+        backlog_from: 0
+        passed_on: 0
+        reported: 0
+        told: 0
+        news: 0
+        room: WINDOW
+        taken: 0
+        first: []
+        other: .None
+        publication: .None
+        sender: .None
+        publisher: 0
+    }
+}
+
+priv fn Stream.owns_socket(st: Stream) -> bool { st.fd != NO_SOCKET && st.sender is .None }
+
+priv fn Streams.add(mut s: Streams, move new: Stream) {
+    s.index.insert(new.key, s.all.len())
+    s.all.push(new)
+}
+
+/// Gives a stream that the guest made the socket it's for.
+fn Streams.use_socket(mut s: Streams, i: u64, fd: i32) {
+    s.all[i].fd = fd
+    s.added.push((fd, s.all[i].key))
+}
+
+/// Finds what serves the port that the guest calls, or turns it away.
+priv fn Streams.answer(mut s: Streams, key: u64, call: Packet) needs { bus.Sockets } {
+    let new = Stream { window: call.window, consumed: call.consumed, ..Stream.new(key, call.kind, NO_SOCKET) }
+    for service in s.services.clone() {
+        match service {
+            .Program { port, words } => {
+                if port != call.target_port || call.kind != STREAM || s.programs >= PROGRAMS_MAX { continue }
+                let fd = bus.Sockets.start(words) ?? continue
+                s.programs += 1
+                s.add(Stream { role: .Program, phase: .Open, fd, ..new })
+                s.added.push((fd, key))
+            }
+            .Network { port } => {
+                if port != call.target_port || s.visits >= VISITS_MAX { continue }
+                s.visits += 1
+                s.add(Stream { role: .Visit, outside: true, phase: .Asking, ..new })
+            }
+        }
+        s.post(key, OP_RESPONSE, 0)
+        return
+    }
+    s.turn_away(key, call.kind)
+}
+
+/// Names a connection by its two ports.
+priv fn key_of(host_port: u32, guest_port: u32) -> u64 { host_port.to_u64() << 32 | guest_port.to_u64() }
+
+pub fn Streams.len(s: Streams) -> u64 { s.all.len() }
+
+/// Whether the guest would take data from the host now.
+fn Stream.can_send(st: Stream) -> bool {
+    st.phase == .Open && st.fd != NO_SOCKET && !st.host_ended && !st.guest_deaf && st.credit() > 0
+}
+
+fn Stream.credit(st: Stream) -> u32 { st.window.saturating_sub(st.sent.wrapping_sub(st.consumed)) }
+
+/// Whether either queue has news that the guest wants an interrupt for.
+pub fn Streams.should_interrupt(mut s: Streams) -> bool needs { bus.Ram } {
+    let filled = s.to_guest.should_interrupt()
+    let emptied = s.from_guest.should_interrupt()
+    filled || emptied
+}
+
+/// Takes in what the guest sent, answers it, and passes on what the host has for it. Returns how long there's nothing
+/// more to do, unless something happens. `now` is in nanoseconds, like that.
+pub fn Streams.turn(mut s: Streams, now: u64) -> u64 needs { bus.Ram, bus.Sockets } {
+    s.now = now
+    s.moved = 0
+    let taken: u64 = 0
+    s.turns += 1
+    s.pressing = false
+    while taken < TURN_MAX && !s.pressing && s.waiting.len() < WAITING_MAX && s.from_guest.pop(mut s.chain) {
+        let head = s.chain.head
+        if !s.receive() { s.from_guest.push(head, 0) }
+        if s.bundle.len >= BUNDLE_MAX { s.pass_on() }
+        taken += 1
+    }
+    s.pass_on()
+    s.send_waiting()
+    s.look_after_gathering()
+    s.deliver_all()
+    s.send_waiting()
+    s.quiet = if s.moved >= LOT { 0 } else { std.num.min(s.quiet + 1, LINGER) }
+    let expects_more = s.expects_more()
+    if s.quiet < LINGER || expects_more { return 0 }
+    // Only ask to hear from the guest about what holds us up.
+    let packets = s.waiting.len() < WAITING_MAX && s.from_guest.listen()
+    let blocked = !s.waiting.is_empty() || !s.busy.is_empty()
+    if packets || blocked && s.to_guest.listen() { return 0 }
+    s.until_look()
+}
+
+/// Whether the next message is likely to come so soon that going to sleep isn't worth it. Call it once each turn.
+priv fn Streams.expects_more(mut s: Streams) -> bool {
+    let soon = s.now.saturating_sub(s.active) < SOON
+    if s.moved > 0 { s.active = s.now }
+    if !soon { s.steady = 0 } else if s.moved > 0 { s.steady = std.num.min(s.steady + 1, STEADY) }
+    // Streams that gather want us to look less often.
+    s.steady == STEADY && s.gathering.is_empty()
+}
+
+/// Has the streams that gather look at their sockets when it's time.
+priv fn Streams.look_after_gathering(mut s: Streams) {
+    if s.gathering.is_empty() { return }
+    let all = std.mem.replace(mut s.gathering, [])
+    for key in all {
+        let i = s.index.lookup(key) ?? continue
+        if !s.all[i].gathers { continue }
+        s.gathering.push(key)
+        if s.all[i].readable || s.now < s.all[i].look { continue }
+        s.all[i].readable = true
+        s.all[i].due = 0
+        s.make_busy(key)
+    }
+}
+
+/// How long until then. A stream that's still readable waits for the guest, and not for its socket.
+priv fn Streams.until_look(s: Streams) -> u64 {
+    let least = bus.FOREVER
+    for key in s.gathering {
+        let i = s.index.lookup(key) ?? continue
+        if s.all[i].gathers && !s.all[i].readable { least = std.num.min(least, s.all[i].look.saturating_sub(s.now)) }
+    }
+    least
+}
+
+/// Notes that `n` bytes came from a host program. macOS wakes us for each piece, and that holds up the program that
+/// writes them. After many small ones, only look now and then.
+fn Streams.count_piece(mut s: Streams, i: u64, n: u64) {
+    let quick = s.now.saturating_sub(s.all[i].heard) < MOMENT
+    s.all[i].heard = s.now
+    s.all[i].look = s.now + MOMENT
+    if s.all[i].gathers || s.all[i].kind != STREAM { return }
+    s.all[i].pieces = if n >= LOT { 0 } else if quick { s.all[i].pieces + 1 } else { 1 }
+    if s.all[i].pieces < PIECES { return }
+    s.all[i].gathers = true
+    s.gathering.push(s.all[i].key)
+    s.retuned.push((s.all[i].fd, s.all[i].key))
+}
+
+/// Has a stream hear about each piece again.
+fn Streams.stop_gathering(mut s: Streams, i: u64) {
+    s.all[i].pieces = 0
+    if !s.all[i].gathers { return }
+    s.all[i].gathers = false
+    s.retuned.push((s.all[i].fd, s.all[i].key))
+}
+
+/// Has every busy stream pass on some of what it has.
+priv fn Streams.deliver_all(mut s: Streams) needs { bus.Ram, bus.Sockets } {
+    let count = s.busy.len()
+    for n in 0..count {
+        let key = s.busy[n]
+        let i = s.index.lookup(key) ?? continue
+        s.all[i].busy = false
+        let more = if s.all[i].phase == .Listening {
+            s.take_calls(i)
+        } else if !s.all[i].can_send() || !s.all[i].readable {
+            // It becomes busy again once that changes.
+            false
+        } else if s.all[i].kind == DATAGRAMS {
+            s.deliver_letters(i)
+        } else {
+            s.deliver(i)
+        }
+        if more { s.make_busy(key) }
+    }
+    for n in count..s.busy.len() { s.busy[n - count] = s.busy[n] }
+    s.busy.truncate(s.busy.len() - count)
+}
+
+priv fn Streams.make_busy(mut s: Streams, key: u64) {
+    let i = s.index.lookup(key) ?? return
+    if s.all[i].busy { return }
+    s.all[i].busy = true
+    s.busy.push(key)
+}
+
+/// Tells about a socket in `added`. The token is its key.
+pub fn Streams.wake(mut s: Streams, news: bus.News) needs { bus.Sockets } {
+    let key = news.token
+    let i = s.index.lookup(key) ?? return
+    if s.all[i].phase == .Connecting {
+        s.finish_dialing(i)
+        if s.all[i].phase != .Open || s.all[i].fd == NO_SOCKET { return }
+    }
+    if news.readable || news.hangup || news.error {
+        s.all[i].readable = true
+        if news.readable { s.all[i].due = news.bytes }
+        if news.hangup || news.error { s.all[i].hung_up = true }
+        s.make_busy(key)
+    }
+    if news.writable { s.flush(i) }
+}
+
+/// Moves data from a host program to the guest. Returns whether there may be more.
+priv fn Streams.deliver(mut s: Streams, i: u64) -> bool needs { bus.Ram, bus.Sockets } {
+    let key = s.all[i].key
+    let filled: u64 = 0
+    while filled < TURN_MAX {
+        // Nothing may overtake the packets that wait.
+        if !s.all[i].can_send() { return false }
+        if !s.waiting.is_empty() { return true }
+        s.gather(s.all[i].credit().to_u64(), s.all[i].batch)
+        if s.slots.is_empty() { return true }
+        let room = total(s.spans.view_of())
+        let got = try bus.Sockets.read(s.all[i].fd, s.spans.view_of())
+        match got {
+            .Ok(0) => {
+                s.give_back(0)
+                s.all[i].host_ended = true
+                s.post(key, OP_SHUTDOWN, WONT_SEND)
+                return false
+            }
+            .Ok(n) => {
+                s.all[i].sent = s.all[i].sent.wrapping_add(n.to_u32())
+                s.moved += n
+                s.count_piece(i, n)
+                let p = s.packet(key, OP_DATA, 0)
+                let left = n
+                let used: u64 = 0
+                while left > 0 {
+                    let slot = s.slots[used]
+                    let len = std.num.min(slot.room, left).to_u32()
+                    let written = s.write_header(slot.at, Packet { len, ..p })
+                    s.to_guest.push(slot.head, written + len)
+                    left -= len.to_u64()
+                    used += 1
+                }
+                filled += used
+                s.give_back(used)
+                // Many small reads would be slow, and so would preparing many buffers for a few bytes.
+                s.all[i].batch = if n == room { std.num.min(s.all[i].batch * 2, BATCH_MAX) } else { std.num.max(s.all[i].batch / 2, 1) }
+                s.all[i].due = s.all[i].due.saturating_sub(n)
+                // Less than we asked for isn't always all, because a read stops at an urgent byte.
+                if n < room && s.all[i].due == 0 && !s.all[i].hung_up {
+                    // It was. We hear about more.
+                    s.all[i].readable = false
+                    return false
+                }
+            }
+            .Err(.WouldBlock) => {
+                s.give_back(0)
+                s.all[i].readable = false
+                if s.now >= s.all[i].look { s.stop_gathering(i) }
+                return false
+            }
+            .Err(_) => {
+                s.give_back(0)
+                s.give_up(i)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Takes up to `count` of the guest's buffers into `slots`, with room for `most` bytes in `spans`.
+priv fn Streams.gather(mut s: Streams, most: u64, count: u64) needs { bus.Ram } {
+    s.slots.clear()
+    s.spans.clear()
+    let left = most
+    while left > 0 && s.slots.len() < count && s.to_guest.pop(mut s.chain) {
+        match slot_of(s.chain) {
+            .Some(slot) => {
+                let room = std.num.min(slot.room, left)
+                s.slots.push(Slot { room, ..slot })
+                s.spans.push(bus.Span { at: slot.at + PACKET_HEADER, len: room })
+                left -= room
+            }
+            .None => {
+                if !s.slots.is_empty() {
+                    s.to_guest.unpop()
+                    return
+                }
+                // Too small to be of any use.
+                s.to_guest.push(s.chain.head, 0)
+            }
+        }
+    }
+}
+
+/// Keeps all but the first `used` of `slots` for later.
+priv fn Streams.give_back(mut s: Streams, used: u64) {
+    for _ in used..s.slots.len() { s.to_guest.unpop() }
+}
+
+/// The buffer in `chain`, if a header and some data fit in its first run of memory.
+priv fn slot_of(chain: Chain) -> Option<Slot> {
+    if chain.writable.is_empty() || chain.writable[0].len <= PACKET_HEADER { return .None }
+    let span = chain.writable[0]
+    .Some(Slot { head: chain.head, at: span.at, room: span.len - PACKET_HEADER })
+}
+
+/// Moves held data from the guest to a host program that has room again.
+priv fn Streams.flush(mut s: Streams, i: u64) needs { bus.Sockets } {
+    if s.all[i].phase != .Open && s.all[i].phase != .Leaving || s.all[i].kind != STREAM || s.all[i].backlog.is_empty() { return }
+    while !s.all[i].backlog.is_empty() {
+        let from = s.all[i].backlog_from
+        let got = try bus.Sockets.write_bytes(s.all[i].fd, s.all[i].backlog.view_range(from, s.all[i].backlog.len()))
+        match got {
+            .Ok(n) => {
+                s.all[i].backlog_from += n
+                s.all[i].passed_on = s.all[i].passed_on.wrapping_add(n.to_u32())
+                if s.all[i].backlog_from == s.all[i].backlog.len() {
+                    s.all[i].backlog.clear()
+                    s.all[i].backlog_from = 0
+                }
+            }
+            .Err(.WouldBlock) => break
+            .Err(_) => {
+                s.give_up(i)
+                return
+            }
+        }
+    }
+    s.report(i)
+    if s.all[i].backlog.is_empty() { s.settle(i) }
+}
+
+/// Handles the packet in `chain`. True when it's in the bundle now, so the guest can't have it back yet.
+fn Streams.receive(mut s: Streams) -> bool needs { bus.Ram, bus.Sockets } {
+    if !take_front(mut s.chain.readable, mut s.header, PACKET_HEADER) { return false }
+    let p = Packet.parse(s.header.view_of())
+    if p.source != s.guest || p.target != HOST { return false }
+    let key = key_of(p.target_port, p.source_port)
+    // Nothing may overtake the data before it.
+    let fits = s.bundle.spans.len() + s.chain.readable.len() <= BUNDLE_SPANS_MAX
+    if key != s.bundle.key || p.op != OP_DATA || !fits { s.pass_on() }
+    let i = match s.index.lookup(key) {
+        .Some(i) => i
+        .None => {
+            if p.op == OP_REQUEST && (p.kind == STREAM || p.kind == DATAGRAMS) {
+                s.answer(key, p)
+            } else if p.op != OP_RESET {
+                s.turn_away(key, p.kind)
+            }
+            return false
+        }
+    }
+    s.all[i].window = p.window
+    s.all[i].consumed = p.consumed
+    if p.op == OP_RESET {
+        s.leave(i)
+        return false
+    }
+    if p.kind != s.all[i].kind || s.all[i].phase == .Leaving {
+        s.give_up(i)
+        return false
+    }
+    let bundled = false
+    match p.op {
+        OP_RESPONSE => {
+            if s.all[i].phase != .Calling {
+                s.give_up(i)
+                return false
+            }
+            s.all[i].phase = .Open
+            let first = std.mem.replace(mut s.all[i].first, [])
+            for text in first { s.say(i, text.view_of()) }
+        }
+        OP_DATA => { bundled = s.take_data(i, p.len.to_u64(), p.flags & LAST_PART != 0) }
+        OP_WINDOW_UPDATE => {}
+        OP_WINDOW_REQUEST => s.post(key, OP_WINDOW_UPDATE, 0)
+        OP_SHUTDOWN => {
+            // Linux closes a connection it's not done with by ending both ways at once.
+            let broken = !s.all[i].guest_ended && s.all[i].outside
+            if p.flags & WONT_SEND != 0 { s.all[i].guest_ended = true }
+            if p.flags & WONT_RECEIVE != 0 { s.all[i].guest_deaf = true }
+            if s.all[i].guest_ended && s.all[i].guest_deaf {
+                // The guest waits for this before it forgets the connection.
+                s.post(key, OP_RESET, 0)
+                if broken { s.remove(i, true) } else { s.leave(i) }
+            } else if s.all[i].backlog.is_empty() {
+                s.settle(i)
+            }
+            return false
+        }
+        _ => {
+            s.give_up(i)
+            return false
+        }
+    }
+    // It may take more now.
+    let now = s.index.lookup(key) ?? return bundled
+    if s.all[now].readable && s.all[now].can_send() { s.make_busy(key) }
+    bundled
+}
+
+/// Takes the `len` bytes in `chain`. True when they're in the bundle now.
+priv fn Streams.take_data(mut s: Streams, i: u64, len: u64, whole: bool) -> bool needs { bus.Ram, bus.Sockets } {
+    let held = s.all[i].backlog.len() - s.all[i].backlog_from
+    if len != total(s.chain.readable.view_of()) || held + s.bundle.len + len > s.all[i].room.to_u64() || s.all[i].guest_ended {
+        let key = s.all[i].key
+        s.pass_on()
+        if s.index.lookup(key) is .Some(now) { s.give_up(now) }
+        return false
+    }
+    if s.all[i].phase == .Asking {
+        s.take_request(i, len, whole)
+        return false
+    }
+    if s.all[i].phase == .Telling || s.all[i].phase == .Weighing {
+        s.answer_all(i, len)
+        return false
+    }
+    if s.all[i].phase != .Open {
+        s.give_up(i)
+        return false
+    }
+    if s.all[i].kind == DATAGRAMS {
+        s.post_letter(i, len, whole)
+        return false
+    }
+    if len == 0 { return false }
+    // Whoever gets an answer may wait for the next one.
+    s.stop_gathering(i)
+    s.bundle.key = s.all[i].key
+    s.bundle.heads.push(s.chain.head)
+    s.bundle.len += len
+    for span in s.chain.readable { s.bundle.spans.push(span) }
+    true
+}
+
+/// Passes the bundle on to its host program, holds what doesn't fit, and gives the guest its packets back.
+priv fn Streams.pass_on(mut s: Streams) needs { bus.Ram, bus.Sockets } {
+    if s.bundle.heads.is_empty() { return }
+    s.moved += s.bundle.len
+    if s.index.lookup(s.bundle.key) is .Some(i) { s.pass_on_to(i) }
+    for head in s.bundle.heads { s.from_guest.push(head, 0) }
+    s.bundle.key = 0
+    s.bundle.heads.clear()
+    s.bundle.spans.clear()
+    s.bundle.len = 0
+}
+
+priv fn Streams.pass_on_to(mut s: Streams, i: u64) needs { bus.Ram, bus.Sockets } {
+    let done: u64 = 0
+    if s.all[i].backlog.is_empty() {
+        let got = try bus.Sockets.write(s.all[i].fd, s.bundle.spans.view_of())
+        match got {
+            .Ok(n) => { done = n }
+            .Err(.WouldBlock) => {}
+            .Err(_) => {
+                s.give_up(i)
+                return
+            }
+        }
+        s.all[i].passed_on = s.all[i].passed_on.wrapping_add(done.to_u32())
+    }
+    if done == s.bundle.len {
+        s.all[i].taken += done
+        if s.all[i].taken >= WIDE_AFTER { s.all[i].room = WIDE_WINDOW }
+    } else {
+        s.all[i].taken = 0
+        if !skip_front(mut s.bundle.spans, done) || !append_front(mut s.bundle.spans, mut s.all[i].backlog, s.bundle.len - done) {
+            s.give_up(i)
+            return
+        }
+    }
+    s.report(i)
+}
+
+/// Tells the guest how much was passed on, once that's enough to matter to it. It hears about that after the turn, so
+/// the turn ends when there's a lot of such news about one stream. If we went on until we have all that the guest may
+/// send, it would have to wait for us, and then we for it, again and again.
+fn Streams.report(mut s: Streams, i: u64) {
+    if s.all[i].phase == .Leaving || s.all[i].passed_on.wrapping_sub(s.all[i].reported) < WINDOW / 4 { return }
+    if s.all[i].told != s.turns { s.all[i].news = 0 }
+    s.all[i].told = s.turns
+    s.all[i].news += 1
+    if s.all[i].news == NEWS_MAX { s.pressing = true }
+    s.post(s.all[i].key, OP_WINDOW_UPDATE, 0)
+}
+
+/// Finishes what had to wait until all of the guest's data was passed on.
+priv fn Streams.settle(mut s: Streams, i: u64) needs { bus.Sockets } {
+    if s.all[i].phase == .Leaving {
+        s.remove(i, false)
+    } else if s.all[i].guest_ended && s.all[i].owns_socket() {
+        bus.Sockets.end_writing(s.all[i].fd)
+    }
+}
+
+/// The guest is done with a stream. Its socket stays until it has taken all the data.
+priv fn Streams.leave(mut s: Streams, i: u64) needs { bus.Sockets } {
+    let unfinished = s.all[i].phase != .Open || s.all[i].kind == DATAGRAMS
+    s.all[i].phase = .Leaving
+    if unfinished || s.all[i].backlog.is_empty() { s.settle(i) }
+}
+
+/// Ends a stream that failed or broke the rules.
+fn Streams.give_up(mut s: Streams, i: u64) {
+    s.post(s.all[i].key, OP_RESET, 0)
+    s.remove(i, true)
+}
+
+/// Forgets a stream. If it's `broken`, whoever has the other end of its socket notices.
+fn Streams.remove(mut s: Streams, i: u64, broken: bool) {
+    let key = s.all[i].key
+    match s.all[i].role {
+        .Caller => {}
+        .Program => { s.programs -= 1 }
+        .Visit => { s.visits -= 1 }
+    }
+    if s.all[i].owns_socket() { s.finished.push((s.all[i].fd, broken && s.all[i].outside)) }
+    if s.all[i].sender is .Some(sender) { let _ = s.senders.remove(sender_name(s.all[i].publisher, sender)) }
+    let published = s.all[i].publication is .Some(_)
+    let _ = s.index.remove(key)
+    let _ = (try s.all.swap_remove(i)).ok()
+    // The last stream now has this one's place.
+    if i < s.all.len() { s.index.insert(s.all[i].key, i) }
+    if !published { return }
+    let orphans: Vec<u64> = []
+    for n in 0..s.all.len() {
+        if s.all[n].publisher == key { orphans.push(s.all[n].key) }
+    }
+    for orphan in orphans {
+        if s.index.lookup(orphan) is .Some(n) { s.give_up(n) }
+    }
+}
+
+/// The sockets to watch from now on, each with the key to give to `wake`.
+pub fn Streams.take_added(mut s: Streams) -> Vec<(i32, u64)> {
+    let all = std.mem.replace(mut s.added, [])
+    // Some may have come and gone.
+    all.retain { a => match s.index.lookup(a.1) { .Some(i) => s.all[i].fd == a.0, .None => false } }
+    all
+}
+
+/// The sockets to hear about in another way from now on, each with its key and how much it should have first.
+pub fn Streams.take_retuned(mut s: Streams) -> Vec<(i32, u64, u64)> {
+    let all: Vec<(i32, u64, u64)> = []
+    if s.retuned.is_empty() { return all }
+    for (fd, key) in std.mem.replace(mut s.retuned, []) {
+        // Some may be gone.
+        let i = s.index.lookup(key) ?? continue
+        if s.all[i].fd == fd { all.push((fd, key, if s.all[i].gathers { ENOUGH } else { 1 })) }
+    }
+    all
+}
+
+/// A packet for the guest about stream `key`, with our side of its flow control.
+priv fn Streams.packet(mut s: Streams, key: u64, op: u16, flags: u32) -> Packet {
+    let consumed: u32 = 0
+    let window = WINDOW
+    let kind = STREAM
+    if s.index.lookup(key) is .Some(i) {
+        kind = s.all[i].kind
+        consumed = s.all[i].passed_on
+        window = s.all[i].room
+        s.all[i].reported = consumed
+    }
+    Packet {
+        source: HOST
+        target: s.guest
+        source_port: (key >> 32).to_u32()
+        target_port: key.to_u32()
+        kind
+        op
+        flags
+        window
+        consumed
+    }
+}
+
+/// Queues a packet without data.
+priv fn Streams.post(mut s: Streams, key: u64, op: u16, flags: u32) {
+    let packet = s.packet(key, op, flags)
+    s.waiting.push(Note { packet, text: std.bytes.Bytes.new(), done: 0 })
+}
+
+/// Tells the guest that there's no connection `key`.
+priv fn Streams.turn_away(mut s: Streams, key: u64, kind: u16) {
+    let packet = Packet { kind, ..s.packet(key, OP_RESET, 0) }
+    s.waiting.push(Note { packet, text: std.bytes.Bytes.new(), done: 0 })
+}
+
+/// Queues data that doesn't come from a stream's socket. The guest needs to have room for it.
+fn Streams.say(mut s: Streams, i: u64, data: [u8]) {
+    s.all[i].sent = s.all[i].sent.wrapping_add(data.len().to_u32())
+    let packet = s.packet(s.all[i].key, OP_DATA, if s.all[i].kind == DATAGRAMS { LAST_PART } else { 0 })
+    s.waiting.push(Note { packet, text: bytes_of(data), done: 0 })
+}
+
+/// Sends queued packets for as long as the guest offers buffers.
+priv fn Streams.send_waiting(mut s: Streams) needs { bus.Ram } {
+    let sent: u64 = 0
+    while sent < s.waiting.len() && s.to_guest.pop(mut s.chain) {
+        let slot = match slot_of(s.chain) {
+            .Some(slot) => slot
+            .None => {
+                // Too small to be of any use.
+                s.to_guest.push(s.chain.head, 0)
+                continue
+            }
+        }
+        let done = s.waiting[sent].done
+        let size = s.waiting[sent].text.len()
+        let len = std.num.min(slot.room, size - done)
+        let last = done + len == size
+        let p = s.waiting[sent].packet
+        let written = s.write_header(slot.at, Packet { len: len.to_u32(), flags: if last { p.flags } else { 0 }, ..p })
+        if len > 0 {
+            let _ = (try bus.Ram.copy_in(slot.at + PACKET_HEADER, s.waiting[sent].text.view_range(done, done + len))).ok()
+        }
+        s.to_guest.push(slot.head, written + len.to_u32())
+        if last { sent += 1 } else { s.waiting[sent].done += len }
+    }
+    if sent == 0 { return }
+    let left = s.waiting.len() - sent
+    for i in 0..left { s.waiting.swap(i, i + sent) }
+    s.waiting.truncate(left)
+}
+
+/// Writes a header to the guest's memory, and returns its size. An address the guest doesn't have
+/// is its own problem.
+priv fn Streams.write_header(mut s: Streams, at: u64, p: Packet) -> u32 needs { bus.Ram } {
+    p.encode(mut s.header)
+    let _ = (try bus.Ram.copy_in(at, s.header.view_of())).ok()
+    PACKET_HEADER.to_u32()
+}

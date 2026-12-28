@@ -1,0 +1,182 @@
+namespace virtio
+
+/// A socket device that connects programs on the host and in the guest without a network.
+/// The machine's CPUs call `read` and `write`, and one thread runs `serve`.
+pub linear struct Vsock {
+    priv device: Device
+    priv guest: u64
+    /// What `serve` waits with.
+    priv watch: i32
+    priv closing: std.sync.Atomic<bool>
+}
+
+/// A Unix socket on the host. Everything that connects to it reaches `port` in the guest.
+pub linear struct Listener {
+    priv fd: std.os.Fd
+    priv path: str
+    priv port: u32
+}
+
+const SOCKET_DEVICE: u32 = 19
+/// To the guest, from the guest, and one for events that we never have.
+const SOCKET_QUEUES: u64 = 3
+/// We can carry `STREAM` and `DATAGRAMS`.
+const SOCKET_FEATURES: u64 = 3
+/// Tokens below this are ours, and 0 is `bus.WOKEN`. Stream keys start at `FIRST_PORT << 32`.
+const CLOCK: u64 = 1
+const FIRST_LISTENER: u64 = 2
+/// Connections that may queue at a listener while we're busy.
+const BACKLOG: i32 = 128
+
+/// A device that gives the guest address `guest`.
+pub fn Vsock.new(line: u32, guest: u64) -> Vsock needs { bus.Watch } fails { bus.Error } {
+    let config = std.bytes.Bytes.new()
+    config.push_u64_le(guest)
+    let watch = bus.Watch.open_watch()?
+    Vsock {
+        device: Device.new(SOCKET_DEVICE, line, FEATURE_EVENT_INDEX | SOCKET_FEATURES, SOCKET_QUEUES, QUEUE_MAX, move config)
+        guest
+        watch
+        closing: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn Vsock.free(move v: Vsock) needs { bus.Watch } {
+    let Vsock { device, watch, .. } = move v
+    device.free()
+    bus.Watch.close_watch(watch)
+}
+
+pub fn Vsock.read(v: Vsock, offset: u64, size: u32) -> u64 { v.device.read(offset, size) }
+
+pub fn Vsock.write(v: Vsock, offset: u64, value: u32) needs { bus.Irq, bus.Watch } {
+    match v.device.write(offset, value) {
+        .Nothing => {}
+        .Wake => bus.Watch.wake(v.watch)
+        .Retire => {
+            bus.Watch.wake(v.watch)
+            v.device.wait_until_idle()
+        }
+    }
+}
+
+/// Makes `serve` return. Nothing answers the guest after that.
+pub fn Vsock.close(v: Vsock) needs { bus.Watch } {
+    v.closing.store(true, .SeqCst)
+    bus.Watch.wake(v.watch)
+}
+
+/// Listens on a Unix socket at `path` for connections to the guest's `port`. Takes over a socket
+/// file whose program is gone, and fails `.Exists` when something else is there.
+pub fn Listener.open(path: str, port: u32) -> Listener
+    needs { bus.Sockets, std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError }
+{
+    if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.stat(path)?.kind != .Other || is_answered(path) { fail std.sys.io(.Exists, path) }
+        std.sys.Fs.remove(path)?
+    }
+    let fd = std.sys.Unix.listen(path, BACKLOG)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    bus.Sockets.prepare(fd.borrow().raw_fd())
+    Listener { fd: move fd, path: path.clone(), port }
+}
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Fs, std.sys.Net } {
+    let Listener { fd, path, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+    // Someone may have cleaned up already.
+    let _ = (try std.sys.Fs.remove(path)).ok()
+}
+
+priv fn is_answered(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let got = try std.sys.Unix.connect(path)
+    match move got {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Carries data between the guest and `listeners` or `services` until `close`. Call it once.
+pub fn Vsock.serve(v: Vsock, listeners: Vec<Listener>, services: Vec<Service>)
+    needs { bus.Ram, bus.Irq, bus.Sockets, bus.Watch } fails { bus.Error }
+{
+    // The machine can't reset the device once nobody answers, so always let go of it.
+    defer v.device.release()
+    let streams = Streams.new(v.guest, services)
+    for i in 0..listeners.len() {
+        bus.Watch.await_input(v.watch, listeners[i].fd.borrow().raw_fd(), FIRST_LISTENER + i)?
+    }
+    // Without it, the guest finds out at its next look at the clock.
+    let clock = bus.Sockets.watch_clock() ?? NO_SOCKET
+    if clock != NO_SOCKET { bus.Watch.await_input(v.watch, clock, CLOCK)? }
+    let news: Vec<bus.News> = []
+    let idle = bus.FOREVER
+    loop {
+        news.clear()
+        bus.Watch.wait(v.watch, mut news, idle)?
+        if v.closing.load(.SeqCst) {
+            streams.shut()
+            close_finished(mut streams)
+            return
+        }
+        match v.device.changes() {
+            .Nothing => {}
+            .Started => streams.open(v.device.queue(0), v.device.queue(1))
+            .Retired => {
+                streams.shut()
+                v.device.release()
+            }
+        }
+        for n in news {
+            let token = n.token
+            if token == bus.WOKEN { continue }
+            if token == CLOCK {
+                bus.Sockets.heard_clock(clock)
+                streams.clock_jumped()
+                continue
+            }
+            if token < FIRST_LISTENER + listeners.len() {
+                let l = token - FIRST_LISTENER
+                accept_all(mut streams, listeners[l].fd, listeners[l].port)
+            } else {
+                streams.wake(n)
+            }
+        }
+        idle = streams.turn(bus.Watch.now())
+        close_finished(mut streams)
+        for (fd, key) in streams.take_added() {
+            // We hear about each change once, so there's nothing to do here while a stream is busy.
+            bus.Watch.await_changes(v.watch, fd, key)?
+        }
+        for (fd, key, least) in streams.take_retuned() {
+            // Further away, a sender needs all the room it gets, because news of more takes a while.
+            if bus.Sockets.is_local(fd) { bus.Sockets.limit(fd, if least > 1 { .Little } else { .Usual }) }
+            bus.Watch.await_bytes(v.watch, fd, key, least)?
+        }
+        if streams.should_interrupt() { v.device.interrupt() }
+    }
+}
+
+/// Takes every waiting connection.
+priv fn accept_all(mut streams: Streams, listener: std.os.Fd, port: u32) needs { bus.Sockets } {
+    loop {
+        let got = try bus.Sockets.accept(listener.borrow().raw_fd())
+        match got {
+            .Ok(fd) => streams.connect(fd, port)
+            // The poller reports the listener again if this wasn't about one bad connection.
+            .Err(_) => return
+        }
+    }
+}
+
+/// Closes the sockets that `streams` is done with.
+priv fn close_finished(mut streams: Streams) needs { bus.Sockets } {
+    for (fd, broken) in streams.finished {
+        if broken { bus.Sockets.abort(fd) } else { bus.Sockets.close(fd) }
+    }
+    streams.finished.clear()
+}

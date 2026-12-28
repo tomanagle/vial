@@ -1,0 +1,72 @@
+namespace virtio
+
+/// The header in front of everything that crosses a vsock.
+@derive(Copy, Eq)
+pub struct Packet {
+    pub source: u64
+    pub target: u64
+    pub source_port: u32
+    pub target_port: u32
+    /// Bytes of data after the header.
+    pub len: u32 = 0
+    pub kind: u16 = STREAM
+    pub op: u16
+    pub flags: u32 = 0
+    /// How much the sender can hold for this stream, and how much it has passed on since it opened.
+    /// The other side must not have more than `window` bytes on the way.
+    pub window: u32 = 0
+    pub consumed: u32 = 0
+}
+
+pub const PACKET_HEADER: u64 = 44
+/// What a socket carries: ordered bytes, like TCP, or messages that stay apart.
+pub const STREAM: u16 = 1
+pub const DATAGRAMS: u16 = 2
+
+/// The address of the host on every vsock.
+pub const HOST: u64 = 2
+
+pub const OP_REQUEST: u16 = 1
+pub const OP_RESPONSE: u16 = 2
+pub const OP_RESET: u16 = 3
+pub const OP_SHUTDOWN: u16 = 4
+pub const OP_DATA: u16 = 5
+pub const OP_WINDOW_UPDATE: u16 = 6
+pub const OP_WINDOW_REQUEST: u16 = 7
+
+/// Shutdown flags: the sender will not receive any more, and will not send any more.
+pub const WONT_RECEIVE: u32 = 1
+pub const WONT_SEND: u32 = 2
+
+/// A data flag: the message ends here.
+pub const LAST_PART: u32 = 1
+
+/// Reads a header of `PACKET_HEADER` bytes.
+pub fn Packet.parse(b: [u8]) -> Packet {
+    Packet {
+        source: std.bytes.load_u64_le(b, 0)
+        target: std.bytes.load_u64_le(b, 8)
+        source_port: std.bytes.load_u32_le(b, 16)
+        target_port: std.bytes.load_u32_le(b, 20)
+        len: std.bytes.load_u32_le(b, 24)
+        kind: std.bytes.load_u16_le(b, 28)
+        op: std.bytes.load_u16_le(b, 30)
+        flags: std.bytes.load_u32_le(b, 32)
+        window: std.bytes.load_u32_le(b, 36)
+        consumed: std.bytes.load_u32_le(b, 40)
+    }
+}
+
+pub fn Packet.encode(p: Packet, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u64_le(p.source)
+    out.push_u64_le(p.target)
+    out.push_u32_le(p.source_port)
+    out.push_u32_le(p.target_port)
+    out.push_u32_le(p.len)
+    out.push_u16_le(p.kind)
+    out.push_u16_le(p.op)
+    out.push_u32_le(p.flags)
+    out.push_u32_le(p.window)
+    out.push_u32_le(p.consumed)
+}

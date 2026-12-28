@@ -1,0 +1,59 @@
+namespace virtio
+
+/// Gives memory that Linux has no use for back to the host. Linux tells it about pieces that have been
+/// free for a while, and can use them again whenever it likes.
+///
+/// It's virtio's balloon, but nothing in it ever asks Linux for memory.
+pub linear struct Balloon {
+    priv device: Device
+    priv reports: std.sync.Mutex<Queue>
+}
+
+const BALLOON_DEVICE: u32 = 5
+const FEATURE_REPORTING: u64 = 1 << 5
+/// The first two would be for a balloon that grows and shrinks.
+const BALLOON_QUEUES: u64 = 3
+const REPORTS: u64 = 2
+
+pub fn Balloon.new(line: u32) -> Balloon {
+    Balloon {
+        device: Device.new(BALLOON_DEVICE, line, FEATURE_REPORTING, BALLOON_QUEUES, QUEUE_MAX, std.bytes.Bytes.zeroed(16))
+        reports: std.sync.Mutex.new(Queue.closed())
+    }
+}
+
+pub fn Balloon.free(move b: Balloon) {
+    let Balloon { device, reports } = move b
+    device.free()
+    let _ = std.sync.Mutex.into_inner(move reports)
+}
+
+pub fn Balloon.read(b: Balloon, offset: u64, size: u32) -> u64 { b.device.read(offset, size) }
+
+pub fn Balloon.write(b: Balloon, offset: u64, value: u32) needs { bus.Ram, bus.Irq } {
+    if offset == NOTIFY {
+        b.reports.with { mut q =>
+            take_reports(mut q)
+            if q.should_interrupt() { b.device.interrupt() }
+        }
+        return
+    }
+    match b.device.write(offset, value) {
+        .Nothing => {}
+        .Wake => b.reports.with { mut q => q = b.device.queue(REPORTS) }
+        .Retire => {
+            b.reports.with { mut q => q = Queue.closed() }
+            b.device.release()
+            b.device.wait_until_idle()
+        }
+    }
+}
+
+/// Linux waits for the answer before it uses any of the pieces.
+priv fn take_reports(mut q: Queue) needs { bus.Ram } {
+    let chain = Chain {}
+    while q.pop(mut chain) {
+        for piece in chain.writable { let _ = (try bus.Ram.give_back(piece)).ok() }
+        q.push(chain.head, 0)
+    }
+}

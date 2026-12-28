@@ -1,0 +1,22 @@
+namespace virtio
+
+test "memory that's free goes back" {
+    provide { bus.Fake } {
+        let d = Driver.new(bus.FAKE_BASE)
+        let b = Balloon.new(5)
+        assert b.read(0x010, 4) & FEATURE_REPORTING != 0 && b.read(0x008, 4) == 5
+        let (one, two, kept) = (d.buffer(0), d.buffer(2), d.buffer(1))
+        for at in [one, two, kept] { bus.Ram.store_u64_le(at, 7) }
+        b.reports.with { mut q => q = Queue.open(d.setup(), false) }
+        d.submit([], [bus.Span { at: one, len: 4096 }, bus.Span { at: two, len: 4096 }])
+        b.write(NOTIFY, 2)
+        assert d.returned() == 1 && bus.Outside.is_high(5)
+        assert bus.Ram.load_u64_le(one) == 0 && bus.Ram.load_u64_le(two) == 0 && bus.Ram.load_u64_le(kept) == 7
+        // Nonsense is answered too, and changes nothing.
+        d.submit([], [bus.Span { at: 0x10, len: 4096 }])
+        d.submit([bus.Span { at: kept, len: 4096 }], [])
+        b.write(NOTIFY, 2)
+        assert d.returned() == 3 && bus.Ram.load_u64_le(kept) == 7
+        b.free()
+    }
+}

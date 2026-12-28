@@ -1,0 +1,183 @@
+namespace virtio
+
+/// Sends one request straight to the disk's worker code and returns its status byte.
+priv fn ask(b: Block, disk: std.os.Fd, kind: u32, sector: u64, data: bus.Span) -> u8
+    needs { bus.Ram, bus.Irq, std.sys.Fs, std.sys.Clock }
+{
+    let d = Driver.new(bus.FAKE_BASE)
+    bus.Ram.store_u16_le(d.base + 0x202, 0)
+    b.work.with { mut w => w.queue = Queue.open(d.setup(), false) }
+    let c = Chain {}
+    let header = d.buffer(0)
+    bus.Ram.store_u32_le(header, kind)
+    bus.Ram.store_u64_le(header + 8, sector)
+    let status = bus.Span { at: d.buffer(1), len: 1 }
+    let head = bus.Span { at: header, len: REQUEST_HEADER }
+    if kind == REQUEST_WRITE || kind == REQUEST_DISCARD { d.submit([head, data], [status]) } else { d.submit([head], [data, status]) }
+    b.answer_all(true, mut c, disk)
+    if d.returned() != 1 { return 99 }
+    bus.Ram.load_u16_le(status.at).to_u8()
+}
+
+test "a disk reads and writes whole sectors within its size" {
+    provide { bus.Fake, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/disk", "")?
+        let disk = std.sys.Fs.open("/disk", .Read)?
+        defer std.sys.Fs.close_quiet(move disk)
+        let b = Block.new(0, 4096, false)
+        let content = std.bytes.Bytes.zeroed(4096)
+        content.set(512, 7)
+        bus.Outside.set_file(content.view_of())
+        let data = bus.Span { at: Driver.new(bus.FAKE_BASE).buffer(2), len: 512 }
+
+        assert ask(b, disk, REQUEST_READ, 1, data) == STATUS_OK
+        assert bus.Ram.load_u16_le(data.at) == 7
+        bus.Ram.store_u16_le(data.at, 9)
+        assert ask(b, disk, REQUEST_WRITE, 7, data) == STATUS_OK
+        assert bus.Outside.file().byte(7 * 512) == 9
+
+        assert ask(b, disk, REQUEST_READ, 8, data) == STATUS_FAILED
+        assert ask(b, disk, REQUEST_READ, std.u64.MAX, data) == STATUS_FAILED
+        assert ask(b, disk, REQUEST_READ, 0, bus.Span { at: data.at, len: 100 }) == STATUS_FAILED
+        assert ask(b, disk, REQUEST_READ, 0, bus.Span { at: 0x10, len: 512 }) == STATUS_FAILED
+        assert ask(b, disk, 77, 0, data) == STATUS_UNSUPPORTED
+        b.free()
+    }
+}
+
+/// Writes down two parts of a disk: where they start, and how many sectors they have.
+priv fn forget(at: u64, first: u64, count: u32, second: u64, more: u32) needs { bus.Ram } {
+    bus.Ram.store_u64_le(at, first)
+    bus.Ram.store_u32_le(at + 8, count)
+    bus.Ram.store_u64_le(at + 16, second)
+    bus.Ram.store_u32_le(at + 24, more)
+}
+
+/// Whether the disk has zeros in these bytes, and ones everywhere else.
+priv fn is_forgotten(from: u64, end: u64) -> bool needs { bus.Outside } {
+    let file = bus.Outside.file()
+    for n in 0..file.len() {
+        if file.byte(n) != (if n >= from && n < end { 0 } else { 1 }) { return false }
+    }
+    true
+}
+
+test "the guest says what it doesn't need any more" {
+    provide { bus.Fake, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/disk", "")?
+        let disk = std.sys.Fs.open("/disk", .Read)?
+        defer std.sys.Fs.close_quiet(move disk)
+        let size = WORTH_FORGETTING * 4
+        let (writable, fixed) = (Block.new(0, size, false), Block.new(0, size, true))
+        let content = std.bytes.Bytes.zeroed(size)
+        for n in 0..size { content.set(n, 1) }
+        bus.Outside.set_file(content.view_of())
+        let at = Driver.new(bus.FAKE_BASE).buffer(2)
+        let parts = bus.Span { at, len: 32 }
+        let (all, enough) = (size / SECTOR, (WORTH_FORGETTING / SECTOR).to_u32())
+        // The second part is outside of the disk, so nothing happens to the first either.
+        for (second, more) in [(all, 8u32), (all - 1, 2), (0, 0), (std.u64.MAX, 8)] {
+            forget(at, 0, enough, second, more)
+            assert ask(writable, disk, REQUEST_DISCARD, 0, parts) == STATUS_FAILED && is_forgotten(0, 0)
+        }
+        // One is too small to be worth it.
+        forget(at, 8, enough, 8 + enough.to_u64() * 2, enough - 1)
+        assert ask(fixed, disk, REQUEST_DISCARD, 0, parts) == STATUS_FAILED
+        assert ask(writable, disk, REQUEST_DISCARD, 0, bus.Span { at, len: 20 }) == STATUS_FAILED && is_forgotten(0, 0)
+        assert ask(writable, disk, REQUEST_DISCARD, 0, parts) == STATUS_OK && is_forgotten(4096, 4096 + WORTH_FORGETTING)
+        // Of what isn't a whole block, nothing goes.
+        bus.Outside.set_file(content.view_of())
+        forget(at, 7, enough + 2, 0, 1)
+        assert ask(writable, disk, REQUEST_DISCARD, 0, parts) == STATUS_OK && is_forgotten(4096, 4096 + WORTH_FORGETTING)
+        writable.free()
+        fixed.free()
+    }
+}
+
+test "a read-only disk refuses writes" {
+    provide { bus.Fake, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/disk", "")?
+        let disk = std.sys.Fs.open("/disk", .Read)?
+        defer std.sys.Fs.close_quiet(move disk)
+        let b = Block.new(0, 4096, true)
+        bus.Outside.set_file(std.bytes.Bytes.zeroed(4096).view_of())
+        let data = bus.Span { at: Driver.new(bus.FAKE_BASE).buffer(2), len: 512 }
+        assert ask(b, disk, REQUEST_WRITE, 0, data) == STATUS_FAILED
+        assert b.read(0x010, 4) & FEATURE_READ_ONLY != 0
+        b.free()
+    }
+}
+
+test "the driver handshake opens the queue, and a reset closes it" {
+    provide { bus.Fake } {
+        let b = Block.new(5, 4096, false)
+        assert b.read(0x000, 4) == 0x74726976 && b.read(0x008, 4) == 2
+        assert b.read(0x100, 8) == 8
+        b.write(0x024, 1)
+        b.write(0x020, 1)
+        b.write(0x070, 1 | 2 | 8)
+        assert b.read(0x070, 4) & STATUS_FEATURES_OK.to_u64() != 0
+        b.write(0x038, 8)
+        b.write(0x080, 0x100000)
+        b.write(0x044, 1)
+        assert b.device.changes() == Change.Nothing
+        b.write(0x070, 1 | 2 | 8 | 4)
+        assert b.device.changes() == Change.Started
+        assert b.device.queue(0).size == 8
+
+        b.device.interrupt()
+        assert bus.Outside.is_high(5) && b.read(0x060, 4) == 1
+        b.write(0x064, 1)
+        assert !bus.Outside.is_high(5)
+
+        // The worker lets go first here, because this test has only one thread.
+        b.device.release()
+        b.write(0x070, 0)
+        assert b.device.queue(0).size == 0 && b.read(0x070, 4) == 0
+        b.free()
+    }
+}
+
+test "a driver that wants the old protocol is refused" {
+    provide { bus.Fake } {
+        let b = Block.new(5, 4096, false)
+        b.write(0x070, 1 | 2 | 8)
+        assert b.read(0x070, 4) & STATUS_FEATURES_OK.to_u64() == 0
+        b.free()
+    }
+}
+
+test "helpers only take requests when those take long" {
+    provide { bus.Fake } {
+        let b = Block.new(0, 65536, false)
+        let d = Driver.new(bus.FAKE_BASE)
+        b.work.with { mut w => w.queue = Queue.open(d.setup(), false) }
+        let (one, other) = (Chain {}, Chain {})
+        for n in 0..4 {
+            let header = d.buffer(n * 2)
+            bus.Ram.store_u32_le(header, if n == 3 { REQUEST_FLUSH } else { REQUEST_READ })
+            let head = bus.Span { at: header, len: REQUEST_HEADER }
+            d.submit([head], [bus.Span { at: d.buffer(n * 2 + 1), len: 513 }])
+        }
+        // The first worker is back in a moment, so nobody else is needed.
+        assert b.next(true, mut one, .Over, 0) == .Quick && !b.away.load(.SeqCst)
+        assert b.next(false, mut other, .Over, 0) == .Over
+        // These come from the SSD.
+        b.usual.store(SLOW * 2, .Relaxed)
+        assert b.next(false, mut other, .Over, 0) == .Quick && other.head != one.head && d.returned() == 0
+        assert b.next(true, mut one, .Quick, 1) == .Quick && b.away.load(.SeqCst) && d.returned() == 1
+        // A flush always takes long. While the first worker is away, others hear about new requests.
+        b.usual.store(0, .Relaxed)
+        assert b.next(true, mut one, .Quick, 1) == .Over && !b.away.load(.SeqCst) && d.returned() == 2
+        assert b.next(false, mut other, .Quick, 1) == .Long && d.returned() == 3
+        // The guest wants its memory back, which has to wait for the last one.
+        b.work.with { mut w =>
+            assert w.taken == 1 && w.quick == 0
+            w.awaited = true
+        }
+        assert !b.let_go.acquire_timeout(1, std.time.millis(0))
+        assert b.next(false, mut other, .Long, 1) == .Over && b.let_go.acquire_timeout(1, std.time.millis(0))
+        assert d.returned() == 4
+        b.free()
+    }
+}

@@ -1,0 +1,359 @@
+namespace virtio
+
+// What the guest can ask of the Mac's network, with one line of text on a connection of its own:
+//
+//   tcp ADDRESS PORT                                    connects, and answers `ok`
+//   udp ADDRESS PORT                                    sends each message as a datagram
+//   ping ADDRESS                                        the same for ICMP
+//   listen tcp|udp ADDRESS PORT GUEST_PORT GREETING…    answers `ok PORT`
+//   clock                                               answers each byte with that byte and the time
+//   memory                                              answers each byte with how short of it the Mac is
+//
+// `mac` is an address too. A wish that can't be met is answered with `no` and the reason. Those for
+// datagrams get no answer: the guest sends them right away, and loses the connection if it fails.
+//
+// Everything that connects to a port the guest listens on reaches GUEST_PORT in the guest, on a
+// connection that starts with the line GREETING. It ends when the guest closes the one it asked on.
+//
+// The time is in nanoseconds since 1970, in 8 bytes. It also comes without being asked for, after a zero,
+// when the Mac's clock jumped. That happens whenever the Mac wakes up.
+//
+// Datagrams go over connections that keep messages apart. Each starts with a byte that says
+// nothing, because Linux doesn't send empty messages.
+
+/// What the guest asked for.
+@derive(Eq)
+pub enum Request {
+    /// `other` is where to try next.
+    Connect { wire: bus.Wire, to: std.sys.SocketAddr, other: Option<std.sys.SocketAddr> }
+    Listen { wire: bus.Wire, at: std.sys.SocketAddr, port: u32, greeting: str }
+    Clock
+    Memory
+}
+
+/// Reads a request, without the end of its line.
+pub fn Request.parse(line: str) -> Option<Request> {
+    let words = line.split(" ")
+    if line == "clock" { return .Some(.Clock) }
+    if line == "memory" { return .Some(.Memory) }
+    if words.len() >= 5 && words[0] == "listen" {
+        let wire: bus.Wire = match words[1] {
+            "tcp" => .Tcp
+            "udp" => .Udp
+            _ => return .None
+        }
+        let port = std.num.parse_u32(words[4]) ?? return .None
+        // The greeting may have spaces of its own.
+        let skipped = 0
+        for n in 0..5 { skipped += words[n].len() + 1 }
+        let greeting = if skipped < line.len() { line[skipped..line.len()].clone() } else { "" }
+        return .Some(.Listen { wire, at: address(words[2], words[3]) ?? return .None, port, greeting })
+    }
+    let (wire, port): (bus.Wire, str) = match words[0] {
+        "tcp" => (.Tcp, words.get(2) ?? return .None)
+        "udp" => (.Udp, words.get(2) ?? return .None)
+        "ping" => (.Ping, "0")
+        _ => return .None
+    }
+    let host = words.get(1) ?? return .None
+    if host != MAC { return .Some(.Connect { wire, to: address(host, port) ?? return .None, other: .None }) }
+    let there = address("127.0.0.1", port) ?? return .None
+    .Some(.Connect { wire, to: there, other: if wire == .Tcp { address("::1", port) } else { .None } })
+}
+
+/// This Mac's own programs, whatever address they listen on.
+const MAC: str = "mac"
+
+priv fn address(host: str, number: str) -> Option<std.sys.SocketAddr> {
+    let port = std.num.parse_u16(number) ?? return .None
+    let ip = std.sys.IpAddr.parse(host) ?? return .None
+    .Some(match ip {
+        .V4(ip) => std.sys.SocketAddr.v4(ip, port)
+        .V6(ip) => std.sys.SocketAddr.v6(ip, port)
+    })
+}
+
+/// Why a wish can't be met, in one word that the guest knows.
+fn reason(e: bus.Error) -> str {
+    match e {
+        .Refused { code: ECONNREFUSED } => "refused"
+        .Refused { code: ETIMEDOUT } => "timeout"
+        .Refused { code: EADDRINUSE } => "in-use"
+        .Refused { code: EADDRNOTAVAIL } => "not-here"
+        .Refused { code: EACCES } => "denied"
+        .Refused { code: EMFILE } => "too-many"
+        .Refused { .. } => "unreachable"
+        .WouldBlock => "unreachable"
+        .OutOfRange => "unreachable"
+    }
+}
+
+const EACCES: i32 = 13
+const EMFILE: i32 = 24
+const EADDRINUSE: i32 = 48
+const EADDRNOTAVAIL: i32 = 49
+const ETIMEDOUT: i32 = 60
+const ECONNREFUSED: i32 = 61
+
+/// A port that the guest listens on.
+struct Publication {
+    wire: bus.Wire
+    port: u32
+    greeting: str
+    /// Turn away everyone who isn't on this Mac.
+    local_only: bool
+}
+
+/// Reads what the guest wants from the packet in `chain`.
+fn Streams.take_request(mut s: Streams, i: u64, len: u64, whole: bool) needs { bus.Ram, bus.Sockets } {
+    let more = std.bytes.Bytes.new()
+    if s.all[i].backlog.len() + len > REQUEST_MAX || !take_front(mut s.chain.readable, mut more, len) {
+        s.give_up(i)
+        return
+    }
+    s.all[i].passed_on = s.all[i].passed_on.wrapping_add(len.to_u32())
+    s.all[i].backlog.push_bytes(more.view_of())
+    let line = std.text.from_utf8_lossy(s.all[i].backlog.view_of())
+    if !(if s.all[i].kind == DATAGRAMS { whole } else { line.contains("\n") }) { return }
+    s.all[i].backlog.clear()
+    match Request.parse(line.trim()) {
+        .None => s.give_up(i)
+        .Some(.Connect { wire, to, other }) => {
+            // Messages have to stay apart, or run together, on the whole way.
+            if (wire == .Tcp) != (s.all[i].kind == STREAM) { s.give_up(i) } else { s.dial(i, wire, to, other) }
+        }
+        .Some(.Listen { wire, at, port, greeting }) => {
+            if s.all[i].kind != STREAM { s.give_up(i) } else { s.publish(i, wire, at, port, greeting) }
+        }
+        .Some(.Clock) => {
+            if s.all[i].kind != STREAM { s.give_up(i) } else { s.all[i].phase = .Telling }
+        }
+        .Some(.Memory) => {
+            if s.all[i].kind != STREAM { s.give_up(i) } else { s.all[i].phase = .Weighing }
+        }
+    }
+}
+
+const REQUEST_MAX: u64 = 512
+
+/// Answers `len` questions about the time or the memory, which are in `chain`.
+fn Streams.answer_all(mut s: Streams, i: u64, len: u64) needs { bus.Ram, bus.Sockets } {
+    let asked = std.bytes.Bytes.new()
+    if len > 16 || !take_front(mut s.chain.readable, mut asked, len) {
+        s.give_up(i)
+        return
+    }
+    s.all[i].passed_on = s.all[i].passed_on.wrapping_add(len.to_u32())
+    s.report(i)
+    for n in 0..len {
+        if s.all[i].phase == .Telling { s.tell_time(i, asked.byte(n)) } else if s.all[i].credit() > 0 { s.say(i, [bus.Sockets.pressure()]) }
+    }
+}
+
+priv fn Streams.tell_time(mut s: Streams, i: u64, about: u8) needs { bus.Sockets } {
+    // Someone who doesn't listen doesn't need to know.
+    if s.all[i].credit() < 9 { return }
+    let text = std.bytes.Bytes.new()
+    text.push_byte(about)
+    text.push_u64_le(bus.Sockets.time())
+    s.say(i, text.view_of())
+}
+
+/// Tells everyone who asked about the time that the clock jumped.
+pub fn Streams.clock_jumped(mut s: Streams) needs { bus.Sockets } {
+    for i in 0..s.all.len() {
+        if s.all[i].phase == .Telling { s.tell_time(i, 0) }
+    }
+}
+
+priv fn Streams.dial(mut s: Streams, i: u64, wire: bus.Wire, to: std.sys.SocketAddr, other: Option<std.sys.SocketAddr>)
+    needs { bus.Sockets }
+{
+    let got = try bus.Sockets.connect(wire, to)
+    match got {
+        .Ok(fd) => {
+            s.all[i].other = other
+            s.all[i].phase = if wire == .Tcp { .Connecting } else { .Open }
+            s.use_socket(i, fd)
+        }
+        .Err(e) => match other {
+            .Some(next) => s.dial(i, wire, next, .None)
+            .None => s.refuse(i, e)
+        }
+    }
+}
+
+/// Finds out how a connection to somewhere went.
+fn Streams.finish_dialing(mut s: Streams, i: u64) needs { bus.Sockets } {
+    let got = try bus.Sockets.connected(s.all[i].fd)
+    match got {
+        .Ok(_) => {
+            s.all[i].phase = .Open
+            s.say(i, b"ok\n")
+        }
+        .Err(.WouldBlock) => {}
+        .Err(e) => {
+            s.finished.push((s.all[i].fd, false))
+            s.all[i].fd = NO_SOCKET
+            match s.all[i].other {
+                .Some(next) => s.dial(i, .Tcp, next, .None)
+                .None => s.refuse(i, e)
+            }
+        }
+    }
+}
+
+/// Tells the guest why it can't have what it asked for. It closes the connection.
+priv fn Streams.refuse(mut s: Streams, i: u64, e: bus.Error) {
+    if s.all[i].kind == DATAGRAMS {
+        s.give_up(i)
+        return
+    }
+    s.all[i].phase = .Open
+    s.say(i, "no ${reason(e)}\n")
+}
+
+priv fn Streams.publish(mut s: Streams, i: u64, wire: bus.Wire, at: std.sys.SocketAddr, port: u32, greeting: str)
+    needs { bus.Sockets }
+{
+    let got = try bus.Sockets.listen(wire, at)
+    match got {
+        .Ok(l) => {
+            s.all[i].phase = .Listening
+            s.all[i].publication = .Some(Publication { wire, port, greeting: "$greeting\n", local_only: l.too_open })
+            s.use_socket(i, l.fd)
+            s.say(i, "ok ${l.port}\n")
+        }
+        .Err(e) => s.refuse(i, e)
+    }
+}
+
+/// Lets everyone in who waits at a port that the guest listens on. Returns whether more may wait.
+fn Streams.take_calls(mut s: Streams, i: u64) -> bool needs { bus.Sockets } {
+    let (fd, key) = (s.all[i].fd, s.all[i].key)
+    let (wire, port, greeting, local_only) = match s.all[i].publication {
+        .Some(p) => (p.wire, p.port, p.greeting.clone(), p.local_only)
+        .None => return false
+    }
+    for _ in 0..TURN_MAX {
+        if wire == .Udp {
+            let got = try bus.Sockets.receive(fd, mut s.letter.slice_mut(1, LETTER_MAX))
+            match got {
+                .Ok((size, sender)) => {
+                    if !local_only || is_loopback(sender) { s.take_letter(key, fd, sender, size + 1, port, greeting) }
+                }
+                .Err(.WouldBlock) => return false
+                // Someone we answered isn't there any more.
+                .Err(_) => {}
+            }
+        } else {
+            let got = try bus.Sockets.accept(fd)
+            match got {
+                .Ok(caller) => {
+                    if local_only && !bus.Sockets.is_local(caller) {
+                        s.finished.push((caller, true))
+                    } else {
+                        let new = Stream { outside: true, first: [bytes_of(greeting)], ..Stream.new(0, STREAM, caller) }
+                        s.call(move new, port)
+                    }
+                }
+                // The next caller makes us look again if it was about one bad connection.
+                .Err(_) => return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_loopback(at: std.sys.SocketAddr) -> bool {
+    match at {
+        .V4 { ip, .. } => ip.bits() >> 24 == 127
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST
+    }
+}
+
+/// Passes on the first `size` bytes of `letter`, which `sender` sent to the publication `key`. All of
+/// a sender's datagrams use one connection.
+priv fn Streams.take_letter(mut s: Streams, key: u64, fd: i32, sender: std.sys.SocketAddr, size: u64, port: u32, greeting: str) {
+    let name = sender_name(key, sender)
+    if s.senders.lookup(name) is .Some(known) {
+        if s.index.lookup(known) is .Some(i) {
+            if s.all[i].phase == .Calling {
+                if s.all[i].first.len() < EARLY_MAX { s.all[i].first.push(bytes_of(s.letter.view_range(0, size))) }
+            } else {
+                s.send_letter(i, size)
+            }
+            return
+        }
+    }
+    let first: Vec<std.bytes.Bytes> = [bytes_of(greeting), bytes_of(s.letter.view_range(0, size))]
+    let new = Stream { sender: .Some(sender), publisher: key, first, ..Stream.new(0, DATAGRAMS, fd) }
+    let made = s.call(move new, port)
+    s.senders.insert(name, made)
+}
+
+/// How many datagrams from one sender can wait for the guest to answer.
+const EARLY_MAX: u64 = 64
+
+fn sender_name(key: u64, sender: std.sys.SocketAddr) -> str {
+    match sender {
+        .V4 { ip, port } => "$key ${ip.bits()} $port"
+        .V6 { ip, port, .. } => "$key $ip $port"
+    }
+}
+
+fn bytes_of(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(text)
+    out
+}
+
+/// Sends the guest the first `size` bytes of `letter` as one message, unless it has no room.
+priv fn Streams.send_letter(mut s: Streams, i: u64, size: u64) {
+    if s.all[i].phase != .Open || s.all[i].credit().to_u64() < size || s.waiting.len() >= WAITING_MAX { return }
+    let text = bytes_of(s.letter.view_range(0, size))
+    s.say(i, text.view_of())
+}
+
+/// Reads datagrams for the guest. Returns whether there may be more.
+fn Streams.deliver_letters(mut s: Streams, i: u64) -> bool needs { bus.Sockets } {
+    for _ in 0..TURN_MAX {
+        if s.waiting.len() >= WAITING_MAX { return true }
+        let got = try bus.Sockets.read_bytes(s.all[i].fd, mut s.letter.slice_mut(1, LETTER_MAX))
+        match got {
+            .Ok(size) => s.send_letter(i, size + 1)
+            .Err(.WouldBlock) => {
+                s.all[i].readable = false
+                return false
+            }
+            // The other side answered that it's not there. It may be later.
+            .Err(_) => {}
+        }
+    }
+    true
+}
+
+/// Sends what the guest wrote as one datagram. They can get lost anyway, so failures don't matter.
+fn Streams.post_letter(mut s: Streams, i: u64, len: u64, whole: bool) needs { bus.Ram, bus.Sockets } {
+    let part = std.bytes.Bytes.new()
+    if s.all[i].backlog.len() + len > LETTER_MAX || !take_front(mut s.chain.readable, mut part, len) {
+        s.give_up(i)
+        return
+    }
+    s.all[i].passed_on = s.all[i].passed_on.wrapping_add(len.to_u32())
+    if !whole || !s.all[i].backlog.is_empty() {
+        s.all[i].backlog.push_bytes(part.view_of())
+        if whole { part = std.mem.replace(mut s.all[i].backlog, std.bytes.Bytes.new()) }
+    }
+    if whole && !part.is_empty() {
+        let text = part.view_range(1, part.len())
+        match s.all[i].sender {
+            .Some(to) => { let _ = (try bus.Sockets.send_to(s.all[i].fd, to, text)).ok() }
+            .None => { let _ = (try bus.Sockets.write_bytes(s.all[i].fd, text)).ok() }
+        }
+    }
+    s.report(i)
+}
+
+/// The largest datagram, and the byte before it.
+const LETTER_MAX: u64 = 65536

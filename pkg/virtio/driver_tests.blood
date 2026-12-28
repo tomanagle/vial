@@ -1,0 +1,68 @@
+namespace virtio
+
+/// The guest's side of one queue, for tests. Its rings come first, then its buffers.
+@derive(Copy)
+struct Driver {
+    base: u64
+    next_descriptor: u16
+    submitted: u16
+}
+
+const DRIVER_SIZE: u16 = 8
+
+fn Driver.new(base: u64) -> Driver { Driver { base, next_descriptor: 0, submitted: 0 } }
+
+fn Driver.setup(d: Driver) -> Setup {
+    Setup { size: DRIVER_SIZE, ready: true, descriptors: d.base, available: d.base + 0x100, used: d.base + 0x200 }
+}
+
+/// Where buffer `i` of this queue lives. Each has 4 KB.
+fn Driver.buffer(d: Driver, i: u64) -> u64 { d.base + 0x1000 + i * 0x1000 }
+
+fn describe(table: u64, index: u16, at: u64, len: u32, flags: u16) needs { bus.Ram } {
+    let entry = table + index.to_u64() * 16
+    bus.Ram.store_u64_le(entry, at)
+    bus.Ram.store_u32_le(entry + 8, len)
+    bus.Ram.store_u16_le(entry + 12, flags)
+    bus.Ram.store_u16_le(entry + 14, index + 1)
+}
+
+/// Queues one request of `readable` then `writable` buffers.
+fn Driver.submit(mut d: Driver, readable: [bus.Span], writable: [bus.Span]) needs { bus.Ram } {
+    let count = readable.len() + writable.len()
+    if d.next_descriptor.to_u64() + count > DRIVER_SIZE.to_u64() { d.next_descriptor = 0 }
+    let head = d.next_descriptor
+    for i in 0..count {
+        let span = if i < readable.len() { readable[i] } else { writable[i - readable.len()] }
+        let direction = if i < readable.len() { 0u16 } else { WRITABLE }
+        let link = if i + 1 < count { HAS_NEXT } else { 0u16 }
+        describe(d.base, d.next_descriptor, span.at, span.len.to_u32(), direction | link)
+        d.next_descriptor += 1
+    }
+    d.offer(head)
+}
+
+/// Puts a chain that starts at `head` in the available ring.
+fn Driver.offer(mut d: Driver, head: u16) needs { bus.Ram } {
+    bus.Ram.store_u16_le(d.base + 0x104 + (d.submitted % DRIVER_SIZE).to_u64() * 2, head)
+    d.submitted += 1
+    bus.Ram.store_u16_le(d.base + 0x102, d.submitted)
+}
+
+/// Whether the device wants to be told about the last chain. It knows about all before that one.
+fn Driver.must_notify(d: Driver) -> bool needs { bus.Ram } {
+    bus.Ram.load_u16_le(d.base + 0x204 + DRIVER_SIZE.to_u64() * 8) == d.submitted.wrapping_sub(1)
+}
+
+/// How many requests have come back.
+fn Driver.returned(d: Driver) -> u16 needs { bus.Ram } { bus.Ram.load_u16_le(d.base + 0x202) }
+
+/// How many bytes the device says it wrote for the `i`th request that came back.
+fn Driver.written(d: Driver, i: u64) -> u32 needs { bus.Ram } {
+    bus.Ram.load_u32_le(d.base + 0x204 + i % DRIVER_SIZE.to_u64() * 8 + 4)
+}
+
+/// Asks for an interrupt when the count of returned requests passes `at`.
+fn Driver.want_interrupt_after(d: Driver, at: u16) needs { bus.Ram } {
+    bus.Ram.store_u16_le(d.base + 0x104 + DRIVER_SIZE.to_u64() * 2, at)
+}

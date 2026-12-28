@@ -1,0 +1,288 @@
+namespace virtio
+
+/// The registers of a virtio device, version 1.x over memory-mapped I/O, and the handover between
+/// the CPU threads that touch them and the one worker thread that moves the data.
+pub linear struct Device {
+    priv regs: std.sync.Mutex<Regs>
+    /// Reasons the guest hasn't acknowledged yet for holding the interrupt line high.
+    priv pending: std.sync.Mutex<u32>
+    priv line: u32
+    priv phase: std.sync.Atomic<u32>
+    /// Rung when the worker has let go of the guest's queues.
+    priv let_go: std.sync.Semaphore
+}
+
+pub fn Device.free(move d: Device) {
+    let Device { regs, pending, .. } = move d
+    let _ = std.sync.Mutex.into_inner(move regs)
+    let _ = std.sync.Mutex.into_inner(move pending)
+}
+
+/// What the caller has to do after a register write.
+@derive(Copy, Eq)
+pub enum Effect {
+    Nothing
+    /// Wake the worker.
+    Wake
+    /// Wake the worker, then call `Device.wait_until_idle`.
+    Retire
+}
+
+/// What happened to the device since the worker last asked.
+@derive(Copy, Eq)
+pub enum Change { Nothing, Started, Retired }
+
+struct Regs {
+    kind: u32
+    offered: u64
+    config: std.bytes.Bytes
+    accepted: u64
+    offered_page: u32
+    accepted_page: u32
+    status: u32
+    selected: u32
+    largest: u16
+    queues: Vec<Setup>
+    /// Addresses that the device has besides its registers, with number `SHARED_NUMBER`.
+    shared: bus.Span
+    shared_selected: u32
+}
+
+/// Where the guest put a queue.
+@derive(Copy, Eq)
+pub struct Setup {
+    pub size: u16 = 0
+    pub ready: bool = false
+    pub descriptors: u64 = 0
+    pub available: u64 = 0
+    pub used: u64 = 0
+}
+
+/// The most entries that a queue can have, in devices that don't need more.
+pub const QUEUE_MAX: u16 = 256
+
+/// Modern devices only, which every current Linux supports.
+pub const FEATURE_VERSION_1: u64 = 1 << 32
+pub const FEATURE_INDIRECT: u64 = 1 << 28
+/// Lets each side say when it next wants to hear from the other.
+pub const FEATURE_EVENT_INDEX: u64 = 1 << 29
+
+const STATUS_DRIVER_OK: u32 = 4
+const STATUS_FEATURES_OK: u32 = 8
+
+const IDLE: u32 = 0
+const STARTING: u32 = 1
+const RUNNING: u32 = 2
+const RETIRING: u32 = 3
+
+/// Where the guest writes the number of a queue that has something for the device.
+pub const NOTIFY: u64 = 0x050
+
+/// The only number that any device has for this. It's what graphics cards call memory that the host can see.
+const SHARED_NUMBER: u32 = 1
+
+const PENDING_QUEUE: u32 = 1
+/// `virt`
+const MAGIC: u32 = 0x74726976
+/// `VIAL`
+const VENDOR: u32 = 0x4c414956
+const CONFIG: u64 = 0x100
+
+/// A device of virtio type `kind` that interrupts on `line`. The guest reads `config` as is.
+/// `features` are those that it has besides what they all do, and `largest` is how many entries its
+/// queues can have.
+pub fn Device.new(kind: u32, line: u32, features: u64, queues: u64, largest: u16, move config: std.bytes.Bytes) -> Device {
+    Device {
+        regs: std.sync.Mutex.new(Regs {
+            kind
+            offered: features | FEATURE_VERSION_1 | FEATURE_INDIRECT
+            config
+            accepted: 0
+            offered_page: 0
+            accepted_page: 0
+            status: 0
+            selected: 0
+            largest
+            queues: Vec.filled(queues, Setup {})
+            shared: bus.Span { at: 0, len: 0 }
+            shared_selected: 0
+        })
+        pending: std.sync.Mutex.new(0u32)
+        line
+        phase: std.sync.Atomic.new(IDLE)
+        let_go: std.sync.Semaphore.new(0)
+    }
+}
+
+/// Tells the guest about addresses where it finds memory that it shares with the device. Call it before the guest runs.
+pub fn Device.share(d: Device, shared: bus.Span) { d.regs.with { mut r => r.shared = shared } }
+
+/// Reads `size` bytes of register space, as the guest sees it.
+pub fn Device.read(d: Device, offset: u64, size: u32) -> u64 {
+    if offset == 0x060 { return d.pending.with { mut p => p }.to_u64() }
+    d.regs.with { mut r => if offset >= CONFIG { r.read_config(offset - CONFIG, size) } else { r.read(offset).to_u64() } }
+}
+
+pub fn Device.write(d: Device, offset: u64, value: u32) -> Effect needs { bus.Irq } {
+    match offset {
+        NOTIFY => .Wake
+        0x064 => {
+            let line = d.line
+            d.pending.with { mut p =>
+                p = p & ~value
+                if p == 0 { bus.Irq.set(line, false) }
+            }
+            .Nothing
+        }
+        0x070 => d.write_status(value)
+        _ => {
+            d.regs.with { mut r => r.write(offset, value) }
+            .Nothing
+        }
+    }
+}
+
+priv fn Device.write_status(d: Device, value: u32) -> Effect needs { bus.Irq } {
+    if value == 0 {
+        d.regs.with { mut r => r.reset() }
+        let busy = d.phase.swap(RETIRING, .AcqRel) != IDLE
+        if !busy { d.phase.store(IDLE, .Release) }
+        let line = d.line
+        d.pending.with { mut p =>
+            p = 0
+            bus.Irq.set(line, false)
+        }
+        return if busy { .Retire } else { .Nothing }
+    }
+    let started = d.regs.with { mut r => r.advance(value) }
+    if !started { return .Nothing }
+    d.phase.store(STARTING, .Release)
+    .Wake
+}
+
+/// Returns once the worker has stopped using the guest's memory.
+pub fn Device.wait_until_idle(d: Device) { d.let_go.acquire(1) }
+
+/// For the worker: what to do before looking at the queues. After `.Retired`, drop them and call
+/// `Device.release`.
+pub fn Device.changes(d: Device) -> Change {
+    let r = d.phase.compare_exchange(STARTING, RUNNING, .AcqRel, .Acquire)
+    if r.1 { return .Started }
+    if r.0 == RETIRING { .Retired } else { .Nothing }
+}
+
+/// For the worker: says that it no longer touches the queues. Also call it on the way out.
+pub fn Device.release(d: Device) {
+    d.phase.store(IDLE, .Release)
+    d.let_go.release(1)
+}
+
+/// The queue at `index`, as the guest set it up.
+pub fn Device.queue(d: Device, index: u64) -> Queue {
+    let accepted = d.regs.with { mut r => r.accepted }
+    let setup = d.regs.with { mut r => r.queues[index] }
+    Queue.open(setup, accepted & FEATURE_EVENT_INDEX != 0)
+}
+
+/// Tells the guest that a queue has something for it.
+pub fn Device.interrupt(d: Device) needs { bus.Irq } {
+    let line = d.line
+    d.pending.with { mut p =>
+        // While it's still set, the line is high and the guest has yet to look.
+        if p & PENDING_QUEUE == 0 {
+            p = p | PENDING_QUEUE
+            bus.Irq.set(line, true)
+        }
+    }
+}
+
+priv fn Regs.reset(mut r: Regs) {
+    r.accepted = 0
+    r.offered_page = 0
+    r.accepted_page = 0
+    r.status = 0
+    r.selected = 0
+    for q in mut r.queues { q = Setup {} }
+}
+
+/// Moves the setup handshake along. True when the guest has just finished it.
+priv fn Regs.advance(mut r: Regs, value: u32) -> bool {
+    let was = r.status
+    r.status = value
+    let acceptable = r.accepted & ~r.offered == 0 && r.accepted & FEATURE_VERSION_1 != 0
+    if !acceptable { r.status = r.status & ~STATUS_FEATURES_OK }
+    r.status & STATUS_DRIVER_OK != 0 && was & STATUS_DRIVER_OK == 0
+}
+
+priv fn Regs.read(r: Regs, offset: u64) -> u32 {
+    match offset {
+        0x000 => MAGIC
+        0x004 => 2
+        0x008 => r.kind
+        0x00c => VENDOR
+        0x010 => page(r.offered, r.offered_page)
+        0x034 => if r.selected.to_u64() < r.queues.len() { r.largest.to_u32() } else { 0 }
+        0x044 => if r.selected.to_u64() < r.queues.len() && r.queues[r.selected.to_u64()].ready { 1 } else { 0 }
+        0x070 => r.status
+        0x0b0 => page(r.shared_part().len, 0)
+        0x0b4 => page(r.shared_part().len, 1)
+        0x0b8 => page(r.shared_part().at, 0)
+        0x0bc => page(r.shared_part().at, 1)
+        _ => 0
+    }
+}
+
+/// The shared memory that the guest asks about. Where there's none, everything reads as all ones.
+priv fn Regs.shared_part(r: Regs) -> bus.Span {
+    if r.shared_selected == SHARED_NUMBER && r.shared.len > 0 { r.shared } else { bus.Span { at: std.u64.MAX, len: std.u64.MAX } }
+}
+
+priv fn page(bits: u64, index: u32) -> u32 {
+    match index {
+        0 => bits.to_u32()
+        1 => (bits >> 32).to_u32()
+        _ => 0
+    }
+}
+
+priv fn Regs.read_config(r: Regs, offset: u64, size: u32) -> u64 {
+    let v: u64 = 0
+    for i in 0..size.to_u64() {
+        if offset + i < r.config.len() { v = v | r.config.byte(offset + i).to_u64() << i * 8 }
+    }
+    v
+}
+
+priv fn Regs.write(mut r: Regs, offset: u64, value: u32) {
+    match offset {
+        0x014 => { r.offered_page = value }
+        0x020 => {
+            if r.accepted_page == 0 { r.accepted = low(r.accepted, value) }
+            if r.accepted_page == 1 { r.accepted = high(r.accepted, value) }
+        }
+        0x024 => { r.accepted_page = value }
+        0x030 => { r.selected = value }
+        0x0ac => { r.shared_selected = value }
+        _ => {
+            let i = r.selected.to_u64()
+            if i < r.queues.len() { r.queues[i] = r.queues[i].with(offset, value, r.largest) }
+        }
+    }
+}
+
+priv fn Setup.with(s: Setup, offset: u64, value: u32, largest: u16) -> Setup {
+    match offset {
+        0x038 => Setup { size: if value <= largest.to_u32() { value.to_u16() } else { 0 }, ..s }
+        0x044 => Setup { ready: value & 1 == 1, ..s }
+        0x080 => Setup { descriptors: low(s.descriptors, value), ..s }
+        0x084 => Setup { descriptors: high(s.descriptors, value), ..s }
+        0x090 => Setup { available: low(s.available, value), ..s }
+        0x094 => Setup { available: high(s.available, value), ..s }
+        0x0a0 => Setup { used: low(s.used, value), ..s }
+        0x0a4 => Setup { used: high(s.used, value), ..s }
+        _ => s
+    }
+}
+
+priv fn low(whole: u64, half: u32) -> u64 { whole & 0xffffffff00000000 | half.to_u64() }
+priv fn high(whole: u64, half: u32) -> u64 { whole & 0xffffffff | half.to_u64() << 32 }

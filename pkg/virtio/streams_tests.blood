@@ -1,0 +1,564 @@
+namespace virtio
+
+/// The guest's vsock driver, for tests: it posts buffers, reads packets from them, and sends its own.
+@derive(Copy)
+struct Guest {
+    inbox: Driver
+    outbox: Driver
+    seen: u16
+}
+
+const GUEST: u64 = 3
+const PORT: u32 = 1024
+const BUFFER: u64 = 1024
+
+fn Guest.start(mut s: Streams) -> Guest {
+    let g = Guest { inbox: Driver.new(bus.FAKE_BASE), outbox: Driver.new(bus.FAKE_BASE + 0x20000), seen: 0 }
+    s.open(Queue.open(g.inbox.setup(), true), Queue.open(g.outbox.setup(), true))
+    g
+}
+
+/// Offers `n` buffers to fill. There are 8 in all.
+fn Guest.offer(mut g: Guest, n: u64) needs { bus.Ram } {
+    for _ in 0..n {
+        let at = g.inbox.buffer((g.inbox.submitted % DRIVER_SIZE).to_u64())
+        g.inbox.submit([], [bus.Span { at, len: BUFFER }])
+    }
+}
+
+/// The next packet that arrived, and its data.
+fn Guest.receive(mut g: Guest) -> Option<(Packet, std.bytes.Bytes)> needs { bus.Ram } {
+    if g.seen == g.inbox.returned() { return .None }
+    let slot = (g.seen % DRIVER_SIZE).to_u64()
+    let size = g.inbox.written(slot).to_u64()
+    g.seen += 1
+    let header = std.bytes.Bytes.zeroed(PACKET_HEADER)
+    let data = std.bytes.Bytes.zeroed(size - PACKET_HEADER)
+    let at = g.inbox.buffer(slot)
+    try {
+        bus.Ram.copy_out(at, mut header.slice_mut(0, PACKET_HEADER))?
+        bus.Ram.copy_out(at + PACKET_HEADER, mut data.slice_mut(0, size - PACKET_HEADER))?
+    } catch {
+        bus.Error.OutOfRange => return .None
+        bus.Error.WouldBlock => return .None
+        bus.Error.Refused { .. } => return .None
+    }
+    .Some((Packet.parse(header.view_of()), data))
+}
+
+/// Sends a packet about the connection that `call` opened.
+fn Guest.send(mut g: Guest, call: Packet, op: u16, flags: u32, window: u32, consumed: u32, data: [u8]) needs { bus.Ram } {
+    let p = Packet {
+        source: GUEST
+        target: HOST
+        source_port: call.target_port
+        target_port: call.source_port
+        kind: call.kind
+        op
+        flags
+        window
+        consumed
+        len: data.len().to_u32()
+    }
+    let bytes = std.bytes.Bytes.new()
+    p.encode(mut bytes)
+    bytes.push_bytes(data)
+    let at = g.outbox.buffer((g.outbox.submitted % DRIVER_SIZE).to_u64())
+    let _ = (try bus.Ram.copy_in(at, bytes.view_of())).ok()
+    g.outbox.submit([bus.Span { at, len: bytes.len() }], [])
+}
+
+/// Sends what's in these places of its memory.
+fn Guest.send_from(mut g: Guest, call: Packet, data: [bus.Span]) needs { bus.Ram } {
+    let size = total(data)
+    let header = Packet { source: GUEST, target: HOST, source_port: call.target_port, target_port: call.source_port, kind: call.kind, op: OP_DATA, window: 4096, len: size.to_u32() }
+    let bytes = std.bytes.Bytes.new()
+    header.encode(mut bytes)
+    let at = g.outbox.buffer((g.outbox.submitted % DRIVER_SIZE).to_u64())
+    let _ = (try bus.Ram.copy_in(at, bytes.view_of())).ok()
+    let spans: Vec<bus.Span> = [bus.Span { at, len: bytes.len() }]
+    for span in data { spans.push(span) }
+    g.outbox.submit(spans.view_of(), [])
+}
+
+/// Opens a connection and returns the packet that asked for it.
+fn Guest.accept(mut g: Guest, mut s: Streams, window: u32) -> Packet needs { bus.Ram, bus.Sockets } {
+    s.connect(7, PORT)
+    g.offer(4)
+    s.settle_down()
+    let call = g.next()
+    g.send(call, OP_RESPONSE, 0, window, 0, b"")
+    s.settle_down()
+    call
+}
+
+/// The next packet that arrived, or an empty one.
+fn Guest.next(mut g: Guest) -> Packet needs { bus.Ram } {
+    match g.receive() {
+        .Some((p, _)) => p
+        .None => Packet { source: 0, target: 0, source_port: 0, target_port: 0, op: 0 }
+    }
+}
+
+/// What a watch would tell about the socket of the first stream.
+fn readable(s: Streams) -> bus.News {
+    bus.News { token: s.all[0].key, readable: true, writable: false, hangup: false, error: false, bytes: 0 }
+}
+
+fn writable(s: Streams) -> bus.News { bus.News { readable: false, writable: true, ..readable(s) } }
+
+/// Has the first stream's socket become ready to read, and the streams do what follows.
+fn Streams.hear(mut s: Streams) needs { bus.Ram, bus.Sockets } {
+    s.wake(readable(s))
+    s.settle_down()
+}
+
+/// Takes turns until there's nothing more to do.
+fn Streams.settle_down(mut s: Streams) needs { bus.Ram, bus.Sockets } { while s.more() {} }
+
+/// Takes a turn some time after the last one. Returns whether there's more to do right away.
+fn Streams.more(mut s: Streams) -> bool needs { bus.Ram, bus.Sockets } { s.turn(s.now + SOON) == 0 }
+
+test "a header survives the trip" {
+    let p = Packet { source: 2, target: 3, source_port: 4, target_port: 5, len: 6, op: 7, flags: 8, window: 9, consumed: 10 }
+    let b = std.bytes.Bytes.new()
+    p.encode(mut b)
+    assert b.len() == PACKET_HEADER && Packet.parse(b.view_of()) == p
+}
+
+test "a connection carries bytes both ways" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        assert call.op == OP_REQUEST && call.target_port == PORT && call.source == HOST && call.target == GUEST
+        assert s.all[0].can_send() && s.take_added()[0] == (7, s.all[0].key)
+
+        bus.Outside.feed(b"to the guest")
+        s.hear()
+        let got = g.receive()
+        assert got is .Some((p, data)) && p.op == OP_DATA && p.len == 12 && data.view_of() == b"to the guest"
+
+        g.send(call, OP_DATA, 0, 4096, 12, b"to the host")
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"to the host"
+    }
+}
+
+test "a read that stops early isn't the end" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let _ = g.accept(mut s, 4096)
+        bus.Outside.feed(b"before, after")
+        bus.Outside.stop_after(7)
+        // We hear about it once.
+        s.wake(bus.News { bytes: 13, ..readable(s) })
+        s.settle_down()
+        assert g.receive() is .Some((_, first)) && first.view_of() == b"before,"
+        assert g.receive() is .Some((_, second)) && second.view_of() == b" after"
+    }
+}
+
+test "the host sends no more than the guest can hold" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 5)
+        bus.Outside.feed(b"abcdefgh")
+        s.hear()
+        assert g.receive() is .Some((p, _)) && p.len == 5
+        assert g.receive() is .None && !s.all[0].can_send()
+        g.send(call, OP_WINDOW_UPDATE, 0, 5, 5, b"")
+        s.settle_down()
+        assert g.receive() is .Some((p, data)) && data.view_of() == b"fgh"
+    }
+}
+
+test "a full host socket holds data back in order" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        bus.Outside.set_room(3)
+        g.send(call, OP_DATA, 0, 4096, 0, b"abcde")
+        g.send(call, OP_DATA, 0, 4096, 0, b"fgh")
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"abc" && !s.all[0].backlog.is_empty()
+        bus.Outside.set_room(100)
+        s.wake(writable(s))
+        assert bus.Outside.sent().view_of() == b"abcdefgh" && s.all[0].backlog.is_empty()
+    }
+}
+
+test "packets that arrive together reach the host together" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        let before = g.outbox.returned()
+        g.send(call, OP_DATA, 0, 4096, 0, b"one ")
+        g.send(call, OP_DATA, 0, 4096, 0, b"two ")
+        g.send(call, OP_DATA, 0, 4096, 0, b"three")
+        let taken = s.from_guest.pop(mut s.chain) && s.receive() && s.from_guest.pop(mut s.chain) && s.receive()
+        // The guest mustn't use that memory again before the host has it.
+        assert taken && bus.Outside.sent().is_empty() && g.outbox.returned() == before
+        assert s.bundle.heads.len() == 2 && s.all[0].passed_on == 0
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"one two three" && g.outbox.returned() == before + 3
+        assert s.all[0].passed_on == 13 && s.bundle.heads.is_empty() && s.bundle.len == 0
+    }
+}
+
+/// Has the host program write small pieces in quick succession, until the stream gathers them. Returns the time after that.
+fn Guest.gather(mut g: Guest, mut s: Streams) -> u64 needs { bus.Ram, bus.Sockets, bus.Outside } {
+    let now = s.now + SOON
+    for _ in 0..PIECES {
+        assert !s.all[0].gathers
+        now += 1000
+        bus.Outside.feed(b"piece")
+        s.wake(readable(s))
+        let _ = s.turn(now)
+        assert g.receive() is .Some((_, data)) && data.view_of() == b"piece"
+        g.offer(1)
+    }
+    assert s.all[0].gathers && s.take_retuned() == [(7, s.all[0].key, ENOUGH)]
+    now
+}
+
+test "after many small pieces it looks for more by itself" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let _ = g.accept(mut s, 4096)
+        let now = g.gather(mut s)
+        bus.Outside.feed(b"nobody tells us")
+        // It says for how long there's nothing to do.
+        assert s.turn(now + 1) == MOMENT - 1 && g.receive() is .None
+        assert s.turn(now + MOMENT - 1) == 1 && g.receive() is .None
+        assert s.turn(now + MOMENT) == MOMENT
+        assert g.receive() is .Some((_, data)) && data.view_of() == b"nobody tells us"
+
+        // Once nothing came for a moment, it wants to hear about everything again.
+        assert s.turn(now + 2 * MOMENT) == bus.FOREVER && !s.all[0].gathers
+        assert s.take_retuned() == [(7, s.all[0].key, 1)] && s.gathering.len() == 1
+        assert s.turn(now + MOMENT + SOON) == bus.FOREVER && s.gathering.is_empty() && s.take_retuned().is_empty()
+    }
+}
+
+test "news about the end arrives while it gathers" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let _ = g.accept(mut s, 4096)
+        let now = g.gather(mut s)
+        bus.Outside.feed(b"the last piece")
+        bus.Outside.end_input()
+        s.wake(bus.News { bytes: 14, hangup: true, ..readable(s) })
+        let _ = s.turn(now + 1)
+        assert g.receive() is .Some((_, data)) && data.view_of() == b"the last piece"
+        assert g.next().op == OP_SHUTDOWN
+        assert s.turn(now + 2) == bus.FOREVER && s.turn(now + 2 * MOMENT) == bus.FOREVER
+    }
+}
+
+test "it doesn't gather while the guest answers, or when pieces are slow or large" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        let now = g.gather(mut s)
+        g.send(call, OP_DATA, 0, 4096, 5 * PIECES, b"an answer")
+        let _ = s.turn(now + 1)
+        assert !s.all[0].gathers && s.all[0].pieces == 0
+        assert s.take_retuned() == [(7, s.all[0].key, 1)]
+
+        for n in 0..2 * PIECES {
+            s.now = now + MOMENT * (n.to_u64() + 1)
+            s.count_piece(0, 5)
+        }
+        for _ in 0..2 * PIECES { s.count_piece(0, LOT) }
+        assert !s.all[0].gathers && s.take_retuned().is_empty()
+        for _ in 0..PIECES { s.count_piece(0, LOT - 1) }
+        assert s.all[0].gathers
+    }
+}
+
+test "a stream that gathers waits until the guest has room" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 5 * PIECES)
+        let now = g.gather(mut s)
+        bus.Outside.feed(b"later")
+        assert s.turn(now + MOMENT) == bus.FOREVER && g.receive() is .None
+        g.send(call, OP_WINDOW_UPDATE, 0, 4096, 5 * PIECES, b"")
+        assert s.turn(now + 5 * MOMENT) == MOMENT
+        assert g.receive() is .Some((_, data)) && data.view_of() == b"later"
+        // One that's gone isn't looked at any more, and nobody asks for news about it.
+        s.stop_gathering(0)
+        s.remove(0, false)
+        assert s.take_retuned().is_empty() && s.turn(now + 9 * MOMENT) == bus.FOREVER && s.gathering.is_empty()
+    }
+}
+
+test "it stays awake for the next message only while they come quickly" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        g.offer(8)
+        let now = s.now + SOON
+        // One in each direction in turn, like questions and answers.
+        for n in 0..STEADY + 1 {
+            assert s.turn(now) == bus.FOREVER
+            now += SOON - 1
+            if n % 2 == 0 {
+                g.send(call, OP_DATA, 0, 4096, 0, b"question")
+            } else {
+                bus.Outside.feed(b"answer")
+                s.wake(readable(s))
+            }
+            assert s.turn(now) == if n == STEADY { 0 } else { bus.FOREVER }
+        }
+        // It doesn't ask the guest to wake it meanwhile.
+        g.send(call, OP_DATA, 0, 4096, 0, b"question")
+        assert !g.outbox.must_notify()
+        assert s.turn(now + SOON - 1) == 0 && s.turn(now + 2 * SOON - 2) == 0
+        assert s.turn(now + 2 * SOON - 1) == bus.FOREVER
+        g.send(call, OP_DATA, 0, 4096, 0, b"question")
+        assert g.outbox.must_notify()
+
+        // From now on it has to see them come quickly again.
+        assert s.turn(now + 3 * SOON) == bus.FOREVER && s.steady == 0
+        for n in 1..10 {
+            g.send(call, OP_DATA, 0, 4096, 0, b"question")
+            assert s.turn(now + (3 + n) * SOON) == bus.FOREVER
+        }
+    }
+}
+
+test "after a lot of data it looks for more before it asks to be told" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        g.send(call, OP_DATA, 0, 4096, 0, b"a little")
+        assert !s.more() && !s.more()
+
+        s.quiet = 0
+        for _ in 0..LINGER - 1 { assert s.more() }
+        // Something small in between doesn't make it wait longer.
+        assert !s.more() && !s.more()
+        s.quiet = 0
+        g.send(call, OP_DATA, 0, 4096, 0, b" more")
+        assert s.more() && bus.Outside.sent().view_of() == b"a little more" && s.quiet == 1
+    }
+}
+
+test "only a socket that keeps up gets the wide window" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        assert call.window == WINDOW
+        // One that was full in between starts over.
+        s.all[0].taken = WIDE_AFTER - 4
+        bus.Outside.set_room(3)
+        g.send(call, OP_DATA, 0, 4096, 0, b"full")
+        s.settle_down()
+        bus.Outside.set_room(100)
+        s.wake(writable(s))
+        assert s.all[0].taken == 0 && s.all[0].room == WINDOW
+
+        s.all[0].taken = WIDE_AFTER - 4
+        g.send(call, OP_DATA, 0, 4096, 0, b"fast")
+        g.send(call, OP_WINDOW_REQUEST, 0, 4096, 0, b"")
+        s.settle_down()
+        assert g.next().window == WIDE_WINDOW && bus.Outside.sent().view_of() == b"fullfast"
+    }
+}
+
+test "the guest hears about new room before the host takes everything it has" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        let before = g.outbox.returned()
+        // Half a bundle at a time. It doesn't matter what's in there.
+        let piece = bus.Span { at: bus.FAKE_BASE, len: BUNDLE_MAX / 4 }
+        let head = g.outbox.next_descriptor
+        g.send_from(call, [piece, piece])
+        for _ in 1..2 * NEWS_MAX { g.outbox.offer(head) }
+        g.send(call, OP_DATA, 0, 4096, 0, b"later")
+        let most = NEWS_MAX * BUNDLE_MAX
+        assert s.more() && bus.Outside.sent().len() == most && g.outbox.returned() == before + 6
+        for n in 0..NEWS_MAX {
+            let news = g.next()
+            assert news.op == OP_WINDOW_UPDATE && news.consumed.to_u64() == (n + 1) * BUNDLE_MAX
+        }
+        s.settle_down()
+        let all = bus.Outside.sent()
+        assert all.view_range(most, all.len()) == b"later" && g.outbox.returned() == before + 7
+    }
+}
+
+test "only packets of one connection go together" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let first = g.accept(mut s, 4096)
+        let second = g.accept(mut s, 4096)
+        g.send(first, OP_DATA, 0, 4096, 0, b"a")
+        g.send(second, OP_DATA, 0, 4096, 0, b"b")
+        g.send(first, OP_DATA, 0, 4096, 0, b"c")
+        g.send(first, OP_SHUTDOWN, WONT_SEND | WONT_RECEIVE, 4096, 0, b"")
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"abc" && s.len() == 1 && s.all[0].passed_on == 1
+    }
+}
+
+test "a guest that lies after good packets loses only what's wrong" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        g.send(call, OP_DATA, 0, 4096, 0, b"good")
+        g.send(call, OP_DATA, 0, 4096, 0, b"bad")
+        bus.Ram.store_u32_le(g.outbox.buffer(2) + 24, 4000)
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"good" && s.len() == 0 && g.next().op == OP_RESET
+        assert g.outbox.returned() == 3
+    }
+}
+
+test "each side can finish on its own" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        bus.Outside.end_input()
+        s.hear()
+        assert g.receive() is .Some((p, _)) && p.op == OP_SHUTDOWN && p.flags == WONT_SEND
+        g.send(call, OP_DATA, 0, 4096, 0, b"late answer")
+        g.send(call, OP_SHUTDOWN, WONT_SEND, 4096, 0, b"")
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"late answer" && bus.Outside.output_ended()
+        assert s.finished.is_empty()
+        g.send(call, OP_SHUTDOWN, WONT_SEND | WONT_RECEIVE, 4096, 0, b"")
+        s.settle_down()
+        assert g.receive() is .Some((p, _)) && p.op == OP_RESET
+        assert s.len() == 0 && s.finished.len() == 1
+    }
+}
+
+test "the last data still arrives after the guest leaves" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        bus.Outside.set_room(1)
+        g.send(call, OP_DATA, 0, 4096, 0, b"bye")
+        g.send(call, OP_SHUTDOWN, WONT_SEND | WONT_RECEIVE, 4096, 0, b"")
+        s.settle_down()
+        assert s.finished.is_empty() && s.all[0].phase == .Leaving
+        bus.Outside.set_room(100)
+        s.wake(writable(s))
+        assert bus.Outside.sent().view_of() == b"bye" && s.finished.len() == 1
+    }
+}
+
+test "a refused call closes the host's socket" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        s.connect(7, PORT)
+        g.offer(1)
+        s.settle_down()
+        let call = g.next()
+        g.send(call, OP_RESET, 0, 0, 0, b"")
+        s.settle_down()
+        assert s.len() == 0 && s.finished.len() == 1 && s.finished[0] == (7, false)
+    }
+}
+
+test "packets about unknown connections are refused" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        g.offer(2)
+        let stray = Packet { source: HOST, target: GUEST, source_port: 9, target_port: 8, op: 0 }
+        g.send(stray, OP_REQUEST, 0, 0, 0, b"")
+        s.settle_down()
+        assert g.receive() is .Some((p, _)) && p.op == OP_RESET && p.source_port == 9 && p.target_port == 8
+        g.send(stray, OP_RESET, 0, 0, 0, b"")
+        s.settle_down()
+        assert g.receive() is .None
+    }
+}
+
+test "a guest that lies about a packet's size loses the connection" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let call = g.accept(mut s, 4096)
+        g.send(call, OP_DATA, 0, 4096, 0, b"abc")
+        // The length field of the packet just queued.
+        bus.Ram.store_u32_le(g.outbox.buffer(1) + 24, 4000)
+        s.settle_down()
+        assert g.receive() is .Some((p, _)) && p.op == OP_RESET
+        assert s.len() == 0 && bus.Outside.sent().is_empty()
+    }
+}
+
+test "a reset device drops every connection" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [])
+        let g = Guest.start(mut s)
+        let _ = g.accept(mut s, 4096)
+        s.connect(8, PORT)
+        s.shut()
+        assert s.len() == 0 && s.finished.len() == 2
+        s.settle_down()
+    }
+}
+
+test "a call from the guest starts the program for that port" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [.Program { port: 20, words: ["fetch"] }])
+        let g = Guest.start(mut s)
+        g.offer(4)
+        let call = Packet { source: HOST, target: GUEST, source_port: 20, target_port: 4000, op: 0 }
+        g.send(call, OP_REQUEST, 0, 4096, 0, b"")
+        s.settle_down()
+        assert g.next().op == OP_RESPONSE && bus.Outside.log() == ["fetch"]
+        assert s.all[0].fd == bus.STARTED && s.all[0].can_send()
+
+        g.send(call, OP_DATA, 0, 4096, 0, b"question")
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"question"
+        bus.Outside.feed(b"answer")
+        s.hear()
+        assert g.receive() is .Some((p, data)) && p.source_port == 20 && data.view_of() == b"answer"
+
+        // Any other port has nobody.
+        g.send(Packet { source_port: 21, ..call }, OP_REQUEST, 0, 4096, 0, b"")
+        s.settle_down()
+        assert g.next().op == OP_RESET && s.len() == 1
+    }
+}
+
+test "the guest can't start programs without end" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, [.Program { port: 20, words: ["fetch"] }])
+        let g = Guest.start(mut s)
+        for i in 0..PROGRAMS_MAX + 1 {
+            g.offer(1)
+            let call = Packet { source: HOST, target: GUEST, source_port: 20, target_port: 4000 + i.to_u32(), op: 0 }
+            g.send(call, OP_REQUEST, 0, 4096, 0, b"")
+            s.settle_down()
+            assert g.next().op == if i < PROGRAMS_MAX { OP_RESPONSE } else { OP_RESET }
+        }
+        assert s.len() == PROGRAMS_MAX && bus.Outside.log().len() == PROGRAMS_MAX
+    }
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "virtio"
+    deps: [Dep { name: "bus" }]
+}

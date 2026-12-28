@@ -1,0 +1,244 @@
+namespace virtio
+
+/// One split virtqueue, as the device's worker sees it. The guest adds requests to the available
+/// ring, and the worker hands them back through the used ring.
+///
+/// All of it is in guest memory, so nothing in it can be trusted.
+@derive(Copy)
+pub struct Queue {
+    /// 0 when the guest hasn't set the queue up.
+    priv size: u16
+    priv descriptors: u64
+    priv available: u64
+    priv used: u64
+    priv event_index: bool
+    /// Counts of requests taken, handed back, and handed back when we last interrupted. They wrap.
+    priv taken: u16 = 0
+    priv returned: u16 = 0
+    priv announced: u16 = 0
+}
+
+/// One request: the memory the device reads from, and the memory it writes to.
+/// A request the guest got wrong has neither.
+pub struct Chain {
+    pub head: u16 = 0
+    pub readable: Vec<bus.Span> = []
+    pub writable: Vec<bus.Span> = []
+    /// The descriptors that say so, when they have a table of their own.
+    pub table: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// No guest has memory up here. Below it, adding an offset to an address can't overflow.
+const ADDRESS_LIMIT: u64 = 1 << 48
+const DESCRIPTOR: u64 = 16
+const HAS_NEXT: u16 = 1
+const WRITABLE: u16 = 2
+const INDIRECT: u16 = 4
+/// A longer indirect table is refused.
+const INDIRECT_MAX: u32 = 2048
+const NO_INTERRUPT: u16 = 1
+
+pub fn Queue.closed() -> Queue { Queue { size: 0, descriptors: 0, available: 0, used: 0, event_index: false } }
+
+pub fn Queue.open(s: Setup, event_index: bool) -> Queue {
+    if !s.ready || s.size == 0 || s.size & s.size - 1 != 0 { return Queue.closed() }
+    if (s.descriptors | s.available | s.used) >= ADDRESS_LIMIT { return Queue.closed() }
+    Queue { size: s.size, descriptors: s.descriptors, available: s.available, used: s.used, event_index }
+}
+
+/// Whether a request is waiting.
+pub fn Queue.has_request(q: Queue) -> bool needs { bus.Ram } {
+    q.size != 0 && bus.Ram.load_u16_le(q.available + 2) != q.taken
+}
+
+/// Takes the next request into `chain`. False when there is none.
+pub fn Queue.pop(mut q: Queue, mut chain: Chain) -> bool needs { bus.Ram } {
+    if !q.has_request() { return false }
+    let slot = (q.taken % q.size).to_u64()
+    chain.head = bus.Ram.load_u16_le(q.available + 4 + slot * 2)
+    q.taken = q.taken.wrapping_add(1)
+    if !q.follow(mut chain) {
+        chain.readable.clear()
+        chain.writable.clear()
+    }
+    true
+}
+
+/// Puts back the request that `pop` just took, to be taken again later.
+pub fn Queue.unpop(mut q: Queue) { q.taken = q.taken.wrapping_sub(1) }
+
+priv fn Queue.follow(q: Queue, mut chain: Chain) -> bool needs { bus.Ram } {
+    chain.readable.clear()
+    chain.writable.clear()
+    let entries = q.size.to_u32()
+    let index = chain.head
+    let inside = false
+    let seen: u32 = 0
+    loop {
+        // A chain longer than its table has a loop in it.
+        if index.to_u32() >= entries || seen == entries { return false }
+        seen += 1
+        // Each look at the guest's memory takes a while, so this copies as much as it can at once.
+        let d = if inside { read_descriptor(chain.table.view_of(), index.to_u64() * DESCRIPTOR) } else {
+            let one: [u8; 16] = [0; 16]
+            if (try bus.Ram.copy_out(q.descriptors + index.to_u64() * DESCRIPTOR, mut one)) is .Err(_) { return false }
+            read_descriptor(one, 0)
+        }
+        let Descriptor { at, len, flags, next } = d
+        if flags & INDIRECT != 0 {
+            if inside || flags & HAS_NEXT != 0 || len % 16 != 0 || len / 16 > INDIRECT_MAX || at >= ADDRESS_LIMIT {
+                return false
+            }
+            chain.table.resize(len.to_u64(), 0)
+            if (try bus.Ram.copy_out(at, mut chain.table.slice_mut(0, len.to_u64()))) is .Err(_) { return false }
+            entries = len / 16
+            index = 0
+            inside = true
+            seen = 0
+            continue
+        }
+        if flags & WRITABLE != 0 {
+            append(mut chain.writable, at, len)
+        } else {
+            append(mut chain.readable, at, len)
+        }
+        if flags & HAS_NEXT == 0 { return true }
+        index = next
+    }
+}
+
+@derive(Copy)
+struct Descriptor { at: u64, len: u32, flags: u16, next: u16 }
+
+priv fn read_descriptor(b: [u8], from: u64) -> Descriptor {
+    Descriptor {
+        at: std.bytes.load_u64_le(b, from), len: std.bytes.load_u32_le(b, from + 8)
+        flags: std.bytes.load_u16_le(b, from + 12), next: std.bytes.load_u16_le(b, from + 14)
+    }
+}
+
+/// Adds a run of memory, joining it to the last one when they touch.
+priv fn append(mut spans: Vec<bus.Span>, at: u64, len: u32) {
+    if len == 0 { return }
+    let n = spans.len()
+    if n > 0 && spans[n - 1].at.wrapping_add(spans[n - 1].len) == at {
+        spans[n - 1].len += len.to_u64()
+    } else {
+        spans.push(bus.Span { at, len: len.to_u64() })
+    }
+}
+
+/// Hands a request back, saying how many bytes the device wrote to it.
+pub fn Queue.push(mut q: Queue, head: u16, written: u32) needs { bus.Ram } {
+    if q.size == 0 { return }
+    let entry = q.used + 4 + (q.returned % q.size).to_u64() * 8
+    bus.Ram.store_u32_le(entry, head.to_u32())
+    bus.Ram.store_u32_le(entry + 4, written)
+    q.returned = q.returned.wrapping_add(1)
+    bus.Ram.store_u16_le(q.used + 2, q.returned)
+}
+
+/// Whether the guest wants an interrupt for the requests handed back since the last time.
+pub fn Queue.should_interrupt(mut q: Queue) -> bool needs { bus.Ram } {
+    if q.size == 0 || q.returned == q.announced { return false }
+    // Our count must reach the guest before we read what it wants, or both sides could go to sleep.
+    std.sync.fence(.SeqCst)
+    let was = q.announced
+    q.announced = q.returned
+    if !q.event_index { return bus.Ram.load_u16_le(q.available) & NO_INTERRUPT == 0 }
+    let wanted = bus.Ram.load_u16_le(q.available + 4 + q.size.to_u64() * 2)
+    q.returned.wrapping_sub(wanted).wrapping_sub(1) < q.returned.wrapping_sub(was)
+}
+
+/// Asks to hear about the next request. True when one arrived in the meantime, so look again.
+pub fn Queue.listen(q: Queue) -> bool needs { bus.Ram } {
+    if q.size == 0 { return false }
+    // Without the event index the guest always tells us.
+    if q.event_index { bus.Ram.store_u16_le(q.used + 4 + q.size.to_u64() * 8, q.taken) }
+    std.sync.fence(.SeqCst)
+    q.has_request()
+}
+
+/// Bytes in all of `spans`.
+pub fn total(spans: [bus.Span]) -> u64 {
+    let n: u64 = 0
+    for s in spans { n += s.len }
+    n
+}
+
+/// Copies the first bytes of `spans` to `to` and removes them. False when there are too few, or when
+/// they're outside the guest's memory.
+pub fn take_front(mut spans: Vec<bus.Span>, mut to: std.bytes.Bytes, len: u64) -> bool needs { bus.Ram } {
+    to.clear()
+    append_front(mut spans, mut to, len)
+}
+
+/// The same, but keeps what's in `to` and puts them behind it. After a failure, `to` is what it was.
+pub fn append_front(mut spans: Vec<bus.Span>, mut to: std.bytes.Bytes, len: u64) -> bool needs { bus.Ram } {
+    if total(spans) < len { return false }
+    let start = to.len()
+    to.resize(start + len, 0)
+    let done: u64 = 0
+    let used_up: u64 = 0
+    while done < len {
+        let s = spans[used_up]
+        let n = std.num.min(s.len, len - done)
+        let copied = try bus.Ram.copy_out(s.at, mut to.slice_mut(start + done, start + done + n))
+        if copied is .Err(_) {
+            to.resize(start, 0)
+            return false
+        }
+        done += n
+        if n == s.len { used_up += 1 } else { spans[used_up] = bus.Span { at: s.at + n, len: s.len - n } }
+    }
+    remove_first(mut spans, used_up)
+    true
+}
+
+/// Removes the first `len` bytes of `spans`. False when there are too few.
+pub fn skip_front(mut spans: Vec<bus.Span>, len: u64) -> bool {
+    let left = len
+    let used_up: u64 = 0
+    while left > 0 {
+        if used_up == spans.len() { return false }
+        let s = spans[used_up]
+        if s.len <= left {
+            left -= s.len
+            used_up += 1
+        } else {
+            spans[used_up] = bus.Span { at: s.at + left, len: s.len - left }
+            left = 0
+        }
+    }
+    remove_first(mut spans, used_up)
+    true
+}
+
+/// Copies `from` to the start of `spans`. False when it doesn't fit, or when they're outside the
+/// guest's memory.
+pub fn fill_front(spans: [bus.Span], from: [u8]) -> bool needs { bus.Ram } {
+    let done: u64 = 0
+    for s in spans {
+        if done == from.len { break }
+        let n = std.num.min(s.len, from.len - done)
+        if (try bus.Ram.copy_in(s.at, from[done..done + n])) is .Err(_) { return false }
+        done += n
+    }
+    done == from.len
+}
+
+/// Takes the very last byte of `spans`, where many devices report how a request went.
+pub fn take_last_byte(mut spans: Vec<bus.Span>) -> Option<u64> {
+    let n = spans.len()
+    if n == 0 { return .None }
+    let last = spans[n - 1]
+    if last.len == 1 { spans.truncate(n - 1) } else { spans[n - 1].len -= 1 }
+    .Some(last.at.wrapping_add(last.len - 1))
+}
+
+priv fn remove_first(mut spans: Vec<bus.Span>, count: u64) {
+    if count == 0 { return }
+    let kept = spans.len() - count
+    for i in 0..kept { spans[i] = spans[i + count] }
+    spans.truncate(kept)
+}

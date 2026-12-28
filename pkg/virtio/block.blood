@@ -1,0 +1,322 @@
+namespace virtio
+
+/// A disk backed by a file. The machine's CPUs call `read` and `write`, and worker threads run `serve`.
+///
+/// What macOS has in memory takes a microsecond or so, and then one worker is fastest, as long as it's always the
+/// same one: a thread that hasn't run for a while starts slowly. What comes from the SSD takes much longer, and
+/// the SSD can do many things at once. So the first worker does everything until requests turn out to be slow.
+/// Then whoever takes one has a helper look at the rest.
+pub linear struct Block {
+    priv device: Device
+    priv sectors: u64
+    priv read_only: bool
+    priv work: std.sync.Mutex<Work>
+    /// One for the first worker, and one that all others share.
+    priv bell: Bell
+    priv helpers: Bell
+    /// The first worker has a request that takes long.
+    priv away: std.sync.Atomic<bool>
+    /// How long requests take these days, in nanoseconds.
+    priv usual: std.sync.Atomic<u64>
+    /// Rung when no worker uses the guest's memory any more, for a CPU that waits for that.
+    priv let_go: std.sync.Semaphore
+    priv closing: std.sync.Atomic<bool>
+}
+
+struct Bell {
+    count: std.sync.Semaphore
+    /// Set while it's rung and nobody heard it yet, so that many kicks wake one worker once.
+    rung: std.sync.Atomic<bool>
+}
+
+fn Bell.new() -> Bell { Bell { count: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(false) } }
+
+priv fn Bell.ring(b: Bell) { if !b.rung.swap(true, .AcqRel) { b.count.release(1) } }
+
+priv fn Bell.wait(b: Bell) {
+    b.count.acquire(1)
+    let _ = b.rung.swap(false, .AcqRel)
+}
+
+/// What the workers share.
+struct Work {
+    queue: Queue
+    /// How many requests were taken and not handed back yet, and how many of those shouldn't take long.
+    taken: u64
+    quick: u64
+    /// A CPU waits until that's 0.
+    awaited: bool
+}
+
+const BLOCK_DEVICE: u32 = 2
+const SECTOR: u64 = 512
+const REQUEST_HEADER: u64 = 16
+
+const FEATURE_SEGMENTS: u64 = 1 << 2
+const FEATURE_READ_ONLY: u64 = 1 << 5
+const FEATURE_BLOCK_SIZE: u64 = 1 << 6
+const FEATURE_FLUSH: u64 = 1 << 9
+const FEATURE_TOPOLOGY: u64 = 1 << 10
+const FEATURE_DISCARD: u64 = 1 << 13
+/// Leaves room in a queue-sized chain for the header and the status byte.
+const SEGMENTS_MAX: u32 = 254
+/// The Mac's disks work in 4 KB blocks: 2^3 sectors.
+const BLOCK_SECTORS_LOG2: u8 = 3
+const BLOCK: u64 = SECTOR << BLOCK_SECTORS_LOG2.to_u32()
+/// How much the guest can say it doesn't need, in one request.
+const DISCARDS_MAX: u32 = 256
+
+const REQUEST_READ: u32 = 0
+const REQUEST_WRITE: u32 = 1
+const REQUEST_FLUSH: u32 = 4
+const REQUEST_NAME: u32 = 8
+const REQUEST_DISCARD: u32 = 11
+/// What a flush has as its sector if it only has to keep what came before it in front of what comes after. That's our own
+/// addition, for guest/kernel/patches/flushes-for-order.patch. Everyone else leaves 0 there.
+const ONLY_ORDER: u64 = 1
+/// For each part: the first sector, how many there are, and flags.
+const DISCARD_PART: u64 = 16
+/// Smaller parts stay on the Mac's disk, and Linux uses them again. To give one back takes macOS up to 1 ms, and
+/// programs such as SQLite make and delete a small file each time they write.
+const WORTH_FORGETTING: u64 = 262144
+
+/// Waking another thread takes the Mac about 10 µs, so this much is worth it. In nanoseconds.
+const SLOW: u64 = 15000
+
+const STATUS_OK: u8 = 0
+const STATUS_FAILED: u8 = 1
+const STATUS_UNSUPPORTED: u8 = 2
+
+/// A disk of `size` bytes that interrupts on `line`. A last piece smaller than a sector is ignored.
+pub fn Block.new(line: u32, size: u64, read_only: bool) -> Block {
+    let sectors = size / SECTOR
+    let config = std.bytes.Bytes.zeroed(60)
+    config.put_u64_le(0, sectors)
+    config.put_u32_le(12, SEGMENTS_MAX)
+    config.put_u32_le(20, SECTOR.to_u32())
+    config.set(24, BLOCK_SECTORS_LOG2)
+    config.put_u16_le(26, 1 << BLOCK_SECTORS_LOG2.to_u16())
+    config.put_u32_le(36, std.u32.MAX)
+    config.put_u32_le(40, DISCARDS_MAX)
+    config.put_u32_le(44, 1 << BLOCK_SECTORS_LOG2.to_u32())
+    let features = FEATURE_EVENT_INDEX | FEATURE_SEGMENTS | FEATURE_BLOCK_SIZE | FEATURE_FLUSH | FEATURE_TOPOLOGY | FEATURE_DISCARD
+    Block {
+        device: Device.new(BLOCK_DEVICE, line, if read_only { features | FEATURE_READ_ONLY } else { features }, 1, QUEUE_MAX, move config)
+        sectors
+        read_only
+        work: std.sync.Mutex.new(Work { queue: Queue.closed(), taken: 0, quick: 0, awaited: false })
+        bell: Bell.new()
+        helpers: Bell.new()
+        away: std.sync.Atomic.new(false)
+        usual: std.sync.Atomic.new(0u64)
+        let_go: std.sync.Semaphore.new(0)
+        closing: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn Block.free(move b: Block) {
+    let Block { device, work, .. } = move b
+    let _ = std.sync.Mutex.into_inner(move work)
+    device.free()
+}
+
+pub fn Block.read(b: Block, offset: u64, size: u32) -> u64 { b.device.read(offset, size) }
+
+pub fn Block.write(b: Block, offset: u64, value: u32) needs { bus.Irq } {
+    if offset == NOTIFY {
+        b.wake()
+        return
+    }
+    match b.device.write(offset, value) {
+        .Nothing => {}
+        .Wake => {
+            b.work.with { mut w => w.queue = b.device.queue(0) }
+            b.wake()
+        }
+        .Retire => {
+            let busy = b.work.with { mut w =>
+                w.queue = Queue.closed()
+                w.awaited = w.taken > 0
+                w.awaited
+            }
+            // The guest can use its memory for something else afterwards.
+            if busy { b.let_go.acquire(1) }
+            b.device.release()
+            b.device.wait_until_idle()
+        }
+    }
+}
+
+/// Makes `serve` return, in `threads` of them. Nothing answers the guest after that.
+pub fn Block.close(b: Block, threads: u64) {
+    b.closing.store(true, .SeqCst)
+    b.bell.count.release(1)
+    b.helpers.count.release(threads - 1)
+}
+
+priv fn Block.wake(b: Block) { if b.away.load(.SeqCst) { b.helpers.ring() } else { b.bell.ring() } }
+
+/// Answers the guest's requests from `disk` until `close`. One thread is the `first`, and any others help it.
+pub fn Block.serve(b: Block, first: bool, disk: std.os.Fd) needs { bus.Ram, bus.Irq, std.sys.Fs, std.sys.Clock } {
+    let chain = Chain {}
+    loop {
+        if first { b.bell.wait() } else { b.helpers.wait() }
+        if b.closing.load(.SeqCst) { return }
+        b.answer_all(first, mut chain, disk)
+    }
+}
+
+/// Answers what is waiting now, and asks the guest to say when there's more.
+fn Block.answer_all(b: Block, first: bool, mut chain: Chain, disk: std.os.Fd) needs { bus.Ram, bus.Irq, std.sys.Fs, std.sys.Clock } {
+    let turn = Turn.Over
+    let written: u32 = 0
+    let began = std.sys.Clock.now()
+    loop {
+        turn = b.next(first, mut chain, turn, written)
+        if turn == .Over { return }
+        written = b.answer(mut chain, disk)
+        let now = std.sys.Clock.now()
+        // One that took long by chance doesn't say much. Several workers can lose each other's numbers here, and
+        // that's fine.
+        let usual = b.usual.load(.Relaxed)
+        b.usual.store(usual - usual / 8 + (now - began) / 8, .Relaxed)
+        began = now
+    }
+}
+
+/// What a worker does with the request that it took.
+@derive(Copy, Eq)
+enum Turn {
+    /// There was none for it.
+    Over
+    Quick
+    /// It waits for the SSD, whatever macOS has in memory.
+    Long
+}
+
+/// Hands back the request in `chain`, unless its `turn` was over, and takes the next one.
+fn Block.next(b: Block, first: bool, mut chain: Chain, turn: Turn, written: u32) -> Turn needs { bus.Ram, bus.Irq } {
+    let slow = b.usual.load(.Relaxed) > SLOW
+    if first { b.away.store(false, .SeqCst) }
+    let (now, more, let_go) = b.work.with { mut w =>
+        let let_go = false
+        if turn != .Over {
+            w.queue.push(chain.head, written)
+            if w.queue.should_interrupt() { b.device.interrupt() }
+            w.taken -= 1
+            if turn == .Quick { w.quick -= 1 }
+            let_go = w.awaited && w.taken == 0
+            if let_go { w.awaited = false }
+        }
+        if !slow && w.quick > 0 {
+            // Someone else is back in a moment and takes the rest.
+            (Turn.Over, false, let_go)
+        } else if w.queue.pop(mut chain) || w.queue.listen() && w.queue.pop(mut chain) {
+            let now = if chain.takes_long() { Turn.Long } else { Turn.Quick }
+            w.taken += 1
+            if now == .Quick { w.quick += 1 }
+            // While we're at it, others take the rest, and the guest says when there's more. It may do so at once,
+            // so everyone has to know before that who's there to hear it.
+            let shares = slow || now == .Long
+            if first && shares { b.away.store(true, .SeqCst) }
+            (now, shares && w.queue.listen(), let_go)
+        } else {
+            (Turn.Over, false, let_go)
+        }
+    }
+    if let_go { b.let_go.release(1) }
+    if more { b.helpers.ring() }
+    now
+}
+
+priv fn Chain.takes_long(c: Chain) -> bool needs { bus.Ram } {
+    if c.readable.is_empty() || c.readable[0].len < 4 { return false }
+    let kind = bus.Ram.load_u32_le(c.readable[0].at)
+    kind == REQUEST_FLUSH || kind == REQUEST_DISCARD
+}
+
+/// Carries out one request and returns how many bytes it wrote to the guest.
+priv fn Block.answer(b: Block, mut chain: Chain, disk: std.os.Fd) -> u32 needs { bus.Ram, std.sys.Fs } {
+    let header = std.bytes.Bytes.new()
+    let status_at = match take_last_byte(mut chain.writable) {
+        .Some(at) => at
+        .None => return 0
+    }
+    let status = if take_front(mut chain.readable, mut header, REQUEST_HEADER) {
+        let sector = std.bytes.load_u64_le(header.view_of(), 8)
+        b.carry_out(std.bytes.load_u32_le(header.view_of(), 0), sector, mut chain, disk)
+    } else {
+        STATUS_FAILED
+    }
+    bus.Ram.store_u8(status_at, status)
+    (total(chain.writable.view_of()) + 1).to_u32()
+}
+
+priv fn Block.carry_out(b: Block, kind: u32, sector: u64, mut chain: Chain, disk: std.os.Fd) -> u8
+    needs { bus.Ram, std.sys.Fs }
+{
+    let fd = disk.borrow().raw_fd()
+    try {
+        match kind {
+            REQUEST_READ => {
+                let want = total(chain.writable.view_of())
+                if !b.holds(sector, want) { return STATUS_FAILED }
+                if bus.Ram.file_read(fd, sector * SECTOR, chain.writable.view_of())? == want { STATUS_OK } else { STATUS_FAILED }
+            }
+            REQUEST_WRITE => {
+                let want = total(chain.readable.view_of())
+                if b.read_only || !b.holds(sector, want) { return STATUS_FAILED }
+                if bus.Ram.file_write(fd, sector * SECTOR, chain.readable.view_of())? == want { STATUS_OK } else { STATUS_FAILED }
+            }
+            // A program hears that something is saved once the drive has it for good, which takes a few milliseconds.
+            // Our Linux says when it's going to flush again before anyone hears of it. Until then, the order is enough.
+            REQUEST_FLUSH => {
+                std.sys.Fs.sync(disk, if sector == ONLY_ORDER { .Ordered } else { .Stable })?
+                STATUS_OK
+            }
+            REQUEST_NAME => {
+                if chain.writable.is_empty() { return STATUS_FAILED }
+                let name = std.bytes.Bytes.zeroed(20)
+                name.copy_from_str(0, "vial", 0, 4)
+                let at = chain.writable[0]
+                bus.Ram.copy_in(at.at, name.view_range(0, std.num.min(at.len, 20)))?
+                STATUS_OK
+            }
+            REQUEST_DISCARD => {
+                let parts = std.bytes.Bytes.new()
+                let size = total(chain.readable.view_of())
+                if b.read_only || size == 0 || size > DISCARDS_MAX.to_u64() * DISCARD_PART || size % DISCARD_PART != 0 { return STATUS_FAILED }
+                if !take_front(mut chain.readable, mut parts, size) { return STATUS_FAILED }
+                // All of it has to make sense before any of it happens.
+                for n in 0..size / DISCARD_PART {
+                    let (at, len) = part_to_forget(parts.view_of(), n)
+                    if !b.holds(at, len) { return STATUS_FAILED }
+                }
+                for n in 0..size / DISCARD_PART {
+                    let (at, len) = part_to_forget(parts.view_of(), n)
+                    // The Mac can only do this for whole blocks. What's left at the ends stays as it is.
+                    let start = (at * SECTOR + BLOCK - 1) / BLOCK * BLOCK
+                    let end = (at * SECTOR + len) / BLOCK * BLOCK
+                    if end >= start + WORTH_FORGETTING { bus.Ram.file_forget(fd, start, end - start)? }
+                }
+                STATUS_OK
+            }
+            _ => STATUS_UNSUPPORTED
+        }
+    } catch {
+        bus.Error.OutOfRange => STATUS_FAILED
+        bus.Error.WouldBlock => STATUS_FAILED
+        bus.Error.Refused { .. } => STATUS_FAILED
+        std.sys.IoError { .. } => STATUS_FAILED
+    }
+}
+
+/// The first sector of a part that the guest doesn't need any more, and its size in bytes.
+priv fn part_to_forget(parts: [u8], n: u64) -> (u64, u64) {
+    (std.bytes.load_u64_le(parts, n * DISCARD_PART), std.bytes.load_u32_le(parts, n * DISCARD_PART + 8).to_u64() * SECTOR)
+}
+
+/// Whether `bytes` from `sector` on are whole sectors of this disk.
+priv fn Block.holds(b: Block, sector: u64, bytes: u64) -> bool {
+    bytes > 0 && bytes % SECTOR == 0 && bus.inside(0, b.sectors, sector, bytes / SECTOR)
+}

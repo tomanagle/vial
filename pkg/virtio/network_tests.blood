@@ -1,0 +1,229 @@
+namespace virtio
+
+const NET: u32 = 30
+
+fn network() -> Vec<Service> { [.Network { port: NET }] }
+
+/// Has the guest connect to the network service and say `line`.
+fn Guest.ask(mut g: Guest, mut s: Streams, kind: u16, line: str) -> Packet needs { bus.Ram, bus.Sockets } {
+    let call = Packet { source: HOST, target: GUEST, source_port: NET, target_port: 4000, kind, op: 0 }
+    g.offer(6)
+    g.send(call, OP_REQUEST, 0, 262144, 0, b"")
+    s.settle_down()
+    assert g.next().op == OP_RESPONSE
+    g.send(call, OP_DATA, LAST_PART, 262144, 0, std.bytes.of_str(line))
+    s.settle_down()
+    call
+}
+
+fn Guest.text(mut g: Guest) -> str needs { bus.Ram } {
+    match g.receive() {
+        .Some((p, data)) => "${p.op} ${data.to_str() ?? "?"}"
+        .None => "nothing"
+    }
+}
+
+fn v4(text: str, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(text) ?? std.sys.Ipv4Addr.UNSPECIFIED, port) }
+
+test "requests" {
+    assert Request.parse("tcp 1.2.3.4 80") == .Some(.Connect { wire: .Tcp, to: v4("1.2.3.4", 80), other: .None })
+    assert Request.parse("ping 1.2.3.4") == .Some(.Connect { wire: .Ping, to: v4("1.2.3.4", 0), other: .None })
+    let itself = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 80)
+    assert Request.parse("tcp mac 80") == .Some(.Connect { wire: .Tcp, to: v4("127.0.0.1", 80), other: .Some(itself) })
+    assert Request.parse("listen udp 0.0.0.0 53 2378 udp 172.17.0.2 53")
+        == .Some(.Listen { wire: .Udp, at: v4("0.0.0.0", 53), port: 2378, greeting: "udp 172.17.0.2 53" })
+    for bad in ["", "tcp", "tcp 1.2.3.4", "tcp 1.2.3 80", "tcp 1.2.3.4 65536", "listen tcp 0.0.0.0 80", "listen ping 0.0.0.0 80 1", "x 1.2.3.4 80"] {
+        assert Request.parse(bad) is .None
+    }
+}
+
+test "the guest asks for the time" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, network())
+        let g = Guest.start(mut s)
+        let call = g.ask(mut s, STREAM, "clock\n")
+        assert g.text() == "nothing"
+        let expected = std.bytes.Bytes.new()
+        for (about, n) in [(7u8, 1u32), (9, 2), (0, 2)] {
+            if about == 0 { s.clock_jumped() } else { g.send(call, OP_DATA, 0, 262144, 9 * (n - 1), [about]) }
+            s.settle_down()
+            expected.clear()
+            expected.push_byte(about)
+            expected.push_u64_le(bus.NOON)
+            match g.receive() {
+                .Some((p, data)) => { assert p.op == OP_DATA && data.view_of() == expected.view_of() }
+                .None => { assert false }
+            }
+        }
+        // It doesn't keep anything for someone who never reads.
+        g.offer(6)
+        g.send(call, OP_WINDOW_UPDATE, 0, 30, 27, b"")
+        s.settle_down()
+        for _ in 0..5 { s.clock_jumped() }
+        s.settle_down()
+        assert g.receive() is .Some(_) && g.receive() is .Some(_) && g.receive() is .Some(_) && g.receive() is .None
+    }
+}
+
+test "the guest asks how short of memory the Mac is" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, network())
+        let g = Guest.start(mut s)
+        let call = g.ask(mut s, STREAM, "memory\n")
+        assert g.text() == "nothing"
+        g.send(call, OP_DATA, 0, 262144, 0, b"?")
+        s.settle_down()
+        match g.receive() {
+            .Some((p, data)) => { assert p.op == OP_DATA && data.view_of() == [bus.Sockets.pressure()] }
+            .None => { assert false }
+        }
+        // That has nothing to do with the clock.
+        s.clock_jumped()
+        s.settle_down()
+        assert g.receive() is .None
+    }
+}
+
+test "the guest connects to somewhere" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, network())
+        let g = Guest.start(mut s)
+        let call = g.ask(mut s, STREAM, "tcp 1.2.3.4 80\n")
+        assert bus.Outside.log() == ["tcp 1.2.3.4:80"] && g.text() == "nothing"
+        assert s.take_added() == [(bus.CONNECTED, s.all[0].key)]
+        s.wake(writable(s))
+        s.settle_down()
+        assert g.text() == "$OP_DATA ok\n"
+        g.send(call, OP_DATA, 0, 4096, 3, b"question")
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"question"
+        bus.Outside.feed(b"answer")
+        s.hear()
+        assert g.text() == "$OP_DATA answer"
+
+        // A clean end closes the connection, and leaving without one breaks it off.
+        g.send(call, OP_SHUTDOWN, WONT_SEND | WONT_RECEIVE, 4096, 9, b"")
+        s.settle_down()
+        assert s.finished.len() == 1 && s.finished[0] == (bus.CONNECTED, true)
+    }
+}
+
+test "a connection that ends cleanly is closed cleanly" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, network())
+        let g = Guest.start(mut s)
+        let call = g.ask(mut s, STREAM, "tcp 1.2.3.4 80\n")
+        s.wake(writable(s))
+        g.send(call, OP_SHUTDOWN, WONT_SEND, 4096, 3, b"")
+        s.settle_down()
+        assert bus.Outside.output_ended()
+        g.send(call, OP_SHUTDOWN, WONT_SEND | WONT_RECEIVE, 4096, 3, b"")
+        s.settle_down()
+        assert s.finished.len() == 1 && s.finished[0] == (bus.CONNECTED, false)
+    }
+}
+
+test "the guest hears why it can't connect" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, network())
+        let g = Guest.start(mut s)
+        bus.Outside.refuse(ECONNREFUSED)
+        let _ = g.ask(mut s, STREAM, "tcp mac 80\n")
+        s.wake(writable(s))
+        s.settle_down()
+        // Programs that only listen for the newer kind of address are found too.
+        assert bus.Outside.log() == ["tcp 127.0.0.1:80", "tcp [::1]:80"] && g.text() == "nothing"
+        // There was more news about the first try, which says nothing about the second.
+        bus.Outside.refuse(bus.UNDECIDED)
+        s.wake(readable(s))
+        s.settle_down()
+        assert g.text() == "nothing" && s.len() == 1
+        bus.Outside.refuse(ECONNREFUSED)
+        s.wake(writable(s))
+        s.settle_down()
+        assert g.text() == "$OP_DATA no refused\n" && s.finished.len() == 2
+    }
+}
+
+test "nonsense ends the connection" {
+    provide { bus.Fake } {
+        for line in ["hello\n", "udp 1.2.3.4 80\n", "tcp 1.2.3.4 80\nmore"] {
+            let s = Streams.new(GUEST, network())
+            let g = Guest.start(mut s)
+            let _ = g.ask(mut s, STREAM, line)
+            assert g.next().op == OP_RESET && s.len() == 0
+        }
+    }
+}
+
+test "datagrams stay apart" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, network())
+        let g = Guest.start(mut s)
+        let call = g.ask(mut s, DATAGRAMS, "udp 1.2.3.4 53")
+        assert bus.Outside.log() == ["udp 1.2.3.4:53"]
+        g.send(call, OP_DATA, 0, 262144, 0, b"\0ques")
+        g.send(call, OP_DATA, LAST_PART, 262144, 0, b"tion")
+        s.settle_down()
+        assert bus.Outside.sent().view_of() == b"question"
+
+        // One that's larger than the guest's buffers comes in parts.
+        let long = std.bytes.Bytes.zeroed(BUFFER)
+        bus.Outside.feed(long.view_of())
+        s.hear()
+        let first = g.next()
+        let second = g.next()
+        assert first.kind == DATAGRAMS && first.flags == 0 && second.flags == LAST_PART
+        assert first.len + second.len == BUFFER.to_u32() + 1
+    }
+}
+
+test "the guest listens on a port of the Mac" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, network())
+        let g = Guest.start(mut s)
+        let ask = g.ask(mut s, STREAM, "listen tcp 0.0.0.0 0 2377 tcp 172.17.0.2 80\n")
+        assert bus.Outside.log() == ["listen tcp 0.0.0.0:0"] && g.text() == "$OP_DATA ok ${bus.FREE_PORT}\n"
+
+        bus.Outside.call(9)
+        s.hear()
+        let call = g.next()
+        assert call.op == OP_REQUEST && call.target_port == 2377 && call.kind == STREAM
+        g.send(call, OP_RESPONSE, 0, 4096, 0, b"")
+        s.settle_down()
+        assert g.text() == "$OP_DATA tcp 172.17.0.2 80\n"
+
+        // The caller stays when the guest stops listening.
+        g.send(ask, OP_SHUTDOWN, WONT_SEND | WONT_RECEIVE, 4096, 0, b"")
+        s.settle_down()
+        assert s.len() == 1 && s.finished.len() == 1 && s.finished[0].0 == bus.LISTENING
+    }
+}
+
+test "everyone who sends datagrams to a port gets a connection" {
+    provide { bus.Fake } {
+        let s = Streams.new(GUEST, network())
+        let g = Guest.start(mut s)
+        let ask = g.ask(mut s, STREAM, "listen udp 0.0.0.0 53 2378 udp 172.17.0.2 53\n")
+        assert g.text() == "$OP_DATA ok 53\n"
+        let sender = v4("10.0.0.9", 777)
+        bus.Outside.deliver(sender, b"one")
+        bus.Outside.deliver(sender, b"two")
+        s.hear()
+        let call = g.next()
+        assert call.op == OP_REQUEST && call.target_port == 2378 && call.kind == DATAGRAMS && g.text() == "nothing"
+        g.offer(2)
+        g.send(call, OP_RESPONSE, 0, 262144, 0, b"")
+        s.settle_down()
+        assert g.text() == "$OP_DATA udp 172.17.0.2 53\n" && g.text() == "$OP_DATA \0one" && g.text() == "$OP_DATA \0two"
+        g.send(call, OP_DATA, LAST_PART, 262144, 0, b"\0answer")
+        s.settle_down()
+        assert bus.Outside.log() == ["listen udp 0.0.0.0:53", "10.0.0.9:777 answer"]
+
+        // They end when the guest stops listening.
+        g.offer(2)
+        g.send(ask, OP_SHUTDOWN, WONT_SEND | WONT_RECEIVE, 4096, 0, b"")
+        s.settle_down()
+        assert s.len() == 0 && s.senders.len() == 0 && s.finished.len() == 1
+    }
+}
