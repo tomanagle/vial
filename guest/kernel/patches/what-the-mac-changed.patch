@@ -31,7 +31,7 @@ containers have mounted there. Here, a name stays if it's still the same file.
 +	 * have something mounted there, which d_invalidate() would unmount.
 +	 */
 +	if (fc->vial)
-+		old = entry->d_time != (unsigned long)epoch;
++		old = entry->d_time != (unsigned long)epoch || (flags & LOOKUP_CREATE);
 +	else if (entry->d_time < epoch)
  		goto invalid;
  
