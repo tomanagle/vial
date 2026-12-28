@@ -1,0 +1,13 @@
+namespace linux
+
+/// An image may have no such list, or something else in its place that would keep us waiting.
+pub fn read_accounts(root: i32, path: str) -> str needs { Sys } {
+    let fd = open_in(root, path, O_RDONLY | O_NONBLOCK) ?? return ""
+    defer { let _ = Sys.close(fd) }
+    let facts = look_at(fd, "") ?? return ""
+    if facts.mode & S_IFMT != S_IFREG || facts.size > LIST_MAX { return "" }
+    let bytes = read_all(fd) ?? return ""
+    bytes.into_str_lossy()
+}
+
+const LIST_MAX: u64 = 4194304

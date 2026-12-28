@@ -62,6 +62,9 @@ pub struct User {
     pub umask: Option<u32>
     @std.Json(omit_empty: true)
     pub additional_gids: Vec<u32>
+    /// Vial resolves names after the container filesystem has been mounted.
+    @std.Json(omit_empty: true)
+    pub additional_groups: Vec<str>
 }
 
 /// Names such as `CAP_CHOWN`.

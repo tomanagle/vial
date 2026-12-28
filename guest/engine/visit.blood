@@ -19,7 +19,7 @@ struct Errand {
     /// A folder can't take the place of something else, or the other way round.
     strict: bool
     /// Who gets the files, if it isn't who the archive says.
-    owner: Option<Owner>
+    owner: str
     /// The root directory can't be changed, and neither can these places. Others are a volume's or the Mac's.
     protected: bool
     places: Vec<Place>
@@ -79,7 +79,16 @@ priv fn put(errand: Errand, root: i32, mut input: Unwrapped) needs { linux.Sys }
     files.below = clean_path("${errand.path}") ?? fail problem(404, missing)
     files.layered = false
     files.strict = errand.strict
-    files.owner = errand.owner
+    if !errand.owner.is_empty() {
+        let user: oci.User = std.Default.default()
+        user.username = errand.owner.clone()
+        let users = linux.read_accounts(root, "/etc/passwd")
+        let groups = linux.read_accounts(root, "/etc/group")
+        match (try oci.look_up(user, users, groups)) {
+            .Ok(p) => files.owner = .Some(Owner { uid: p.uid, gid: p.gid })
+            .Err(e) => fail problem(400, e.why)
+        }
+    }
     let tar = oci.Layer.new()
     while input.next()? { files.take(mut tar, input.bytes())? }
     if !tar.may_end() { fail problem(500, "unexpected EOF") }

@@ -1,0 +1,74 @@
+namespace oci
+
+pub struct UnknownPerson { pub why: str }
+
+/// Who a program runs as.
+@derive(Eq)
+pub struct Person {
+    pub uid: u32
+    pub gid: u32
+    pub groups: Vec<u32>
+    pub home: str
+}
+
+/// Works out who `username` means: `name`, `name:group`, or either as a number. Numbers needn't be in
+/// the lists. Like Docker, a user is also in the other groups that list them, unless one was asked for.
+pub fn look_up(user: User, users: str, groups: str) -> Person fails { UnknownPerson } {
+    let (name, group) = match (try user.username.split_once(":")) {
+        .Ok(parts) => (parts.before.clone(), parts.after.clone())
+        .Err(_) => (user.username.clone(), "")
+    }
+    let out = Person { uid: account_id(name) ?? 0, gid: 0, groups: user.additional_gids.clone(), home: "/" }
+    for extra in user.additional_groups {
+        let id = account_id(extra)
+        if id is .None {
+            for line in groups.lines() {
+                let fields = line.split(":")
+                if fields.len() >= 4 && fields[0] == extra {
+                    id = account_id(fields[2])
+                    break
+                }
+            }
+        }
+        let gid = id ?? fail UnknownPerson { why: "there is no group $extra in the container" }
+        if !out.groups.contains(gid) { out.groups.push(gid) }
+    }
+    let found: Option<str> = .None
+    for line in users.lines() {
+        // name, password, uid, gid, comment, home, shell
+        let f = line.split(":")
+        if f.len() < 6 { continue }
+        let (uid, gid) = (account_id(f[2]) ?? continue, account_id(f[3]) ?? continue)
+        if f[0] != name && account_id(name) != .Some(uid) { continue }
+        out.uid = uid
+        out.gid = gid
+        out.home = f[5].clone()
+        found = .Some(f[0].clone())
+        break
+    }
+    if found is .None && account_id(name) is .None { fail UnknownPerson { why: "there is no user $name in the container" } }
+
+    let chosen = account_id(group)
+    for line in groups.lines() {
+        // name, password, gid, members
+        let f = line.split(":")
+        if f.len() < 4 { continue }
+        let gid = account_id(f[2]) ?? continue
+        if group.is_empty() {
+            let member = found is .Some(n) && f[3].split(",").contains(n)
+            if member && !out.groups.contains(gid) { out.groups.push(gid) }
+        } else if f[0] == group {
+            chosen = .Some(gid)
+            break
+        }
+    }
+    if !group.is_empty() { out.gid = chosen ?? fail UnknownPerson { why: "there is no group $group in the container" } }
+    // Otherwise a program could leave its main group, and get past files that shut that group out.
+    if !out.groups.contains(out.gid) { out.groups.push(out.gid) }
+    out
+}
+
+priv fn account_id(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n > 0x7fffffff { .None } else { .Some(n.to_u32()) }
+}

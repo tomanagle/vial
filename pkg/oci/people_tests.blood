@@ -1,0 +1,45 @@
+namespace oci
+
+const USERS: str = """
+    root:x:0:0:root:/root:/bin/sh
+    broken
+    web:x:33:34:web,,,:/srv/www:/sbin/nologin
+    """
+const GROUPS: str = """
+    root:x:0:root
+    wheel:x:10:root,web
+    www:x:34:
+    disk:x:6:root
+    """
+
+fn person(username: str) -> Person fails { UnknownPerson } {
+    look_up(User { username: username.clone(), uid: 0, gid: 0, umask: .None, additional_gids: [7], additional_groups: [] }, USERS, GROUPS)?
+}
+
+test "users are looked up by name and by number" {
+    assert person("web")? == Person { uid: 33, gid: 34, groups: [7, 10, 34], home: "/srv/www" }
+    assert person("33")? == person("web")?
+    assert person("root")? == Person { uid: 0, gid: 0, groups: [7, 0, 10, 6], home: "/root" }
+    assert person("1000")? == Person { uid: 1000, gid: 0, groups: [7, 0], home: "/" }
+}
+
+test "a group that was asked for is the only one" {
+    assert person("web:wheel")? == Person { uid: 33, gid: 10, groups: [7, 10], home: "/srv/www" }
+    assert person("1000:1001")? == Person { uid: 1000, gid: 1001, groups: [7, 1001], home: "/" }
+    assert person("web:6")?.gid == 6
+}
+
+test "names that aren't there are refused" {
+    assert (try person("nobody")) is .Err(e) && e.why == "there is no user nobody in the container"
+    assert (try person("web:nobody")) is .Err(e) && e.why == "there is no group nobody in the container"
+    assert (try person("99999999999")) is .Err(_)
+}
+
+test "additional groups are resolved in the container and deduplicated" {
+    let u: User = std.Default.default()
+    u.username = "web:www"
+    u.additional_groups = ["wheel", "wheel", "6"]
+    assert look_up(u, USERS, GROUPS)?.groups == [10, 6, 34]
+    u.additional_groups = ["missing"]
+    assert (try look_up(u, USERS, GROUPS)) is .Err(_)
+}

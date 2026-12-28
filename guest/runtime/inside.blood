@@ -350,7 +350,7 @@ priv fn existing(root: i32, path: str, how: u64) -> Option<i32> needs { linux.Sy
 }
 
 /// Gives up the rights the container shouldn't have, and becomes its user.
-priv fn limit_rights(plan: Plan, person: Person) needs { linux.Sys } fails { Failure } {
+priv fn limit_rights(plan: Plan, person: oci.Person) needs { linux.Sys } fails { Failure } {
     let process = plan.spec.process
     let powers = plan.powers
     tried("drop capabilities", try linux.drop_capabilities(powers.bounding))?

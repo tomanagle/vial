@@ -44,20 +44,12 @@ fn Engine.answer_about_files(mut e: Engine, n: u64, r: http1.Request, t: http1.T
         if m.kind != "tmpfs" { places.push(Place { at: m.at.clone(), writable: m.writable }) }
     }
     let user = e.containers[c].saved.setup.user.clone()
-    let owner: Option<Owner> = if wanted.owned && !user.is_empty() { .Some(read_owner(user)?) } else { .None }
+    let owner = if wanted.owned { user } else { "" }
     let errand = Errand {
         what: wanted.what, root: "", pid: 0, path: wanted.path, name: name.clone(), size, strict: wanted.strict, owner
         protected: e.containers[c].terms.readonly_rootfs, places
     }
     e.send_visitor(n, c, errand)?
-}
-
-/// `uid:gid`. A name would have to be looked up in the container.
-priv fn read_owner(user: str) -> Owner fails { Problem } {
-    let parts = user.split(":")
-    let uid = std.num.parse_u32(parts[0]) ?? fail problem(501, "Vial can't give files to a user by name yet, and the container's user is $user")
-    let gid = if parts.len() > 1 { std.num.parse_u32(parts[1]) ?? fail problem(501, "Vial can't give files to a group by name yet, and the container's user is $user") } else { 0 }
-    Owner { uid, gid }
 }
 
 /// This program. The runtime turns into it, so a path that means whoever uses it won't do.

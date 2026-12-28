@@ -132,7 +132,9 @@ fn recipe(c: Saved, terms: Terms, profile: oci.Profile, around: Surroundings) ->
     out.process.terminal = s.tty
     out.process.user.username = if s.user.is_empty() { "0" } else { s.user.clone() }
     for g in terms.group_add {
-        out.process.user.additional_gids.push(std.num.parse_u32(g) ?? fail problem(501, "groups by name (--group-add $g) aren't supported yet; use a number"))
+        let number: Option<u32> = try std.num.parse_u32(g)
+        if number is .Some(id) { out.process.user.additional_gids.push(id) }
+        else { out.process.user.additional_groups.push(g.clone()) }
     }
     out.process.oom_score_adj = .Some(terms.oom_score_adj)
     for u in terms.ulimits { out.process.rlimits.push(read_ulimit(u)?) }
