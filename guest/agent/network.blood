@@ -1,0 +1,80 @@
+namespace agent
+
+// How packets that don't stay between containers get here.
+
+const QUEUE_NUMBER: u16 = 0
+/// Where connections to elsewhere are taken. Any port would do.
+const DOOR_PORT: u16 = 1
+
+/// Marks on packets, for the rules after the queue.
+const TAKEN: u32 = 1
+const REFUSED: u32 = 2
+const NOWHERE: u32 = 3
+/// The routes for packets we take.
+const TAKEN_TABLE: u8 = 100
+
+fn prepare_network() needs { linux.Sys } fails { std.os.Errno } {
+    let loopback = linux.find_link("lo")?
+    let routes = linux.open_netlink(linux.ROUTES)?
+    for address in [ports.NAMES, ports.NAMES_BEHIND, ports.MAC] { linux.add_address(routes, loopback, address, 32)? }
+    let got = try linux.route_marked(routes, TAKEN, TAKEN_TABLE)
+    // It's there already when we were started again.
+    if got is .Err(e) && e.code != linux.EEXIST { fail e }
+    linux.add_route(routes, linux.Route { local: true, link: loopback, table: TAKEN_TABLE })?
+    let _ = linux.Sys.close(routes)
+
+    let firewall = linux.open_netlink(linux.FIREWALL)?
+    rules().apply(firewall)?
+    let _ = linux.Sys.close(firewall)
+
+    let group = linux.open(CONTAINERS, linux.O_RDONLY | linux.O_DIRECTORY)?
+    let (inside, outside) = (ports.NAMES_IN_CONTAINERS, ports.NAMES_BEHIND)
+    let to_us: [linux.Question; 3] = [.Connect, .Send, .ConnectBoth]
+    for q in to_us { linux.swap_address(q, inside, outside, NAMES_PORT, group)? }
+    let from_us: [linux.Question; 2] = [.Receive, .ReceiveBoth]
+    for q in from_us { linux.swap_address(q, outside, inside, NAMES_PORT, group)? }
+    let _ = linux.Sys.close(group)
+}
+
+/// The control group with every container.
+const CONTAINERS: str = "/sys/fs/cgroup/vial"
+
+/// First the packets that start something new wait for us to decide. Then those that belong to a
+/// connection of ours are taken in, although they're for someone else.
+fn rules() -> linux.Rules {
+    let r = linux.Rules.new("vial")
+    let (first, second) = ("ask", "take")
+    let icmp: u8 = 1
+    r.add_chain(first, .Arriving, -160)
+    r.add_chain(second, .Arriving, -150)
+    for chain in ["ask", "take"] {
+        r.add(chain, [.NotFromGroup { group: ports.CONTAINERS_GROUP }, .Accept])
+        r.add(chain, [.To { address: ports.NAMES_BEHIND, mask: 0xfffffffe }, .Accept])
+        // Multicast.
+        r.add(chain, [.To { address: 0xe0000000, mask: 0xf0000000 }, .Accept])
+    }
+    // The first packet of a connection has SYN, and none of ACK, RST and FIN.
+    r.add(first, [.Protocol { number: linux.TCP }, .Byte { at: 13, mask: 0x17, value: 0x02 }, .Ask { queue: QUEUE_NUMBER }])
+    // Echo requests.
+    r.add(first, [.Protocol { number: icmp }, .Byte { at: 0, mask: 0xff, value: 8 }, .Ask { queue: QUEUE_NUMBER }])
+    // A flow has a socket of its own once we know about it.
+    let take: [linux.Step; 3] = [.Take { port: DOOR_PORT }, .Mark { mark: TAKEN }, .Accept]
+    r.add(first, [.Protocol { number: linux.UDP }, take[0], take[1], take[2]])
+    r.add(first, [.Protocol { number: linux.UDP }, .Ask { queue: QUEUE_NUMBER }])
+
+    r.add(second, [.Marked { mark: TAKEN }, .Accept])
+    r.add(second, [.Protocol { number: linux.TCP }, .Marked { mark: REFUSED }, .Refuse])
+    r.add(second, [.Marked { mark: NOWHERE }, .Unreachable])
+    r.add(second, [.Protocol { number: linux.TCP }, take[0], take[1], take[2]])
+    r
+}
+
+/// A listener for connections to any address.
+fn open_door() -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    let fd = linux.open_socket(linux.TCP)?
+    linux.stand_in(fd)?
+    linux.share_address(fd)?
+    linux.bind_to(fd, linux.Place { ip: 0, port: DOOR_PORT })?
+    let _ = linux.Sys.listen(fd, 4096)?
+    fd
+}

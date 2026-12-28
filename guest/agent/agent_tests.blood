@@ -1,0 +1,273 @@
+namespace agent
+
+/// `web` is on two networks, `guest` on the first, `cell` on an internal one, and `old` on the default.
+fn table() -> Table fails { Missing } {
+    let report = """
+        {"networks":[
+            {"name":"shop","subnet":"172.18.0.0/16","gateway":"172.18.0.1","internal":false},
+            {"name":"Back","subnet":"172.19.0.0/16","gateway":"172.19.0.1","internal":false},
+            {"name":"inside","subnet":"172.20.0.0/16","gateway":"172.20.0.1","internal":true},
+            {"name":"bridge","subnet":"172.17.0.0/16","gateway":"172.17.0.1","internal":false}
+        ],"members":[
+            {"container":0,"network":0,"ip":"172.18.0.2","names":["web","Shelf","0123456789ab"],"asks_others":false},
+            {"container":0,"network":1,"ip":"172.19.0.2","names":["web"],"asks_others":false},
+            {"container":1,"network":0,"ip":"172.18.0.3","names":["guest","shelf"],"asks_others":true,"links":[{"name":"DB","ip":"172.18.0.2"}]},
+            {"container":2,"network":2,"ip":"172.20.0.2","names":["cell"],"asks_others":false},
+            {"container":3,"network":3,"ip":"172.17.0.2","names":[],"asks_others":false}
+        ]}
+        """
+    Table.parse(std.bytes.of_str(report)) ?? fail Missing {}
+}
+
+@derive(Copy)
+struct Missing {}
+
+fn ip(text: str) -> u32 { read_ip(text) ?? 0 }
+
+test "tables that make no sense" {
+    for bad in [
+        "", "{}", "[]", r#"{"networks":[{"name":"a","subnet":"1.2.3.4","gateway":"","internal":false}],"members":[]}"#
+        r#"{"networks":[],"members":[{"container":0,"network":0,"ip":"1.2.3.4","names":[],"asks_others":false}]}"#
+    ] { assert Table.parse(std.bytes.of_str(bad)) is .None }
+}
+
+test "where containers can go" {
+    let t = table()?
+    let web = ip("172.18.0.2")
+    assert t.where_to(web, ip("1.1.1.1")) == .Beyond { ip: ip("1.1.1.1") }
+    assert t.where_to(web, ports.MAC) == .Mac && t.where_to(web, ip("172.18.0.1")) == .Mac && t.where_to(web, ip("172.17.0.1")) == .Mac
+    // The other networks, this VM, and everyone at once.
+    for there in ["172.17.0.2", "172.20.0.2", "127.0.0.1", "0.0.0.0", "192.0.0.53", "224.0.0.1", "255.255.255.255"] {
+        assert t.where_to(web, ip(there)) == .Nowhere
+    }
+    for there in ["1.1.1.1", "192.0.0.254", "172.20.0.1"] { assert t.where_to(ip("172.20.0.2"), ip(there)) == .Nowhere }
+}
+
+test "names of containers" {
+    let t = table()?
+    let (web, guest) = (ip("172.18.0.2"), ip("172.18.0.3"))
+    assert t.find_name(guest, "web") == .Some([web]) && t.find_name(guest, "web.shop") == .Some([web])
+    assert t.find_name(guest, "0123456789ab") == .Some([web]) && t.find_name(guest, "shelf") == .Some([web, guest])
+    assert t.find_name(guest, "web.back") is .None && t.find_name(web, "web.back") == .Some([ip("172.19.0.2")])
+    // A link is only there for the one that asked for it.
+    assert t.find_name(guest, "db") == .Some([web]) && t.find_name(web, "db") is .None
+    // Nobody hears about others: not from other networks, not on the default one, and not from outside.
+    assert t.find_name(guest, "cell") is .None && t.find_name(ip("172.17.0.2"), "web") is .None && t.find_name(ip("9.9.9.9"), "web") is .None
+    assert t.find_address(guest, web) == .Some("web.shop") && t.find_address(guest, ip("172.19.0.2")) is .None
+    assert t.find_address(ip("172.17.0.2"), ip("172.17.0.2")) is .None
+}
+
+test "who may ask about names outside" {
+    let t = table()?
+    assert t.may_look_up(ip("172.18.0.2")) && t.may_look_up(ip("172.17.0.2")) && t.may_look_up(ip("192.0.0.130"))
+    assert !t.may_look_up(ip("172.18.0.3")) && !t.may_look_up(ip("172.20.0.2"))
+}
+
+/// A question about `name`, with whatever comes after it.
+fn question(name: str, kind: u16, extra: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, if extra.len > 0 { 1 } else { 0 }])
+    out.push_bytes(name_bytes(name).view_of())
+    out.push_u16_be(kind)
+    out.push_u16_be(INTERNET)
+    out.push_bytes(extra)
+    out
+}
+
+test "questions about names" {
+    let q = read_query(question("Web.Shop", KIND_A, b"").view_of()) ?? fail Missing {}
+    assert q.id == 0x1234 && q.name == "web.shop" && q.kind == KIND_A && q.class == INTERNET && q.most == 512 && !q.extended
+    let more = read_query(question("a", KIND_AAAA, [0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0]).view_of()) ?? fail Missing {}
+    assert more.most == 4096 && more.extended && more.kind == KIND_AAAA
+
+    // Cut off anywhere, it's not a question.
+    let whole = question("web.shop", KIND_A, b"")
+    for size in 0..whole.len() { assert read_query(whole.view_range(0, size)) is .None }
+    // A name can't point elsewhere, and an answer isn't a question.
+    let odd = question("web", KIND_A, b"")
+    odd.set(12, 0xc0)
+    assert read_query(odd.view_of()) is .None
+    let answer = question("web", KIND_A, b"")
+    answer.set(2, 0x81)
+    assert read_query(answer.view_of()) is .None
+}
+
+test "answers about names" {
+    let q = read_query(question("web", KIND_A, b"").view_of()) ?? fail Missing {}
+    let failed = answer_to(q, FAILED, 0, b"")
+    assert failed.view_range(0, 12) == [0x12, 0x34, 0x81, 0x82, 0, 1, 0, 0, 0, 0, 0, 0] && failed.view_range(12, failed.len()) == q.section.view_of()
+    let long = std.bytes.Bytes.zeroed(600)
+    let cut = shortened(q, answer_to(q, 0, 9, long.view_of()))
+    assert cut.byte(2) == 0x83 && cut.len() == 12 + q.section.len()
+}
+
+test "addresses as names" {
+    assert read_reverse("2.0.17.172.in-addr.arpa") == .Some(ip("172.17.0.2"))
+    for bad in ["2.0.17.172", "0.17.172.in-addr.arpa", "2.0.17.300.in-addr.arpa", "a.2.0.17.172.in-addr.arpa", "2.0.17.172.ip6.arpa"] {
+        assert read_reverse(bad) is .None
+    }
+}
+
+/// A packet from 172.17.0.2 to 1.1.1.1.
+fn packet(protocol: u8, rest: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x45, 0, 0, 0, 0, 0, 0, 0, 64, protocol, 0, 0, 172, 17, 0, 2, 1, 1, 1, 1])
+    out.push_bytes(rest)
+    out
+}
+
+test "packets" {
+    let (from, to) = (ip("172.17.0.2"), ip("1.1.1.1"))
+    let tcp = look_at(packet(linux.TCP, [0x80, 0, 0, 80, 0, 0, 0, 0, 0, 0]).view_of()) ?? fail Missing {}
+    assert tcp.flow == Flow { kind: .Tcp, from: linux.Place { ip: from, port: 32768 }, to: linux.Place { ip: to, port: 80 } }
+    let udp = look_at(packet(linux.UDP, [0, 1, 0, 53, 0, 9, 0, 0, 7]).view_of()) ?? fail Missing {}
+    assert udp.flow.kind == .Udp && udp.flow.to.port == 53 && udp.data == 28
+    let ping = look_at(packet(1, [8, 0, 0, 0, 0, 5, 0, 1]).view_of()) ?? fail Missing {}
+    assert ping.flow.kind == .Ping && ping.flow.from.port == 5 && ping.flow.to.port == 0 && ping.data == 20
+
+    assert look_at(packet(linux.UDP, [0, 1, 0, 53, 0, 9, 0]).view_of()) is .None
+    assert look_at(packet(50, [0, 1, 0, 53, 0, 9, 0, 0]).view_of()) is .None && look_at(b"") is .None
+    // Its header says that it's longer than all of it.
+    let odd = packet(linux.UDP, [0, 1, 0, 53, 0, 9, 0, 0])
+    odd.set(0, 0x4f)
+    assert look_at(odd.view_of()) is .None
+}
+
+/// A TCP packet with these flags and this much data.
+fn segment(flags: u8, data: u64) -> std.bytes.Bytes {
+    let out = packet(linux.TCP, [0x80, 0, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, flags, 0, 0, 0, 0, 0, 0])
+    for _ in 0..data { out.push_bytes([7]) }
+    out.put_u16_be(2, out.len().to_u16())
+    out
+}
+
+test "packets that a program has to see" {
+    let (syn, ack, fin): (u8, u8, u8) = (2, 16, 1)
+    let to = ip("1.1.1.1")
+    assert needs_someone(segment(syn, 0).view_of()) == .Some(to) && needs_someone(segment(ack, 1).view_of()) == .Some(to)
+    // Linux takes these by itself.
+    for quiet in [syn | ack, ack] { assert needs_someone(segment(quiet, 0).view_of()) is .None }
+    // Linux can put many into one, and then the size doesn't fit.
+    let big = segment(ack, 0)
+    big.put_u16_be(2, 0)
+    assert needs_someone(big.view_of()) == .Some(to)
+    // We only get the first part of a long one.
+    let long = segment(ack, 100)
+    assert needs_someone(long.view_range(0, 60)) == .Some(to)
+    let later_part = segment(ack, 0)
+    later_part.put_u16_be(6, 100)
+    assert needs_someone(later_part.view_of()) == .Some(to)
+    assert needs_someone(packet(linux.UDP, [0, 1, 0, 53, 0, 9, 0, 0, 7]).view_of()) == .Some(to)
+    assert needs_someone(b"") is .None && needs_someone(b"not a packet of any kind") is .None
+}
+
+test "projects that sleep" {
+    let report = r#"{"networks":[],"members":[],"number":7,"sleepers":[{"group":1000,"containers":[0,2],"asleep":true},{"group":1003,"containers":[4294967294],"asleep":false}]}"#
+    let t = Table.parse(std.bytes.of_str(report)) ?? fail Missing {}
+    assert t.number == 7 && t.sleepers.len() == 2 && t.sleepers[0].asleep && !t.sleepers[1].asleep
+    assert t.sleeper_of.lookup(2) == .Some(0) && t.sleeper_of.lookup(ON_HOST) == .Some(1) && t.sleeper_of.lookup(1) is .None
+    // When we last mentioned one says nothing about the rules it needs.
+    let same = Table.parse(std.bytes.of_str(report)) ?? fail Missing {}
+    same.sleepers[0].told = 5
+    assert same_sleepers(t.sleepers, same.sleepers)
+    same.sleepers[0].asleep = false
+    assert !same_sleepers(t.sleepers, same.sleepers) && !same_sleepers(t.sleepers, [])
+}
+
+const GB: u64 = 1024 * MEGABYTE
+
+test "taking away files that nobody uses" {
+    let now = Household { files: 1 * GB, missed: 0, crumbs: 0, worked: 0, hurry: false }
+    let t = Thrift.new(now)
+    assert t.plan(now) == Chores { take: 32 * MEGABYTE, tidy: false }
+    now.files = 64 * MEGABYTE
+    assert t.plan(now).take == LEAST
+    now.files = 1 * MEGABYTE
+    assert t.plan(now).take == 1 * MEGABYTE
+    // Something needed what was gone, so the rest stays for longer each time.
+    now.files = 1 * GB
+    assert t.plan(now).take == 32 * MEGABYTE
+    let pauses: Vec<u64> = []
+    for _ in 0..7 {
+        now.missed += 32 * MEGABYTE
+        let rounds: u64 = 0
+        while t.plan(now).take == 0 { rounds += 1 }
+        pauses.push(rounds)
+    }
+    assert pauses == [2, 3, 5, 9, 17, 17, 17]
+    // And then nothing does, so it goes on.
+    for _ in 0..5 { assert t.plan(now).take > 0 }
+    // When the Mac is short of memory, that's more important.
+    now.hurry = true
+    for _ in 0..3 {
+        now.missed += 1 * GB
+        assert t.plan(now).take == 256 * MEGABYTE
+    }
+}
+
+test "when to move things together" {
+    let now = Household { files: 0, missed: 0, crumbs: 63 * MEGABYTE, worked: 0, hurry: false }
+    let t = Thrift.new(now)
+    assert !t.plan(now).tidy
+    now.crumbs += 1 * MEGABYTE
+    assert t.plan(now).tidy
+    // Not while programs are at work.
+    now.worked += BUSY
+    assert !t.plan(now).tidy
+    // What couldn't be moved the last time stays where it is.
+    t.settled = 50 * MEGABYTE
+    assert !t.plan(now).tidy
+    now.crumbs = 114 * MEGABYTE
+    assert t.plan(now).tidy
+    now.crumbs = 10 * MEGABYTE
+    assert !t.plan(now).tidy
+    now.crumbs = 74 * MEGABYTE
+    assert t.plan(now).tidy
+}
+
+test "what Linux says about its memory" {
+    assert number_after("anon 5\nfile 70\nfile_mapped 8\n", "file") == 70 && number_after("anon 5\n", "file") == 0
+    assert crumbs_in("Node 0, zone   Normal      1      2      0      0      0      0      1      9      9      9      9 \n") == PAGE * (1 + 4 + 64)
+    assert crumbs_in("") == 0
+    let zones = """
+Node 0, zone   Normal
+  pages free     206740
+  pagesets
+    cpu: 0
+              count:    12
+              high:     2050
+              batch:    63
+    cpu: 1
+              count:    30
+              high:     2050
+Node 0, zone  Movable
+  pagesets
+"""
+    assert kept_by_cpus(zones) == PAGE * 42
+    assert kept_by_cpus("") == 0
+}
+
+test "local domains lead to the Mac" {
+    let records = std.bytes.Bytes.new()
+    let all: Vec<(u16, [u8])> = [(KIND_A, b"\x7f\0\0\x01"), (KIND_AAAA, b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01"), (KIND_A, b"\x0a\x01\x02\x03")]
+    for (kind, data) in all {
+        records.push_bytes(b"\x03web\x04vial\xc0\x0c")
+        records.push_u16_be(kind)
+        records.push_u16_be(INTERNET)
+        records.push_u32_be(10)
+        records.push_u16_be(data.len.to_u16())
+        records.push_bytes(data)
+    }
+    let count: u16 = 3
+    from_here(mut records, mut count)
+    assert count == 2
+    let size = 11 + 10 + 4
+    assert records.len() == 2 * size
+    assert records.view_range(size - 4, size) == b"\xc0\0\0\xfe"
+    assert records.view_range(2 * size - 4, 2 * size) == b"\x0a\x01\x02\x03"
+    // Something that's cut off.
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(b"\x03web")
+    from_here(mut part, mut count)
+    assert count == 0 && part.is_empty()
+}

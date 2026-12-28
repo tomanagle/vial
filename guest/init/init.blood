@@ -1,0 +1,122 @@
+/// The first process in the VM. It prepares Linux, keeps the engine running, and turns the VM off when
+/// the engine is done.
+namespace init
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, linux.Sys } {
+        if linux.Sys.getpid() != 1 {
+            std.sys.Stdio.eprintln("init: this only works as the first process")
+            return 2
+        }
+        let ready = try prepare()
+        match ready {
+            .Ok(_) => keep_running()
+            .Err(e) => say("could not ${e.what}: ${std.sys.io_of(e.code, "").kind.message()}")
+        }
+        power_off()
+    }
+}
+
+struct Failure { what: str, code: i32 }
+
+priv fn tried<T>(what: str, move got: Result<T, std.os.Errno>) -> T fails { Failure } {
+    match move got {
+        .Ok(value) => value
+        .Err(e) => fail Failure { what: what.clone(), code: e.code }
+    }
+}
+
+priv fn say(line: str) needs { linux.Sys } { let _ = (try linux.write_all(2, "init: $line\n")).ok() }
+
+priv fn prepare() needs { linux.Sys } fails { Failure } {
+    let quiet = linux.NO_SUID | linux.NO_DEVICES | linux.NO_PROGRAMS
+    mount("proc", "/proc", [], quiet)?
+    mount("sysfs", "/sys", [], quiet)?
+    mount("devtmpfs", "/dev", [], linux.NO_SUID)?
+    mount("tmpfs", "/run", [("mode", .Some("755"))], linux.NO_SUID | linux.NO_DEVICES)?
+    mount("tmpfs", "/tmp", [], linux.NO_SUID | linux.NO_DEVICES)?
+    // Containers can't change the limits of the groups that they're given to manage.
+    mount("cgroup2", "/sys/fs/cgroup", [("nsdelegate", .None), ("memory_recursiveprot", .None)], quiet)?
+    // What's unused on the disk is already zero, so Linux needn't make sure of that in the background. Nor
+    // should it look at all of the disk to know what's free: for 1 TB, it would keep 96 MB about that.
+    // What gets free goes back to the Mac.
+    mount("ext4", "/data", [("source", .Some("/dev/vdb")), ("noinit_itable", .None), ("no_prefetch_block_bitmaps", .None), ("discard", .None)], linux.NO_ACCESS_TIME)?
+    // Each file that containers can have from the Mac is somewhere in here.
+    mount("virtiofs", "/mac", [("source", .Some("mac"))], linux.NO_SUID | linux.NO_DEVICES)?
+    mount("binfmt_misc", "/proc/sys/fs/binfmt_misc", [], quiet)?
+    for (name, start) in INTEL { tried("let $name programs run", try linux.write_setting(linux.HERE, "/proc/sys/fs/binfmt_misc/register", INTEL_RULE.replace("NAME", name).replace("START", start)))? }
+    // Not only root may use these, as elsewhere.
+    for path in ["/dev/fuse", "/dev/net/tun"] { tried("open up $path", try linux.change_mode(path, 0o666))? }
+    // There may be no graphics card.
+    for path in ["/dev/dri/renderD128", "/dev/dri/card0"] { let _ = (try linux.change_mode(path, 0o666)).ok() }
+    tried("start the loopback interface", try linux.start_loopback())?
+    tried("set the host name", try linux.Sys.set_host_name("vial"))?
+    for (path, value) in SETTINGS {
+        tried("set $path", try linux.write_setting(linux.HERE, "/proc/sys/$path", value))?
+    }
+}
+
+/// Limits that are too low for a computer that runs many programs at once, such as databases and
+/// tools that watch files.
+const SETTINGS: [(str, str); 9] = [
+    ("vm/max_map_count", "1048576"), ("fs/inotify/max_user_watches", "1048576"), ("fs/inotify/max_user_instances", "8192")
+    // Linux chooses this by the memory that it starts with, which is only a part of what it can have.
+    ("fs/file-max", "9223372036854775807")
+    ("kernel/pid_max", "4194304"), ("vm/overcommit_memory", "1"), ("net/core/somaxconn", "4096")
+    // What containers send to each other needn't pass the firewall, and their networks have no IPv6.
+    ("net/bridge/bridge-nf-call-iptables", "0"), ("net/ipv6/conf/default/disable_ipv6", "1")
+]
+
+/// How the files of programs for Intel CPUs start. Linux reads the `\x` itself.
+const INTEL: [(str, str); 2] = [
+    ("amd64", r"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00")
+    ("386", r"\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x03\x00")
+]
+
+/// Has Linux give such programs to FEX. The second part says which bits of the start count. The letters at
+/// the end let FEX know how the program was called and give it the program's rights, and have Linux open FEX
+/// now, so that it works in containers, which don't have it.
+const INTEL_RULE: str = r":NAME:M:0:START:\xff\xff\xff\xff\xff\xfe\xfe\x00\x00\x00\x00\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/bin/fex:POCF"
+
+priv fn mount(kind: str, at: str, options: [(str, Option<str>)], attributes: u64) needs { linux.Sys } fails { Failure } {
+    let fs = tried("make a $kind file system", try linux.new_filesystem(kind, options, attributes))?
+    let place = tried("open $at", try linux.open(at, linux.O_PATH | linux.O_DIRECTORY))?
+    tried("mount $at", try linux.attach(fs, place))?
+    let _ = linux.Sys.close(fs)
+    let _ = linux.Sys.close(place)
+}
+
+/// Starts the engine, and starts it again if it ends by accident. The new one stops the containers that
+/// the old one left behind. Processes that nobody waits for end up here too.
+priv fn keep_running() needs { linux.Sys, std.sys.Clock } {
+    let null = linux.open("/dev/null", linux.O_RDWR) ?? return say("could not open /dev/null")
+    for (what, does) in [("memory", "saves memory"), ("translations", "translates Intel programs")] {
+        if (try linux.start_program(["/bin/agent", what.clone()], [], [null, 2, 2])) is .Err(_) { say("could not start the program that $does") }
+    }
+    loop {
+        let engine = linux.start_program(["/bin/engine", "serve"], [], [null, 2, 2]) ?? return say("could not start the engine")
+        loop {
+            let status: i32 = 0
+            let ended = linux.Sys.wait(-1, mut status, 0) ?? continue
+            if ended != engine { continue }
+            if status == 0 { return }
+            say("the engine ended with status ${linux.exit_status(status)}; starting it again")
+            // If it can't run at all, this keeps the VM from doing nothing else.
+            std.sys.Clock.sleep(std.time.millis(200))
+            break
+        }
+    }
+}
+
+/// Returns only if Linux refuses, and the kernel then panics because its first process ended.
+priv fn power_off() -> u8 needs { linux.Sys } {
+    let _ = (try linux.Sys.kill_all(-1, linux.SIGKILL)).ok()
+    linux.Sys.sync()
+    let _ = (try linux.keep_translations(-1)).ok()
+    let lazily: i32 = 2
+    let _ = (try linux.Sys.detach(c"/data", lazily)).ok()
+    linux.Sys.sync()
+    let _ = (try linux.Sys.reboot(linux.POWER_OFF)).ok()
+    say("could not turn the VM off")
+    1
+}

@@ -1,0 +1,399 @@
+namespace agent
+
+// The name server that containers ask. It knows what they are called, and has the Mac look up the rest.
+
+const NAMES_PORT: u16 = 53
+
+struct Names {
+    /// The connection to the program on the Mac that looks up names, which is only there while it's
+    /// in use, and what's on its way to and from it.
+    mac: i32
+    ready: bool
+    out: std.bytes.Bytes
+    input: std.bytes.Bytes
+    /// Questions that the Mac has, by the number it has for them.
+    asked: std.Map<u16, Asked>
+    next: u16
+    used: u64
+}
+
+/// A question and who wants to know.
+struct Asked { query: Query, client: Client, at: u64 }
+
+@derive(Copy)
+enum Client {
+    /// It asked with a datagram, which came to this socket.
+    Letter { socket: i32, place: linux.Place }
+    /// It asks over a connection, which is this link.
+    Stream { link: u64, round: u64 }
+}
+
+struct Query {
+    id: u16
+    /// In small letters, without the dot at the end.
+    name: str
+    kind: u16
+    class: u16
+    /// The part of the message with the question, which goes in the answer too.
+    section: std.bytes.Bytes
+    /// The longest answer that a datagram may have.
+    most: u64
+    /// It has the additional record that newer programs send.
+    extended: bool
+}
+
+const KIND_A: u16 = 1
+const KIND_PTR: u16 = 12
+const KIND_AAAA: u16 = 28
+const KIND_OPT: u16 = 41
+const INTERNET: u16 = 1
+/// Answers that go wrong: the question makes no sense, we couldn't find out, there's no such name, and
+/// we don't do that.
+const MALFORMED: u8 = 1
+const FAILED: u8 = 2
+const NOT_IMPLEMENTED: u8 = 4
+/// How long programs may remember an answer of ours, in seconds.
+const REMEMBER: u32 = 600
+const RESOLVER_IDLE: u64 = 60 * SECOND
+const GIVE_UP_AFTER: u64 = 40 * SECOND
+
+fn Names.new() -> Names {
+    Names {
+        mac: NO_FILE, ready: false, out: std.bytes.Bytes.new(), input: std.bytes.Bytes.new()
+        asked: std.Map.new<u16, Asked>(), next: 0, used: 0
+    }
+}
+
+fn Names.is_open(n: Names) -> bool { n.mac != NO_FILE }
+
+/// Listens for questions on an address of ours: in datagrams, or on connections.
+fn open_questions(ip: u32, protocol: u8) -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    let fd = linux.open_socket(protocol)?
+    linux.share_address(fd)?
+    linux.bind_to(fd, linux.Place { ip, port: NAMES_PORT })?
+    if protocol == linux.TCP { let _ = linux.Sys.listen(fd, 128)? }
+    fd
+}
+
+fn Agent.take_questions(mut a: Agent, socket: i32) needs { std.sys.Host, linux.Sys } {
+    loop {
+        let (n, place) = linux.receive_from(socket, mut a.buffer.slice_mut(0, CHUNK)) ?? return
+        let message = std.bytes.Bytes.new()
+        message.push_bytes(a.buffer.view_range(0, n))
+        a.take_question(message.view_of(), .Letter { socket, place }, place.ip)
+    }
+}
+
+fn Agent.take_long_questions(mut a: Agent, listener: i32) needs { std.sys.Host, linux.Sys } {
+    while linux.accept_next(listener) is .Some(fd) {
+        let nobody = linux.Place { ip: 0, port: 0 }
+        let (_, from) = linux.ends_of(fd) ?? (nobody, nobody)
+        let _ = a.add_link(.Questioning, Flow { kind: .Tcp, from, to: nobody }, fd, NO_FILE)
+    }
+}
+
+/// Reads questions from a connection. Each has its size before it.
+fn Agent.read_questions(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } {
+    while a.links[i].ends[INNER].readable {
+        match (try linux.Sys.read(a.links[i].ends[INNER].fd, mut a.buffer.slice_mut(0, CHUNK))) {
+            .Ok(0) => return a.close_link(i, true)
+            .Ok(n) => a.links[i].line.push_bytes(a.buffer.view_range(0, n.to_u64()))
+            .Err(e) => {
+                if e.code != linux.EAGAIN { return a.drop_link(i) }
+                a.links[i].ends[INNER].readable = false
+            }
+        }
+    }
+    let round = a.links[i].round
+    while next_frame(mut a.links[i].line) is .Some(message) {
+        a.take_question(message.view_of(), .Stream { link: i, round }, a.links[i].flow.from.ip)
+        if a.links[i].round != round || a.links[i].stage != .Questioning { return }
+    }
+}
+
+/// Takes the first message out of `bytes`, if all of it is there. Its size is in the 2 bytes before it.
+fn next_frame(mut bytes: std.bytes.Bytes) -> Option<std.bytes.Bytes> {
+    if bytes.len() < 2 { return .None }
+    let size = std.bytes.load_u16_be(bytes.view_of(), 0).to_u64()
+    if bytes.len() < 2 + size { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes.view_range(2, 2 + size))
+    bytes.consume(2 + size)
+    .Some(out)
+}
+
+/// Answers a question, or has the Mac do it.
+priv fn Agent.take_question(mut a: Agent, message: [u8], client: Client, asker: u32) needs { std.sys.Host, linux.Sys } {
+    let q = match read_query(message) {
+        .Some(q) => q
+        .None => return
+    }
+    if q.class == INTERNET {
+        let ips: Option<Vec<u32>> = if is_mac(q.name) { .Some([ports.MAC]) } else { a.table.find_name(asker, q.name) }
+        if ips is .Some(all) {
+            let records = std.bytes.Bytes.new()
+            let count: u16 = 0
+            if q.kind == KIND_A {
+                // Containers that share a name take turns.
+                let first = a.names.next.to_u64()
+                a.names.next = a.names.next.wrapping_add(1)
+                for n in 0..all.len() {
+                    push_record(mut records, KIND_A, linux.big(all[(first + n) % all.len()]).view_of())
+                    count += 1
+                }
+            }
+            a.reply(client, answer_to(q, 0, count, records.view_of()))
+            return
+        }
+        if q.kind == KIND_PTR && read_reverse(q.name) is .Some(ip) {
+            if a.table.find_address(asker, ip) is .Some(name) {
+                let records = std.bytes.Bytes.new()
+                push_record(mut records, KIND_PTR, name_bytes(name).view_of())
+                a.reply(client, answer_to(q, 0, 1, records.view_of()))
+                return
+            }
+        }
+    }
+    if a.table.may_look_up(asker) { a.ask_mac(move q, client) } else { a.reply(client, answer_to(q, FAILED, 0, b"")) }
+}
+
+/// What programs call the Mac.
+priv fn is_mac(name: str) -> bool {
+    match name {
+        "host.docker.internal" => true
+        "gateway.docker.internal" => true
+        "docker.for.mac.host.internal" => true
+        "docker.for.mac.localhost" => true
+        _ => false
+    }
+}
+
+priv fn Agent.reply(mut a: Agent, client: Client, message: std.bytes.Bytes) needs { std.sys.Host, linux.Sys } {
+    match client {
+        .Letter { socket, place } => { let _ = (try linux.send_to(socket, place, message.view_of())).ok() }
+        .Stream { link, round } => {
+            if a.links[link].round != round || a.links[link].stage != .Questioning { return }
+            let framed = std.bytes.Bytes.new()
+            framed.push_u16_be(message.len().to_u16())
+            framed.push_bytes(message.view_of())
+            let sent = try linux.Sys.write(a.links[link].ends[INNER].fd, framed.view_of())
+            // One that asks this much without reading the answers isn't worth more.
+            if sent != .Ok(framed.len().cast_signed()) { a.drop_link(link) }
+        }
+    }
+}
+
+/// Reads a message with one question. `.None` when it isn't one that anyone could answer.
+fn read_query(b: [u8]) -> Option<Query> {
+    if b.len < 12 || b[2] & 0x80 != 0 || std.bytes.load_u16_be(b, 4) != 1 { return .None }
+    let name = std.bytes.Bytes.new()
+    let at: u64 = 12
+    loop {
+        if at >= b.len { return .None }
+        let size = b[at].to_u64()
+        at += 1
+        if size == 0 { break }
+        if size > 63 || at + size > b.len || name.len() + size > 255 { return .None }
+        if !name.is_empty() { name.push_byte(DOT) }
+        name.push_bytes(b[at..at + size])
+        at += size
+    }
+    if at + 4 > b.len { return .None }
+    let section = std.bytes.Bytes.new()
+    section.push_bytes(b[12..at + 4])
+    // The additional record comes last. It has no name, and says how long an answer may be.
+    let extra = at + 4
+    let extended = std.bytes.load_u16_be(b, 10) == 1 && extra + 11 <= b.len && b[extra] == 0 && std.bytes.load_u16_be(b, extra + 1) == KIND_OPT
+    .Some(Query {
+        id: std.bytes.load_u16_be(b, 0)
+        name: std.text.ascii_lower_str(std.text.from_utf8_lossy(name.view_of()))
+        kind: std.bytes.load_u16_be(b, at)
+        class: std.bytes.load_u16_be(b, at + 2)
+        section
+        most: if extended { std.num.max(std.bytes.load_u16_be(b, extra + 3).to_u64(), 512) } else { 512 }
+        extended
+    })
+}
+
+const DOT: u8 = 46
+
+/// An answer with `count` records, or with a `problem`.
+fn answer_to(q: Query, problem: u8, count: u16, records: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(q.id)
+    // It's an answer, and we look things up elsewhere when we're asked to, which it says we were.
+    out.push_byte(0x81)
+    out.push_byte(0x80 | problem)
+    out.push_u16_be(1)
+    out.push_u16_be(count)
+    out.push_u16_be(0)
+    out.push_u16_be(if q.extended { 1 } else { 0 })
+    out.push_bytes(q.section.view_of())
+    out.push_bytes(records)
+    if q.extended {
+        out.push_byte(0)
+        out.push_u16_be(KIND_OPT)
+        out.push_u16_be(4096)
+        out.push_u32_be(0)
+        out.push_u16_be(0)
+    }
+    out
+}
+
+/// The same for a client with room for `most` bytes. When that's too few, it's told to ask again over
+/// a connection.
+fn shortened(q: Query, move message: std.bytes.Bytes) -> std.bytes.Bytes {
+    if message.len() <= q.most { return message }
+    let short = answer_to(q, 0, 0, b"")
+    short.set(2, 0x83)
+    short
+}
+
+/// A record for the name in the question.
+priv fn push_record(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
+    let name_at_byte_12: u16 = 0xc00c
+    out.push_u16_be(name_at_byte_12)
+    out.push_u16_be(kind)
+    out.push_u16_be(INTERNET)
+    out.push_u32_be(REMEMBER)
+    out.push_u16_be(value.len.to_u16())
+    out.push_bytes(value)
+}
+
+fn name_bytes(name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for part in name.split(".") {
+        let size = std.num.min(part.len(), 63)
+        if size == 0 { continue }
+        out.push_byte(size.to_u8())
+        out.push_bytes(std.bytes.of_str(part)[0..size])
+    }
+    out.push_byte(0)
+    out
+}
+
+/// The address in a name such as `2.0.17.172.in-addr.arpa`.
+fn read_reverse(name: str) -> Option<u32> {
+    let parts = name.split(".")
+    if parts.len() != 6 || parts[4] != "in-addr" || parts[5] != "arpa" { return .None }
+    read_ip("${parts[3]}.${parts[2]}.${parts[1]}.${parts[0]}")
+}
+
+// The Mac. Each question is its size, our number for it, the kind and class it asks for, and the name.
+// Each answer is its size, our number, what went wrong, how many records there are, and the records.
+
+priv fn Agent.ask_mac(mut a: Agent, move q: Query, client: Client) needs { std.sys.Host, linux.Sys } {
+    if a.names.mac == NO_FILE {
+        let fd = linux.start_call(ports.RESOLVE, false, LETTER_ROOM) ?? return a.reply(client, answer_to(q, FAILED, 0, b""))
+        a.names.mac = fd
+        a.names.ready = false
+        let changes = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+        let _ = (try std.sys.Poll.register(mut a.poller, fd, std.sys.Token { raw: RESOLVER }, changes)).ok()
+    }
+    if a.names.asked.len() >= 60000 { return }
+    let number = a.names.next
+    while a.names.asked.contains(number) { number = number.wrapping_add(1) }
+    a.names.next = number.wrapping_add(1)
+    a.names.out.push_u16_be((6 + q.name.len()).to_u16())
+    a.names.out.push_u16_be(number)
+    a.names.out.push_u16_be(q.kind)
+    a.names.out.push_u16_be(q.class)
+    a.names.out.push_str(q.name)
+    a.names.asked.insert(number, Asked { query: q, client, at: a.now })
+    a.names.used = a.now
+    a.send_questions()
+}
+
+priv fn Agent.send_questions(mut a: Agent) needs { std.sys.Host, linux.Sys } {
+    while a.names.ready && !a.names.out.is_empty() {
+        match (try linux.Sys.write(a.names.mac, a.names.out.view_of())) {
+            .Ok(n) => a.names.out.consume(n.to_u64())
+            .Err(e) => {
+                a.names.ready = false
+                if e.code != linux.EAGAIN { a.lose_resolver() }
+            }
+        }
+    }
+}
+
+fn Agent.hear_resolver(mut a: Agent, e: std.sys.PollEvent) needs { std.sys.Host, linux.Sys } {
+    if a.names.mac == NO_FILE { return }
+    if e.writable && !a.names.ready {
+        if (try linux.connected(a.names.mac)) is .Err(_) { return a.lose_resolver() }
+        a.names.ready = true
+        a.send_questions()
+    }
+    if !e.readable { return }
+    while a.names.mac != NO_FILE {
+        match (try linux.Sys.read(a.names.mac, mut a.buffer.slice_mut(0, CHUNK))) {
+            .Ok(0) => return a.lose_resolver()
+            .Ok(n) => a.names.input.push_bytes(a.buffer.view_range(0, n.to_u64()))
+            .Err(problem) => {
+                if problem.code != linux.EAGAIN { return a.lose_resolver() }
+                break
+            }
+        }
+    }
+    while next_frame(mut a.names.input) is .Some(m) {
+        if m.len() < 5 { continue }
+        let number = std.bytes.load_u16_be(m.view_of(), 0)
+        let asked = match a.names.asked.remove(number) {
+            .Some(asked) => asked
+            .None => continue
+        }
+        let count = std.bytes.load_u16_be(m.view_of(), 3)
+        let records = std.bytes.Bytes.new()
+        records.push_bytes(m.view_range(5, m.len()))
+        if asked.query.name.ends_with(".local") { from_here(mut records, mut count) }
+        let whole = answer_to(asked.query, m.byte(2) & 15, count, records.view_of())
+        a.reply(asked.client, if asked.client is .Letter { .. } { shortened(asked.query, move whole) } else { whole })
+    }
+}
+
+/// The Mac answers for local domains itself, such as `web.vial.local`. It finds them at 127.0.0.1, but in a container
+/// that's the container. There's no such address in IPv6, so that one goes.
+fn from_here(mut records: std.bytes.Bytes, mut count: u16) {
+    let all = records.view_of()
+    let out = std.bytes.Bytes.new()
+    let kept: u16 = 0
+    let at: u64 = 0
+    while at < all.len {
+        let start = at
+        // The name ends with nothing, or says where the rest of it is.
+        while at < all.len && all[at] != 0 && all[at] < 0xc0 { at += 1 + all[at].to_u64() }
+        at += if at < all.len && all[at] >= 0xc0 { 2 } else { 1 }
+        if at + 10 > all.len { break }
+        let (kind, size) = (std.bytes.load_u16_be(all, at), std.bytes.load_u16_be(all, at + 8).to_u64())
+        let data = at + 10
+        at = data + size
+        if at > all.len { break }
+        if kind == KIND_AAAA && size == 16 && std.bytes.load_u64_be(all, data) == 0 && std.bytes.load_u64_be(all, data + 8) == 1 { continue }
+        kept += 1
+        if kind == KIND_A && size == 4 && all[data] == 127 {
+            out.push_bytes(all[start..data])
+            out.push_u32_be(ports.MAC)
+        } else {
+            out.push_bytes(all[start..at])
+        }
+    }
+    records = out
+    count = kept
+}
+
+/// The Mac can't look up anything any more. The next question makes us try again.
+priv fn Agent.lose_resolver(mut a: Agent) needs { std.sys.Host, linux.Sys } {
+    let _ = (try std.sys.Poll.deregister(mut a.poller, a.names.mac)).ok()
+    let _ = linux.Sys.close(a.names.mac)
+    a.names.mac = NO_FILE
+    a.names.out.clear()
+    a.names.input.clear()
+    let lost = std.mem.replace(mut a.names.asked, std.Map.new<u16, Asked>())
+    for asked in lost.values() { a.reply(asked.client, answer_to(asked.query, FAILED, 0, b"")) }
+}
+
+/// Lets the program on the Mac end when nobody asks anything, and gives up on old questions.
+fn Agent.sweep_names(mut a: Agent) needs { std.sys.Host, linux.Sys } {
+    if a.names.mac == NO_FILE { return }
+    let idle = a.now - a.names.used
+    if a.names.asked.is_empty() && idle > RESOLVER_IDLE || !a.names.asked.is_empty() && idle > GIVE_UP_AFTER { a.lose_resolver() }
+}

@@ -1,0 +1,94 @@
+namespace agent
+
+// Keeps the VM's clock the same as the Mac's. Linux only learns the second from its clock chip, the Mac
+// corrects its own clock all the time, and the VM's stands still while the Mac sleeps.
+
+@derive(Copy)
+struct Clock {
+    /// To the Mac, or -1.
+    fd: i32
+    /// Nobody waits for news on it yet.
+    fresh: bool
+    asked: u8
+    /// When to look next, and how long to wait after that.
+    due: u64
+    every: u64
+}
+
+/// How wrong the clock can be before it jumps instead of catching up.
+const JUMP: i64 = 10000000
+/// What's hardly worth correcting.
+const FINE: i64 = 200000
+const LOOK_FIRST: u64 = 64 * SECOND
+const LOOK_LAST: u64 = 1024 * SECOND
+
+/// Sets the clock right away, so that nothing gets a wrong time.
+fn Clock.open() -> Clock needs { std.sys.Clock, linux.Sys } {
+    let c = Clock { fd: -1, fresh: false, asked: 0, due: 0, every: LOOK_FIRST }
+    c.dial()
+    if c.offset() is .Some(n) { let _ = (try linux.move_clock(n)).ok() }
+    c.due = std.sys.Clock.now() + c.every
+    c
+}
+
+priv fn Clock.dial(mut c: Clock) needs { linux.Sys } {
+    let fd = linux.call_host(ports.NETWORK) ?? return
+    let got = try {
+        linux.lose_patience(fd)?
+        linux.write_all(fd, "clock\n")?
+    }
+    if got is .Err(_) {
+        let _ = linux.Sys.close(fd)
+        return
+    }
+    c.fd = fd
+    c.fresh = true
+}
+
+/// Compares the clocks again, and corrects ours.
+fn Clock.check(mut c: Clock) needs { std.sys.Clock, linux.Sys } {
+    if c.fd < 0 { c.dial() }
+    let longer = std.num.min(c.every * 2, LOOK_LAST)
+    c.every = LOOK_FIRST
+    if c.offset() is .Some(n) {
+        if n > -FINE && n < FINE { c.every = longer }
+        let _ = if n > -JUMP && n < JUMP { (try linux.steer_clock(n)).ok() } else { (try linux.move_clock(n)).ok() }
+    }
+    c.due = std.sys.Clock.now() + c.every
+}
+
+/// How far the Mac's clock is ahead, in nanoseconds.
+priv fn Clock.offset(mut c: Clock) -> Option<i64> needs { std.sys.Clock, linux.Sys } {
+    if c.fd < 0 { return .None }
+    let best: Option<(i64, i64)> = .None
+    // An answer that took long says less about when it was given.
+    for _ in 0..5 {
+        c.asked = c.asked % 255 + 1
+        let before = std.sys.Clock.wall().ns
+        let there = c.ask() ?? {
+            let _ = linux.Sys.close(c.fd)
+            c.fd = -1
+            return .None
+        }
+        let took = std.sys.Clock.wall().ns - before
+        let better = match best { .Some((shortest, _)) => took < shortest, .None => true }
+        if better { best = .Some((took, there - before - took / 2)) }
+    }
+    best.map { move b => b.1 }
+}
+
+/// What the Mac's clock says.
+priv fn Clock.ask(c: Clock) -> i64 needs { linux.Sys } fails { std.os.Errno } {
+    linux.write_all(c.fd, [c.asked])?
+    loop {
+        let answer: [u8; 9] = [0; 9]
+        let have: u64 = 0
+        while have < 9 {
+            let size = linux.Sys.receive(c.fd, mut answer[have..], 0)?
+            if size == 0 { fail std.os.Errno { code: linux.EINVAL } }
+            have += size.to_u64()
+        }
+        // It may have told us about a jump just before.
+        if answer[0] == c.asked { return std.bytes.load_u64_le(answer, 1).cast_signed() }
+    }
+}

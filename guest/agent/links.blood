@@ -1,0 +1,301 @@
+namespace agent
+
+/// Two sockets, and what passes between them.
+struct Link {
+    /// Goes up each time the entry is used again, so that late news about an old one isn't mistaken.
+    round: u64
+    stage: Stage
+    flow: Flow
+    /// The packet that waits until the Mac has connected.
+    packet: u32
+    /// The container's end and the Mac's: `INNER` and `OUTER`.
+    ends: Vec<End>
+    /// In the list of links with more to do.
+    busy: bool
+    /// When something last happened.
+    seen: u64
+    /// The container that the Mac wanted something from, or `NOBODY`. And when it got data from there that it
+    /// hasn't answered yet, or 0.
+    whom: u64
+    asked: u64
+    /// What the Mac said so far, until its line ends.
+    line: std.bytes.Bytes
+    /// Datagrams that came before the Mac was ready.
+    early: Vec<std.bytes.Bytes>
+}
+
+@derive(Copy, Eq)
+enum Stage {
+    Free
+    /// We're connecting to the Mac.
+    Calling
+    /// The Mac is connecting to where the container wants to go.
+    Asking
+    /// It did, and now the container may connect to us.
+    Promised
+    /// The Mac has a connection for a container, and is about to say which.
+    Greeting
+    /// We're connecting to the container.
+    Reaching
+    Joined
+    /// A name server's client. Its questions come over a connection.
+    Questioning
+}
+
+/// One of a link's sockets.
+struct End {
+    fd: i32
+    /// There may be something to read, or room to write.
+    readable: bool
+    writable: bool
+    hung_up: bool
+    /// Nothing more comes from here, and it knows that nothing more comes from the other side.
+    ended: bool
+    told: bool
+    /// What it had no room for yet.
+    rest: std.bytes.Bytes
+    rest_from: u64
+    /// While a lot comes, it goes through a pipe instead, and `held` bytes are still in there. See `pipes.blood`.
+    pipe: Pipe
+    held: u64
+}
+
+const INNER: u64 = 0
+const OUTER: u64 = 1
+const NO_FILE: i32 = -1
+
+/// Who talks to whom.
+@derive(Copy, Eq, Hash)
+struct Flow { kind: Kind, from: linux.Place, to: linux.Place }
+
+@derive(Copy, Eq, Hash)
+enum Kind { Tcp, Udp, Ping }
+
+/// How much the Mac can send before we have passed it on, for connections and for datagrams.
+const ROOM: u64 = 2097152
+const LETTER_ROOM: u64 = 262144
+/// How often to go on with one link before looking at the others.
+const ROUNDS: u64 = 16
+
+fn End.new(fd: i32) -> End {
+    End { fd, readable: false, writable: false, hung_up: false, ended: false, told: false, rest: std.bytes.Bytes.new(), rest_from: 0, pipe: Pipe.none(), held: 0 }
+}
+
+/// Starts to look after two sockets, of which one may still be missing.
+fn Agent.add_link(mut a: Agent, stage: Stage, flow: Flow, inner: i32, outer: i32) -> u64 needs { std.sys.Host, linux.Sys } {
+    let i = (try a.free.pop()).ok() ?? a.links.len()
+    let round = if i < a.links.len() { a.links[i].round + 1 } else { 1 }
+    let link = Link {
+        round: if round > std.u32.MAX.to_u64() { 1 } else { round }, stage, flow, packet: 0, ends: [End.new(inner), End.new(outer)]
+        busy: false, seen: a.now, whom: NOBODY, asked: 0, line: std.bytes.Bytes.new(), early: []
+    }
+    if i < a.links.len() { a.links[i] = link } else { a.links.push(link) }
+    a.watch_end(i, INNER)
+    a.watch_end(i, OUTER)
+    i
+}
+
+/// Has us hear about a socket that was added to a link.
+fn Agent.watch_end(mut a: Agent, i: u64, side: u64) needs { std.sys.Host, linux.Sys } {
+    let fd = a.links[i].ends[side].fd
+    if fd == NO_FILE { return }
+    let token = std.sys.Token { raw: a.links[i].round << 32 | i << 1 | side }
+    // Hearing about each change once is enough, because we remember it.
+    let changes = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    let got = try std.sys.Poll.register(mut a.poller, fd, token, changes)
+    if got is .Err(_) { std.sys.Stdio.eprintln("agent: could not watch file $fd") }
+}
+
+fn Agent.link_ready(mut a: Agent, e: std.sys.PollEvent) needs { std.sys.Host, linux.Sys } {
+    let i = (e.token.raw & 0xffffffff) >> 1
+    let side = e.token.raw & 1
+    if i >= a.links.len() || a.links[i].round != e.token.raw >> 32 || a.links[i].stage == .Free { return }
+    if e.readable { a.links[i].ends[side].readable = true }
+    if e.writable { a.links[i].ends[side].writable = true }
+    if e.hangup || e.error {
+        a.links[i].ends[side].readable = true
+        a.links[i].ends[side].writable = true
+        a.links[i].ends[side].hung_up = true
+    }
+    a.advance(i)
+}
+
+/// Does what there is to do for a link.
+fn Agent.advance(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } {
+    a.links[i].seen = a.now
+    match a.links[i].stage {
+        .Calling => if a.links[i].ends[OUTER].writable { a.ask(i) }
+        .Asking => a.hear_answer(i)
+        .Greeting => a.hear_greeting(i)
+        .Reaching => {
+            if a.links[i].ends[INNER].writable {
+                match (try linux.connected(a.links[i].ends[INNER].fd)) {
+                    .Ok(_) => a.join(i)
+                    .Err(_) => a.drop_link(i)
+                }
+            }
+        }
+        .Joined => a.pass_on(i)
+        .Questioning => a.read_questions(i)
+        .Promised => {}
+        .Free => {}
+    }
+}
+
+/// Both ends are there, so whatever they have can go to the other.
+fn Agent.join(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } {
+    a.links[i].stage = .Joined
+    a.pass_on(i)
+}
+
+/// Passes on what both ends have.
+priv fn Agent.pass_on(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } {
+    if a.links[i].flow.kind != .Tcp {
+        a.pass_letters(i)
+        return
+    }
+    let more = false
+    for from in [OUTER, INNER] {
+        match a.pump(i, from) {
+            .Done => {}
+            .More => { more = true }
+            .Broken => {
+                a.drop_link(i)
+                return
+            }
+        }
+    }
+    if a.links[i].ends[INNER].told && a.links[i].ends[OUTER].told {
+        a.close_link(i, true)
+    } else if more {
+        a.make_busy(i)
+    }
+}
+
+fn Agent.make_busy(mut a: Agent, i: u64) {
+    if a.links[i].busy { return }
+    a.links[i].busy = true
+    a.busy.push(i)
+}
+
+@derive(Copy, Eq)
+priv enum Pumped { Done, More, Broken }
+
+/// Moves what one end of a connection has to the other.
+priv fn Agent.pump(mut a: Agent, i: u64, from: u64) -> Pumped needs { std.sys.Host, linux.Sys } {
+    let to = 1 - from
+    let (source, target) = (a.links[i].ends[from].fd, a.links[i].ends[to].fd)
+    let rounds: u64 = 0
+    loop {
+        while !a.links[i].ends[to].rest.is_empty() {
+            if !a.links[i].ends[to].writable { return .Done }
+            let start = a.links[i].ends[to].rest_from
+            let end = a.links[i].ends[to].rest.len()
+            let sent = try linux.Sys.write(target, a.links[i].ends[to].rest.view_range(start, end))
+            match sent {
+                .Ok(n) => {
+                    a.links[i].ends[to].rest_from += n.to_u64()
+                    if a.links[i].ends[to].rest_from == end {
+                        a.links[i].ends[to].rest.clear()
+                        a.links[i].ends[to].rest_from = 0
+                    }
+                }
+                .Err(e) => {
+                    if e.code != linux.EAGAIN { return .Broken }
+                    a.links[i].ends[to].writable = false
+                }
+            }
+        }
+        match a.empty_pipe(i, to) {
+            .Done => {}
+            .More => return .Done
+            .Broken => return .Broken
+        }
+        if a.links[i].ends[from].ended {
+            if a.links[i].ends[to].told { return .Done }
+            a.links[i].ends[to].told = true
+            let told = try linux.Sys.shutdown(target, linux.SHUT_WR)
+            return if told is .Ok(_) { .Done } else { .Broken }
+        }
+        if !a.links[i].ends[from].readable { return .Done }
+        if rounds == ROUNDS { return .More }
+        rounds += 1
+        if a.fill_pipe(i, from) { continue }
+        let got = try linux.Sys.read(source, mut a.buffer.slice_mut(0, CHUNK))
+        match got {
+            .Ok(0) => {
+                // Linux reports a connection that the Mac broke off as one that ended.
+                if from == OUTER && !a.links[i].ends[OUTER].told && (try linux.Sys.send(source, b"", linux.MSG_NOSIGNAL)) is .Err(_) {
+                    return .Broken
+                }
+                a.links[i].ends[from].ended = true
+            }
+            .Ok(read) => {
+                let n = read.to_u64()
+                // That was all, and we hear about more. With TCP there may be more, because a read stops at an urgent byte.
+                if n < CHUNK && from == OUTER && !a.links[i].ends[from].hung_up { a.links[i].ends[from].readable = false }
+                if n >= MUCH { a.open_pipe(i, to) }
+                a.moved(i, from == OUTER)
+                let done: u64 = 0
+                match (try linux.Sys.write(target, a.buffer.view_range(0, n))) {
+                    .Ok(sent) => { done = sent.to_u64() }
+                    .Err(e) => if e.code != linux.EAGAIN { return .Broken }
+                }
+                if done < n { a.links[i].ends[to].rest.push_bytes(a.buffer.view_range(done, n)) }
+            }
+            .Err(e) => {
+                if e.code != linux.EAGAIN { return .Broken }
+                a.links[i].ends[from].readable = false
+            }
+        }
+    }
+}
+
+/// Gives up a link in a way that both ends notice.
+fn Agent.drop_link(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } { a.close_link(i, false) }
+
+fn Agent.close_link(mut a: Agent, i: u64, clean: bool) needs { std.sys.Host, linux.Sys } {
+    let flow = a.links[i].flow
+    if a.known.lookup(flow) == .Some(i) { let _ = a.known.remove(flow) }
+    for side in [INNER, OUTER] {
+        a.close_pipe(i, side)
+        let fd = a.links[i].ends[side].fd
+        if fd == NO_FILE { continue }
+        let _ = (try std.sys.Poll.deregister(mut a.poller, fd)).ok()
+        // The Mac breaks its end off when we close ours without saying that nothing more comes.
+        if side == INNER && !clean && flow.kind == .Tcp { linux.break_off(fd) } else { let _ = linux.Sys.close(fd) }
+    }
+    // Its first packet may still wait for us.
+    let undecided = a.links[i].stage == .Calling || a.links[i].stage == .Asking
+    if undecided && flow.kind == .Tcp { a.let_go(a.links[i].packet, false, 0) }
+    a.links[i].stage = .Free
+    a.links[i].ends = []
+    a.links[i].early = []
+    a.links[i].line = std.bytes.Bytes.new()
+    a.free.push(i)
+}
+
+/// Forgets links that nobody uses, and those that never came about.
+fn Agent.sweep(mut a: Agent) needs { std.sys.Host, linux.Sys } {
+    for i in 0..a.links.len() {
+        let idle = a.now - a.links[i].seen
+        let most = match a.links[i].stage {
+            .Free => continue
+            // The Mac gives up a connection after 75 seconds.
+            .Calling => 90 * SECOND
+            .Asking => 90 * SECOND
+            .Promised => 30 * SECOND
+            .Greeting => 30 * SECOND
+            .Reaching => 130 * SECOND
+            .Questioning => 30 * SECOND
+            .Joined => match a.links[i].flow.kind {
+                .Tcp => continue
+                .Udp => 60 * SECOND
+                .Ping => 20 * SECOND
+            }
+        }
+        if idle > most { a.drop_link(i) }
+    }
+    a.mention_waiting()
+    a.sweep_names()
+}

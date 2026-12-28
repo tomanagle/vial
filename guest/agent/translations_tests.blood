@@ -1,0 +1,95 @@
+namespace agent
+
+fn wishes() -> Wishes needs { std.sys.Random } fails { std.sys.IoError } {
+    let program = Program { number: 12, generation: 3456789012, modified: 1766600000123456789 }
+    Wishes { program, times: std.SecureMap.new<u32, u32>()?, total: 0, last: 0, again: 0, size: 0, failures: 0 }
+}
+
+test "names of files with translations" {
+    for p in [
+        Program { number: 12, generation: 3456789012, modified: 1766600000123456789 }
+        Program { number: 4294967295, generation: 0, modified: 0 }, Program { number: 1, generation: 1, modified: -5 }
+    ] { assert Program.parse(p.name()) == .Some(p) }
+    for bad in [
+        "", "new", "1-2", "1-2-3-4", "1--2-3", "-1-2-3", "1-2-", "1-2--", "01-2-3", "1-2-+3", " 1-2-3", "1-2-3 ", "4294967296-1-1"
+        "1-2-9223372036854775808", "../1-2-3", "1-2-3/.."
+    ] { assert Program.parse(bad) is .None }
+}
+
+test "once isn't enough" {
+    provide { std.sys.Host } {
+        let w = wishes()?
+        for position in 0u32..1000 { w.add(position, 5 * SECOND) }
+        assert w.due() is .None
+        w.add(7, 6 * SECOND)
+        assert w.due() == .Some(6 * SECOND + QUIET)
+        // As long as there's more, it waits, but not for ever.
+        w.add(8, 6 * SECOND + QUIET / 2)
+        assert w.due() == .Some(6 * SECOND + QUIET / 2 + QUIET)
+        for n in 0..100 { w.add(9, 7 * SECOND + n * QUIET / 2) }
+        assert w.due() == .Some(6 * SECOND + LONGEST)
+        assert w.take() == [7, 8, 9]
+        assert w.due() is .None && w.total == 997
+        // The others are still known to have been wanted once.
+        w.add(500, 60 * SECOND)
+        assert w.due() == .Some(60 * SECOND + QUIET) && w.take() == [500]
+    }
+}
+
+test "writing a file again has to be worth it" {
+    provide { std.sys.Host } {
+        let w = wishes()?
+        w.size = 1000 * WORTH
+        for n in 1..1000 { w.add(3, n) }
+        assert w.due() is .None
+        w.add(3, 1000)
+        assert w.due() is .Some(_)
+    }
+}
+
+test "what's there already isn't made again" {
+    provide { std.sys.Host } {
+        let w = wishes()?
+        for _ in 0..2 {
+            for position in 0u32..100 { w.add(position, SECOND) }
+        }
+        w.add(200, SECOND)
+        w.drop_known([p for p in 1u32..300 if p != 200])
+        assert w.total == 3 && w.due() is .Some(_)
+        w.drop_known([0])
+        assert w.total == 1 && w.due() is .None
+    }
+}
+
+test "a file that can't be translated is left alone" {
+    provide { std.sys.Host } {
+        let w = wishes()?
+        w.failures = MOST_FAILURES
+        for _ in 0..10 { w.add(1, SECOND) }
+        assert w.due() is .None
+    }
+}
+
+test "positions have a limit" {
+    provide { std.sys.Host } {
+        let w = wishes()?
+        for position in 0u32..200000 { w.add(position, SECOND) }
+        assert w.times.len() == MOST_POSITIONS
+        // Those that are known still count.
+        w.add(0, SECOND)
+        assert w.due() is .Some(_)
+    }
+}
+
+test "the oldest files go when there are too many" {
+    let files: Vec<Kept> = [
+        Kept { name: "new", made: 30, size: 40 }
+        Kept { name: "oldest", made: -5, size: 30 }
+        Kept { name: "old", made: 10, size: 20 }
+        Kept { name: "newer", made: 20, size: 20 }
+    ]
+    assert too_much(mut files, 110).is_empty()
+    assert too_much(mut files, 109) == ["oldest"]
+    assert too_much(mut files, 100) == ["oldest", "old"]
+    assert too_much(mut files, 0).len() == 4
+}

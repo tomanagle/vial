@@ -1,0 +1,99 @@
+namespace agent
+
+// When a lot comes from a container or from the Mac, Linux can move the memory that it's in from one connection to the
+// other, so that nobody has to copy it. That works only through a pipe.
+//
+// Only a plain read may decide that nothing comes, that a connection ended, or that it broke. `splice` says such things
+// too, but it's wrong when it gets to a byte that was sent as urgent: a read skips it, and `splice` stops there forever.
+// So whenever `splice` moves nothing, the next step is a read.
+
+/// The two ends of a pipe, or -1.
+@derive(Copy)
+struct Pipe { out: i32, into: i32 }
+
+fn Pipe.none() -> Pipe { Pipe { out: NO_FILE, into: NO_FILE } }
+
+/// The most to have in a pipe at once.
+const PIPE_SIZE: u64 = 262144
+/// Start to use a pipe when this much comes at once, and stop when it's less than that. Copying a little is as fast.
+const MUCH: u64 = 32768
+const LITTLE: u64 = 16384
+/// More than what can be on its way to the Mac at once.
+const ON_THE_WAY: i32 = 4194304
+/// How many empty pipes to keep.
+const SPARE_PIPES: u64 = 8
+/// `SPLICE_F_MOVE | SPLICE_F_NONBLOCK`
+const SPLICE_QUIETLY: u32 = 3
+const F_SETPIPE_SZ: i32 = 1031
+
+/// From now on, what goes to an end of a connection goes through a pipe, unless there's none to be had.
+fn Agent.open_pipe(mut a: Agent, i: u64, to: u64) needs { linux.Sys } {
+    if a.links[i].ends[to].pipe.out != NO_FILE { return }
+    if to == OUTER { linux.hear_of_room(a.links[i].ends[to].fd, ON_THE_WAY) }
+    let spare = (try a.pipes.pop()).ok()
+    match spare {
+        .Some(p) => { a.links[i].ends[to].pipe = p }
+        .None => {
+            let ends = std.sys.PipePair { read: NO_FILE, write: NO_FILE }
+            if (try linux.Sys.pipe(mut ends, linux.PIPE_QUIET)) is .Err(_) { return }
+            // Linux counts a pipe's size in pages, but a page there may stand for a larger piece.
+            let _ = (try linux.Sys.file_control(ends.write, F_SETPIPE_SZ, PIPE_SIZE)).ok()
+            a.links[i].ends[to].pipe = Pipe { out: ends.read, into: ends.write }
+        }
+    }
+}
+
+/// Goes back to copying what goes to this end. Whatever is still in the pipe is lost.
+fn Agent.close_pipe(mut a: Agent, i: u64, to: u64) needs { linux.Sys } {
+    let p = a.links[i].ends[to].pipe
+    if p.out == NO_FILE { return }
+    if a.links[i].ends[to].held == 0 && a.pipes.len() < SPARE_PIPES {
+        a.pipes.push(p)
+    } else {
+        let _ = linux.Sys.close(p.out)
+        let _ = linux.Sys.close(p.into)
+    }
+    a.links[i].ends[to].pipe = Pipe.none()
+    a.links[i].ends[to].held = 0
+}
+
+/// Moves what an end has into the pipe to the other, if there is one. Says whether something moved.
+fn Agent.fill_pipe(mut a: Agent, i: u64, from: u64) -> bool needs { std.sys.Host, linux.Sys } {
+    let to = 1 - from
+    let p = a.links[i].ends[to].pipe
+    if p.out == NO_FILE { return false }
+    match (try linux.Sys.splice(a.links[i].ends[from].fd, 0, p.into, 0, PIPE_SIZE, SPLICE_QUIETLY)) {
+        .Ok(n) => {
+            if n > 0 {
+                a.links[i].ends[to].held = n.to_u64()
+                a.moved(i, from == OUTER)
+                return true
+            }
+        }
+        .Err(_) => {}
+    }
+    a.close_pipe(i, to)
+    false
+}
+
+/// Moves what's in the pipe to an end on to there. It's `More` when that has no room for all of it yet.
+fn Agent.empty_pipe(mut a: Agent, i: u64, to: u64) -> Pumped needs { linux.Sys } {
+    if a.links[i].ends[to].held == 0 { return .Done }
+    let little = a.links[i].ends[to].held < LITTLE
+    while a.links[i].ends[to].held > 0 {
+        if !a.links[i].ends[to].writable { return .More }
+        let e = a.links[i].ends[to]
+        match (try linux.Sys.splice(e.pipe.out, 0, e.fd, 0, e.held, SPLICE_QUIETLY)) {
+            .Ok(n) => {
+                if n <= 0 { return .Broken }
+                a.links[i].ends[to].held -= n.to_u64()
+            }
+            .Err(why) => {
+                if why.code != linux.EAGAIN { return .Broken }
+                a.links[i].ends[to].writable = false
+            }
+        }
+    }
+    if little { a.close_pipe(i, to) }
+    .Done
+}

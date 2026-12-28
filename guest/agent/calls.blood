@@ -1,0 +1,291 @@
+namespace agent
+
+// How links come about: a container sends something new, or the Mac has something for a container.
+
+/// Looks at the packets that wait for a decision.
+fn Agent.take_packets(mut a: Agent) needs { std.sys.Host, linux.Sys } {
+    loop {
+        let got = try linux.Sys.receive(a.queue, mut a.buffer.slice_mut(0, CHUNK), 0)
+        match got {
+            .Ok(n) => {
+                for w in linux.read_queue(a.buffer.view_range(0, n.to_u64())) { a.meet(w) }
+            }
+            .Err(e) => {
+                // Linux couldn't keep everything for us. Those will come again.
+                if e.code != linux.ENOBUFS { return }
+            }
+        }
+    }
+}
+
+/// What a packet is, and where its data starts.
+@derive(Copy)
+struct Glance { flow: Flow, data: u64 }
+
+fn look_at(packet: [u8]) -> Option<Glance> {
+    if packet.len < 28 || packet[0] >> 4 != 4 { return .None }
+    let top = (packet[0] & 15).to_u64() * 4
+    if top < 20 || packet.len < top + 8 { return .None }
+    let from = linux.Place { ip: std.bytes.load_u32_be(packet, 12), port: std.bytes.load_u16_be(packet, top) }
+    let to = linux.Place { ip: std.bytes.load_u32_be(packet, 16), port: std.bytes.load_u16_be(packet, top + 2) }
+    match packet[9] {
+        linux.TCP => .Some(Glance { flow: Flow { kind: .Tcp, from, to }, data: packet.len })
+        linux.UDP => .Some(Glance { flow: Flow { kind: .Udp, from, to }, data: top + 8 })
+        // Echo requests have a number that tells those of one program from another's.
+        1 => .Some(Glance {
+            flow: Flow { kind: .Ping, from: linux.Place { ip: from.ip, port: std.bytes.load_u16_be(packet, top + 4) }, to: linux.Place { ip: to.ip, port: 0 } }
+            data: top
+        })
+        _ => .None
+    }
+}
+
+priv fn Agent.meet(mut a: Agent, w: linux.Waiting) needs { std.sys.Host, linux.Sys } {
+    let g = look_at(w.packet.view_of()) ?? return a.let_go(w.id, false, 0)
+    let going = a.table.where_to(g.flow.from.ip, g.flow.to.ip)
+    if going == .Nowhere {
+        a.let_go(w.id, true, NOWHERE)
+        return
+    }
+    // The VM has those addresses itself.
+    if g.flow.kind == .Ping && going == .Mac {
+        a.let_go(w.id, true, 0)
+        return
+    }
+    let known = a.known.lookup(g.flow)
+    if g.flow.kind == .Tcp {
+        match known {
+            // The container asks again because it hasn't heard from us. The first packet still waits.
+            .Some(i) => a.let_go(w.id, a.links[i].stage != .Calling && a.links[i].stage != .Asking, 0)
+            .None => match a.call(g.flow) {
+                .Some(i) => { a.links[i].packet = w.id }
+                .None => a.let_go(w.id, true, NOWHERE)
+            }
+        }
+        return
+    }
+    // What it says goes to the Mac, and the packet has no use after that.
+    let i = known ?? a.call(g.flow) ?? return a.let_go(w.id, false, 0)
+    a.send_letter(i, w.packet.view_range(g.data, w.packet.len()))
+    a.let_go(w.id, false, 0)
+}
+
+/// Lets a packet go on its way, with a mark for the rules after the queue, or drops it.
+fn Agent.let_go(a: Agent, id: u32, go: bool, mark: u32) needs { linux.Sys } {
+    let _ = (try linux.decide(a.queue, QUEUE_NUMBER, id, go, mark)).ok()
+}
+
+/// Starts to connect to the Mac for something that a container started.
+priv fn Agent.call(mut a: Agent, flow: Flow) -> Option<u64> needs { std.sys.Host, linux.Sys } {
+    let stream = flow.kind == .Tcp
+    let outer = linux.start_call(ports.NETWORK, !stream, if stream { ROOM } else { LETTER_ROOM }) ?? return .None
+    let inner = NO_FILE
+    if flow.kind == .Udp {
+        match (try talk_as(flow.to, flow.from)) {
+            .Ok(fd) => { inner = fd }
+            .Err(_) => {
+                let _ = linux.Sys.close(outer)
+                return .None
+            }
+        }
+    }
+    let i = a.add_link(.Calling, flow, inner, outer)
+    a.known.insert(flow, i)
+    .Some(i)
+}
+
+/// A socket for datagrams between a container and `us`, which can be anyone's address.
+priv fn talk_as(us: linux.Place, them: linux.Place) -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    let fd = linux.open_socket(linux.UDP)?
+    let got = try {
+        linux.stand_in(fd)?
+        linux.share_address(fd)?
+        linux.bind_to(fd, us)?
+        linux.connect_to(fd, them)?
+    }
+    if got is .Err(e) {
+        let _ = linux.Sys.close(fd)
+        fail e
+    }
+    fd
+}
+
+/// The Mac has answered. Tells it where the container wants to go.
+fn Agent.ask(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } {
+    let flow = a.links[i].flow
+    let outer = a.links[i].ends[OUTER].fd
+    if (try linux.connected(outer)) is .Err(_) {
+        a.refuse(i, NOWHERE)
+        return
+    }
+    let target = match a.table.where_to(flow.from.ip, flow.to.ip) {
+        .Mac => "mac"
+        .Beyond { ip } => linux.show_ip(ip)
+        // The network went away in the meantime.
+        .Nowhere => return a.refuse(i, NOWHERE)
+    }
+    let line = match flow.kind {
+        .Tcp => "tcp $target ${flow.to.port}\n"
+        .Udp => "udp $target ${flow.to.port}"
+        .Ping => "ping $target"
+    }
+    if (try linux.Sys.send(outer, std.bytes.of_str(line), linux.MSG_NOSIGNAL)) is .Err(_) {
+        a.refuse(i, NOWHERE)
+        return
+    }
+    if flow.kind == .Tcp {
+        a.links[i].stage = .Asking
+        return
+    }
+    let early = std.mem.replace(mut a.links[i].early, [])
+    a.links[i].stage = .Joined
+    for letter in early { a.send_letter(i, letter.view_of()) }
+    a.advance(i)
+}
+
+/// Reads the Mac's answer. The container hears the same.
+fn Agent.hear_answer(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } {
+    let line = match a.read_line(i) {
+        .Line(line) => line
+        .NotYet => return
+        .Gone => return a.refuse(i, NOWHERE)
+    }
+    if line == "ok" {
+        a.links[i].stage = .Promised
+        a.let_go(a.links[i].packet, true, 0)
+    } else if line == "no refused" {
+        a.refuse(i, REFUSED)
+    } else if line == "no timeout" {
+        // It didn't hear anything there either.
+        a.drop_link(i)
+    } else {
+        a.refuse(i, NOWHERE)
+    }
+}
+
+/// Gives up on something that a container started.
+priv fn Agent.refuse(mut a: Agent, i: u64, mark: u32) needs { std.sys.Host, linux.Sys } {
+    if a.links[i].flow.kind == .Tcp { a.let_go(a.links[i].packet, true, mark) }
+    a.links[i].stage = .Promised
+    a.drop_link(i)
+}
+
+priv enum Heard { Line(str), NotYet, Gone }
+
+/// Reads the line that a connection from the Mac starts with. What follows is for the container.
+priv fn Agent.read_line(mut a: Agent, i: u64) -> Heard needs { linux.Sys } {
+    while a.links[i].ends[OUTER].readable {
+        let got = try linux.Sys.read(a.links[i].ends[OUTER].fd, mut a.buffer.slice_mut(0, CHUNK))
+        match got {
+            .Ok(0) => return .Gone
+            .Ok(n) => {
+                let size = n.to_u64()
+                let end: u64 = 0
+                while end < size && a.buffer.byte(end) != NEWLINE { end += 1 }
+                a.links[i].line.push_bytes(a.buffer.view_range(0, end))
+                if a.links[i].line.len() > LINE_MAX { return .Gone }
+                if end < size {
+                    a.links[i].ends[INNER].rest.push_bytes(a.buffer.view_range(end + 1, size))
+                    return .Line(std.text.from_utf8_lossy(a.links[i].line.view_of()))
+                }
+            }
+            .Err(e) => {
+                if e.code != linux.EAGAIN { return .Gone }
+                a.links[i].ends[OUTER].readable = false
+            }
+        }
+    }
+    .NotYet
+}
+
+const LINE_MAX: u64 = 256
+/// 127.0.0.1
+const LOOPBACK: u32 = 0x7f000001
+
+/// Takes the connections that containers made to other addresses.
+fn Agent.take_joined(mut a: Agent, listener: i32) needs { std.sys.Host, linux.Sys } {
+    while linux.accept_next(listener) is .Some(fd) {
+        let (there, here) = linux.ends_of(fd) ?? (linux.Place { ip: 0, port: 0 }, linux.Place { ip: 0, port: 0 })
+        let i = match a.known.lookup(Flow { kind: .Tcp, from: here, to: there }) {
+            .Some(i) => i
+            .None => {
+                linux.break_off(fd)
+                continue
+            }
+        }
+        if a.links[i].stage != .Promised {
+            linux.break_off(fd)
+            continue
+        }
+        linux.send_at_once(fd)
+        a.links[i].ends[INNER].fd = fd
+        a.watch_end(i, INNER)
+        // The Mac may have had something to say first.
+        a.join(i)
+    }
+}
+
+/// Takes the connections that the Mac made for ports that containers publish.
+fn Agent.take_deliveries(mut a: Agent, listener: i32, kind: Kind) needs { std.sys.Host, linux.Sys } {
+    let nobody = linux.Place { ip: 0, port: 0 }
+    while linux.accept_next(listener) is .Some(fd) {
+        let _ = a.add_link(.Greeting, Flow { kind, from: nobody, to: nobody }, NO_FILE, fd)
+    }
+}
+
+/// Opens a socket on our network, or on another one.
+priv fn open_near(udp: bool, net: i32) -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    let protocol = if udp { linux.UDP } else { linux.TCP }
+    if net < 0 { return linux.open_socket(protocol)? }
+    let here = linux.enter_network(net)?
+    let made = try linux.open_socket(protocol)
+    let back = try linux.go_back(here)
+    assert back is .Ok(_)
+    made?
+}
+
+/// Reads which container a connection from the Mac is for, and connects to it.
+fn Agent.hear_greeting(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } {
+    let line = match a.read_line(i) {
+        .Line(line) => line
+        .NotYet => return
+        .Gone => return a.drop_link(i)
+    }
+    let words = line.split(" ")
+    let ip = read_ip(words.get(1) ?? "") ?? return a.drop_link(i)
+    let port = std.num.parse_u16(words.get(2) ?? "") ?? return a.drop_link(i)
+    let udp = a.links[i].flow.kind == .Udp
+    // Another network, where 127.0.0.1 is what the Mac wants to reach.
+    let inside = -1
+    let opened = false
+    defer { if opened { let _ = linux.Sys.close(inside) } }
+    if ip == ports.HOST_NETWORK {
+        a.links[i].whom = ON_HOST
+        inside = a.host_net
+        if inside < 0 { return a.drop_link(i) }
+    } else if ip >= ports.INSIDE && ip >> 24 == 127 {
+        let c = (ip - ports.INSIDE).to_u64()
+        let file = ""
+        for m in a.table.members { if m.container == c && !m.inside.is_empty() { file = m.inside.clone() } }
+        a.links[i].whom = c
+        inside = linux.open(file, linux.O_RDONLY) ?? return a.drop_link(i)
+        opened = true
+    } else if a.table.by_ip.lookup(ip) is .Some(m) {
+        a.links[i].whom = a.table.members[m].container
+    }
+    // Some programs speak first, so connecting is reason enough to wake them.
+    a.reached(a.links[i].whom)
+    // What the Mac had to say may have come together with that line.
+    if !a.links[i].ends[INNER].rest.is_empty() { a.links[i].asked = a.now }
+    linux.look_again(a.mac)
+    let fd = open_near(udp, inside) ?? return a.drop_link(i)
+    a.links[i].ends[INNER].fd = fd
+    // The rules only leave answers to datagrams alone when we could be anyone.
+    if !udp { linux.send_at_once(fd) } else if inside < 0 { let _ = (try linux.stand_in(fd)).ok() }
+    if (try linux.connect_to(fd, linux.Place { ip: if inside < 0 { ip } else { LOOPBACK }, port })) is .Err(_) {
+        a.drop_link(i)
+        return
+    }
+    a.watch_end(i, INNER)
+    if udp { a.join(i) } else { a.links[i].stage = .Reaching }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "agent"
+    entry: "agent.main"
+    deps: [
+        Dep { name: "linux", allow_ffi: true }
+        Dep { name: "ports" }
+    ]
+}

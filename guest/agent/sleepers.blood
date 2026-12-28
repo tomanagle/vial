@@ -1,0 +1,131 @@
+namespace agent
+
+// Some projects sleep while nobody needs them, and what's sent to them wakes them. The engine says which ones
+// those are, and hears from us when something reaches one: from the Mac, or from a container that isn't in
+// it. What a project's own containers send each other doesn't count.
+//
+// Nothing may get lost between the two. So once we have said that we know about a project that's about to
+// sleep, we mention at once whatever comes. Until then, now and then is enough.
+
+/// A project that sleeps, or would.
+struct Sleeper {
+    /// The group of its containers' links.
+    group: u32
+    /// It sleeps, or is about to.
+    asleep: bool
+    /// When we last said that something reached it, or 0.
+    told: u64
+}
+
+@derive(std.Json)
+struct SleeperReport { group: u32, containers: Vec<u64>, asleep: bool }
+
+/// Stands for all containers with `--network host`, which nobody can tell apart from outside.
+const ON_HOST: u64 = 0xfffffffe
+/// A link that a container started leads to nobody here.
+const NOBODY: u64 = 0xffffffff
+
+/// The queue with packets from one project to another.
+const PASSING_NUMBER: u16 = 1
+/// How much of each to look at: more than the headers of IP and TCP can take.
+const PASSING_SIZE: u32 = 128
+/// A program that takes longer than this to answer isn't going to.
+const ANSWERS_WITHIN: u64 = 3600 * SECOND
+
+/// Something reached a container.
+fn Agent.reached(mut a: Agent, container: u64) needs { std.sys.Host, linux.Sys } {
+    let s = a.table.sleeper_of.lookup(container) ?? return
+    let told = a.table.sleepers[s].told
+    if told != 0 && (a.table.sleepers[s].asleep || a.now - told < SWEEP_EVERY) { return }
+    a.table.sleepers[s].told = a.now
+    if (try linux.write_all(0, "used ${a.table.sleepers[s].group}\n")) is .Err(_) { std.sys.Stdio.eprintln("agent: could not tell the engine") }
+}
+
+/// Data went to a link's container, or came from there.
+fn Agent.moved(mut a: Agent, i: u64, inward: bool) needs { std.sys.Host, linux.Sys } {
+    if a.links[i].whom == NOBODY { return }
+    a.links[i].asked = if inward { a.now } else { 0 }
+    if !a.table.sleepers.is_empty() { a.reached(a.links[i].whom) }
+}
+
+/// A project isn't idle while someone waits for its answer.
+fn Agent.mention_waiting(mut a: Agent) needs { std.sys.Host, linux.Sys } {
+    if a.table.sleepers.is_empty() { return }
+    for i in 0..a.links.len() {
+        if a.links[i].stage == .Free || a.links[i].asked == 0 || a.now - a.links[i].asked > ANSWERS_WITHIN { continue }
+        a.reached(a.links[i].whom)
+    }
+}
+
+/// Has Linux show us what comes to these projects from other containers.
+fn Agent.watch_sleepers(mut a: Agent, sleepers: Vec<Sleeper>) needs { linux.Sys } fails { std.os.Errno } {
+    let r = linux.Rules.between_links_again(TABLE)
+    let ipv4: u16 = 0x0800
+    // Most people never need it, and every packet has to pass it.
+    if a.has_list { r.clear("pass") } else { r.add_chain("pass", .Passing, 0) }
+    for s in sleepers {
+        let steps: Vec<linux.Step> = [.ToGroup { group: s.group }, .NotFromGroup { group: s.group }, .Kind { number: ipv4 }, .ToOne]
+        // One that's awake may get a lot, and then a few of them say enough.
+        if !s.asleep { steps.push(.AtMost { per_second: 1 }) }
+        steps.push(.Show { queue: PASSING_NUMBER })
+        r.add("pass", steps)
+    }
+    apply_once(r)?
+    a.has_list = true
+}
+
+/// Forgets what an agent before us was looking for.
+fn watch_nobody() needs { linux.Sys } fails { std.os.Errno } { apply_once(linux.Rules.between_links(TABLE))? }
+
+const TABLE: str = "vial"
+
+priv fn apply_once(move r: linux.Rules) needs { linux.Sys } fails { std.os.Errno } {
+    let firewall = linux.open_netlink(linux.FIREWALL)?
+    let got = try r.apply(firewall)
+    let _ = linux.Sys.close(firewall)
+    if got is .Err(e) { fail e }
+}
+
+/// Looks at packets from one project to another. They go on whatever we find.
+fn Agent.take_passing(mut a: Agent) needs { std.sys.Host, linux.Sys } {
+    loop {
+        let got = try linux.Sys.receive(a.passing, mut a.buffer.slice_mut(0, CHUNK), 0)
+        match got {
+            .Ok(n) => {
+                for w in linux.read_queue(a.buffer.view_range(0, n.to_u64())) {
+                    let _ = (try linux.decide(a.passing, PASSING_NUMBER, w.id, true, 0)).ok()
+                    // A bridge that doesn't know yet where someone is shows a packet to everyone.
+                    let ip = needs_someone(w.packet.view_of()) ?? continue
+                    a.reached(a.table.members[a.table.by_ip.lookup(ip) ?? continue].container)
+                }
+            }
+            .Err(e) => if e.code != linux.ENOBUFS { return }
+        }
+    }
+}
+
+/// Where a packet goes that a program has to see. Linux answers some without one, such as those that only
+/// ask whether a connection is still there.
+fn needs_someone(packet: [u8]) -> Option<u32> {
+    if packet.len < 20 || packet[0] >> 4 != 4 { return .None }
+    let to = std.bytes.load_u32_be(packet, 16)
+    let top = (packet[0] & 15).to_u64() * 4
+    let later_part = std.bytes.load_u16_be(packet, 6) & 0x1fff != 0
+    if packet[9] != linux.TCP || later_part || packet.len < top + 20 { return .Some(to) }
+    let flags = packet[top + 13]
+    let (syn, ack): (u8, u8) = (2, 16)
+    if flags & syn != 0 && flags & ack == 0 { return .Some(to) }
+    let size = std.bytes.load_u16_be(packet, 2).to_u64()
+    let headers = top + (packet[top + 12] >> 4).to_u64() * 4
+    // Linux can put more into one than the size has room for, and then leaves it at 0.
+    if size == 0 || size > headers { .Some(to) } else { .None }
+}
+
+/// Whether the rules for one list are right for the other, too.
+fn same_sleepers(a: Vec<Sleeper>, b: Vec<Sleeper>) -> bool {
+    if a.len() != b.len() { return false }
+    for n in 0..a.len() {
+        if a[n].group != b[n].group || a[n].asleep != b[n].asleep { return false }
+    }
+    true
+}

@@ -1,0 +1,413 @@
+namespace agent
+
+// FEX translates each piece of an Intel program when the program gets there, at every start again. So what
+// starts often is translated once here, and FEX finds that the next time. Programs say through Linux what they
+// lacked. FEX makes it from the program's file, in a process that has given up all rights.
+//
+// What programs say is only a hint. FEX uses a translation only where the program's code in memory is what it was
+// made from. The worst that a container can do is to have us keep something that nobody needs.
+//
+// All of this ends up on the Mac's disk, which wears down from writing. So we only keep what was wanted twice,
+// and only write a file again when that saves enough.
+//
+// It's a process of its own, like the one that saves memory, and Vial works without it.
+
+/// A program's file or a library's. When it's gone, its number can go to another file, but not with the same
+/// generation.
+@derive(Copy, Eq)
+struct Program {
+    number: u32
+    generation: u32
+    /// When it was changed last, in nanoseconds.
+    modified: i64
+}
+
+/// What Linux calls the file with the translations.
+fn Program.name(p: Program) -> str { "${p.number}-${p.generation}-${p.modified}" }
+
+/// `.None` if nothing has such a name.
+fn Program.parse(name: str) -> Option<Program> {
+    let parts = name.split("-")
+    // A time before 1970 has a minus.
+    let minus = parts.len() == 4 && parts[2].is_empty()
+    if parts.len() != 3 && !minus { return .None }
+    let p = Program {
+        number: std.num.parse_u32(parts[0]) ?? return .None
+        generation: std.num.parse_u32(parts[1]) ?? return .None
+        modified: std.num.parse_i64(if minus { "-${parts[3]}" } else { parts[2].clone() }) ?? return .None
+    }
+    if p.name() == name { .Some(p) } else { .None }
+}
+
+/// What programs lacked of a file.
+struct Wishes {
+    program: Program
+    /// How often each position in the file was wanted.
+    times: std.SecureMap<u32, u32>
+    /// All of them together.
+    total: u64
+    /// When the last one came.
+    last: u64
+    /// When the first one came that had been wanted before, or 0.
+    again: u64
+    /// How big the translations are that we have.
+    size: u64
+    failures: u32
+}
+
+/// Programs that start say what they lack in several parts. We wait until there was nothing new for a while, but
+/// not for ever.
+const QUIET: u64 = 300 * MILLISECOND
+const LONGEST: u64 = 3 * SECOND
+const MILLISECOND: u64 = 1000000
+/// Each time that a program lacks something costs it about 60 µs. That's worth writing this much.
+const WORTH: u64 = 8192
+
+const MOST_PROGRAMS: u64 = 1024
+const MOST_POSITIONS: u64 = 131072
+const MOST_FAILURES: u32 = 3
+
+/// When to look at this, or `.None` if there's nothing to do.
+fn Wishes.due(w: Wishes) -> Option<u64> {
+    if w.again == 0 || w.failures >= MOST_FAILURES || w.total * WORTH < w.size { return .None }
+    .Some(std.num.min(w.last + QUIET, w.again + LONGEST))
+}
+
+fn Wishes.add(mut w: Wishes, position: u32, now: u64) {
+    let times = w.times.get_cloned(position) ?? 0
+    if times == 0 && w.times.len() >= MOST_POSITIONS { return }
+    w.times.insert(position, times.saturating_add(1))
+    w.total += 1
+    w.last = now
+    if times > 0 && w.again == 0 { w.again = now }
+}
+
+/// Takes out what we have already. Programs that started earlier don't know about it.
+fn Wishes.drop_known(mut w: Wishes, known: Vec<u32>) {
+    for position in known { let _ = w.times.remove(position) }
+    w.total = 0
+    let again = false
+    for n in w.times.values_view() {
+        w.total += n.to_u64()
+        if n > 1 { again = true }
+    }
+    if !again { w.again = 0 }
+}
+
+/// What to translate: all that was wanted twice, in the order in which it was wanted first.
+fn Wishes.take(mut w: Wishes) -> Vec<u32> {
+    let (positions, times) = (w.times.keys(), w.times.values())
+    let out = [positions[i] for i in 0..positions.len() if times[i] > 1]
+    w.times.retain { _, times => times < 2 }
+    w.total = w.times.len()
+    w.again = 0
+    out
+}
+
+/// The files of translations, and what programs lack.
+struct Keeper {
+    folder: i32
+    /// Decides whether translations fit this FEX and this Mac. FEX says what it is. 0 if we haven't asked yet.
+    key: u64
+    wishes: Vec<Wishes>
+    job: Option<Job>
+    /// When to look for something to do.
+    due: u64
+    /// When to clean up.
+    tidy: u64
+    null: i32
+}
+
+/// FEX at work.
+struct Job { process: i32, program: Program, started: u64 }
+
+const FOLDER: str = "/data/translations"
+const FEX: str = "/bin/fex"
+/// The file that a job writes. When it's done, it gets its proper name.
+const NEW: str = "new"
+const NEVER: u64 = 0xffffffffffffffff
+
+/// How much to keep of all files together.
+const MOST_KEPT: u64 = 2 << 30
+const TIDY_FIRST: u64 = 60 * SECOND
+const TIDY_EVERY: u64 = 3600 * SECOND
+const JOB_ENDS_WITHIN: u64 = 600 * SECOND
+const LOOK_EVERY: u64 = 20 * MILLISECOND
+
+/// Goes on for as long as the VM runs.
+fn keep_translations() needs { std.sys.Host, linux.Sys } {
+    let result = try keep_them()
+    if result is .Err(e) { std.sys.Stdio.eprintln("agent: ${e.what}: ${std.sys.io_of(e.code, "").kind.message()}") }
+}
+
+priv fn keep_them() needs { std.sys.Host, linux.Sys } fails { Failure } {
+    // Programs come first, but not by much: they wait for this in a way, too.
+    let _ = (try linux.be_nice(5)).ok()
+    let _ = (try linux.write_setting(linux.HERE, "/proc/self/oom_score_adj", "500")).ok()
+    let made = try linux.create_directory(linux.HERE, FOLDER)
+    if made is .Err(e) && e.code != linux.EEXIST { fail Failure { what: "make $FOLDER", code: e.code } }
+    let now = std.sys.Clock.now()
+    let k = Keeper {
+        folder: tried("open $FOLDER", try linux.open(FOLDER, linux.O_DIRECTORY))?
+        key: 0
+        wishes: []
+        job: .None
+        due: NEVER
+        tidy: now + TIDY_FIRST
+        null: tried("open /dev/null", try linux.open("/dev/null", linux.O_RDWR))?
+    }
+    tried("give Linux the translations", try linux.keep_translations(k.folder))?
+    let news: [u8; 536] = [0; 536]
+    while true {
+        let got = try linux.next_wanted(mut news, k.patience(std.sys.Clock.now()))
+        let now = std.sys.Clock.now()
+        match got {
+            .Ok(size) => if size > 0 { k.hear(news[0..size], now)? }
+            .Err(e) => if e.code != linux.EINTR { fail Failure { what: "wait for news of programs", code: e.code } }
+        }
+        k.go_on(now)
+    }
+}
+
+/// How long to wait for news, in milliseconds.
+fn Keeper.patience(k: Keeper, now: u64) -> u64 {
+    let until = if k.job is .Some(_) { now + LOOK_EVERY } else { std.num.min(k.due, k.tidy) }
+    (until.saturating_sub(now).saturating_add(MILLISECOND - 1)) / MILLISECOND
+}
+
+/// Notes what a program lacked: the file, how many positions, and those.
+priv fn Keeper.hear(mut k: Keeper, news: [u8], now: u64) needs { std.sys.Random } fails { Failure } {
+    if news.len < 24 { return }
+    let program = Program {
+        number: std.bytes.load_u64_le(news, 0).to_u32()
+        modified: std.bytes.load_u64_le(news, 8).cast_signed()
+        generation: std.bytes.load_u32_le(news, 16)
+    }
+    let i = k.find(program, now)?
+    for at in 0..(news.len - 24) / 4 { k.wishes[i].add(std.bytes.load_u32_le(news, 24 + at * 4), now) }
+    if k.wishes[i].due() is .Some(at) { k.due = std.num.min(k.due, at) }
+    // As long as nobody uses Intel programs, there's nothing new to clean up.
+    if k.tidy == NEVER { k.tidy = now + TIDY_EVERY }
+}
+
+/// Which of the entries is about this file. It's a new one if there was none.
+priv fn Keeper.find(mut k: Keeper, program: Program, now: u64) -> u64 needs { std.sys.Random } fails { Failure } {
+    for i in 0..k.wishes.len() {
+        if k.wishes[i].program == program { return i }
+    }
+    // The one that has been quiet the longest makes room.
+    let i = k.wishes.len()
+    if i >= MOST_PROGRAMS {
+        i = 0
+        for n in 1..k.wishes.len() {
+            if k.wishes[n].last < k.wishes[i].last { i = n }
+        }
+        let _ = k.wishes.swap_remove(i) ?? return i
+        i = k.wishes.len()
+    }
+    let times = std.SecureMap.new<u32, u32>() ?? fail Failure { what: "get random numbers", code: 0 }
+    k.wishes.push(Wishes { program, times, total: 0, last: now, again: 0, size: 0, failures: 0 })
+    i
+}
+
+/// Does whatever it's time for.
+priv fn Keeper.go_on(mut k: Keeper, now: u64) needs { std.sys.Host, linux.Sys } {
+    if k.job is .Some(job) {
+        let status = match linux.next_ended() {
+            .Some((_, status)) => status
+            .None => {
+                if now - job.started < JOB_ENDS_WITHIN { return }
+                let _ = linux.Sys.kill(job.process, linux.SIGKILL)
+                linux.wait_for(job.process) ?? -1
+            }
+        }
+        k.finish(job, status == 0)
+        k.job = .None
+        k.due = 0
+    }
+    if now >= k.tidy {
+        let _ = (try k.clean_up()).ok()
+        k.tidy = NEVER
+    }
+    if now >= k.due {
+        k.due = NEVER
+        for i in 0..k.wishes.len() {
+            let at = k.wishes[i].due() ?? continue
+            if at <= now && k.job is .None { k.start(i, now) } else { k.due = std.num.min(k.due, at) }
+        }
+    }
+}
+
+/// Opens a program's file, unless it's gone or has changed.
+priv fn Keeper.open_program(k: Keeper, program: Program) -> Option<i32> needs { linux.Sys } {
+    let file = linux.open_by_number(k.folder, program.number, program.generation) ?? return .None
+    let facts = try linux.look_at(file, "")
+    if facts is .Ok(f) && f.mode & linux.S_IFMT == linux.S_IFREG && f.seconds * SECOND.cast_signed() + f.nanoseconds.to_i64() == program.modified {
+        return .Some(file)
+    }
+    let _ = linux.Sys.close(file)
+    .None
+}
+
+/// Has FEX make what programs lack of a file, if that's still worth it.
+priv fn Keeper.start(mut k: Keeper, i: u64, now: u64) needs { std.sys.Host, linux.Sys } {
+    let program = k.wishes[i].program
+    let program_file = k.open_program(program) ?? {
+        k.wishes[i].failures = MOST_FAILURES
+        return
+    }
+    defer { let _ = linux.Sys.close(program_file) }
+    let so_far = linux.open("$FOLDER/${program.name()}", linux.O_RDONLY) ?? -1
+    defer { if so_far >= 0 { let _ = linux.Sys.close(so_far) } }
+    if so_far >= 0 {
+        if k.key == 0 { k.key = (try k.ask_key()).ok() ?? 0 }
+        // If they are for another build of FEX, or cut short, all of it starts anew.
+        let (size, known) = (try read_positions(so_far, k.key)).ok() ?? (0, [])
+        k.wishes[i].size = size
+        k.wishes[i].drop_known(known)
+        if k.wishes[i].due() is .None { return }
+    }
+    let positions = k.wishes[i].take()
+    k.job = (try k.start_fex(positions, program, program_file, if so_far >= 0 { so_far } else { k.null }, now)).ok()
+    if k.job is .None { k.wishes[i].failures += 1 }
+}
+
+/// For what FEX expects where, see `MakeTranslations.h` in `guest/fex/patches/17-kept-translations.patch`.
+priv fn Keeper.start_fex(k: Keeper, positions: Vec<u32>, program: Program, program_file: i32, so_far: i32, now: u64) -> Job
+    needs { linux.Sys } fails { std.os.Errno }
+{
+    let input = std.bytes.Bytes.with_capacity(positions.len() * 4)
+    for p in positions { input.push_u32_le(p) }
+    // This one is in memory.
+    linux.write_file(INPUT, input.view_of(), 0o600)?
+    let wanted = linux.open(INPUT, linux.O_RDONLY)?
+    defer { let _ = linux.Sys.close(wanted) }
+    let _ = (try linux.remove_file(k.folder, NEW)).ok()
+    let output = linux.create_file(k.folder, NEW, 0o600)?
+    defer { let _ = linux.Sys.close(output) }
+    Job { process: linux.start_program([FEX, "--vial-translate"], [], [wanted, output, k.null, program_file, so_far])?, program, started: now }
+}
+
+const INPUT: str = "/tmp/wanted-translations"
+
+/// Puts the new file in place of the old one. Programs that use the old one keep it.
+priv fn Keeper.finish(mut k: Keeper, job: Job, fine: bool) needs { linux.Sys } {
+    let size = if fine { (try k.accept(job.program)).ok() ?? 0 } else { 0 }
+    for i in 0..k.wishes.len() {
+        if k.wishes[i].program == job.program {
+            if size > 0 { k.wishes[i].size = size } else { k.wishes[i].failures += 1 }
+        }
+    }
+    if size == 0 { let _ = (try linux.remove_file(k.folder, NEW)).ok() }
+}
+
+/// Returns the size.
+priv fn Keeper.accept(mut k: Keeper, program: Program) -> u64 needs { linux.Sys } fails { std.os.Errno } {
+    let file = linux.open("$FOLDER/$NEW", linux.O_RDONLY)?
+    defer { let _ = linux.Sys.close(file) }
+    let head = read_head(file)?
+    k.key = head.key
+    let _ = linux.Sys.chmod_open(file, 0o444)?
+    // After a power cut, the file could have its size but not its content, and programs would run that.
+    linux.write_out(file)?
+    linux.rename("$FOLDER/$NEW", "$FOLDER/${program.name()}")?
+    head.size
+}
+
+/// The start of a file with translations. The table that comes next says where to find the translation for a position.
+struct Head { key: u64, size: u64, slots: u64 }
+
+const HEAD: u64 = 24
+const MAGIC: u64 = 0x31534e4152544c56
+/// No file gets bigger than this.
+const MOST_SLOTS: u64 = 16777216
+
+priv fn read_head(file: i32) -> Head needs { linux.Sys } fails { std.os.Errno } {
+    let b: [u8; 24] = [0; 24]
+    let got = linux.Sys.read_at(file, mut b, 0)?
+    let head = Head { key: std.bytes.load_u64_le(b, 8), size: std.bytes.load_u32_le(b, 16).to_u64(), slots: std.bytes.load_u32_le(b, 20).to_u64() }
+    let real = linux.look_at(file, "")?.size
+    if got != HEAD.to_i64() || std.bytes.load_u64_le(b, 0) != MAGIC || head.size != real || head.slots > MOST_SLOTS { fail std.os.Errno { code: linux.EINVAL } }
+    head
+}
+
+/// The size of a file with translations, and which positions it knows about.
+priv fn read_positions(file: i32, key: u64) -> (u64, Vec<u32>) needs { linux.Sys } fails { std.os.Errno } {
+    let head = read_head(file)?
+    if head.key != key { fail std.os.Errno { code: linux.EINVAL } }
+    let table = std.bytes.Bytes.zeroed(head.slots * 8)
+    let at: u64 = 0
+    while at < table.len() {
+        let got = linux.Sys.read_at(file, mut table.slice_mut(at, table.len()), (HEAD + at).to_i64())?
+        if got <= 0 { fail std.os.Errno { code: linux.EINVAL } }
+        at += got.to_u64()
+    }
+    let out: Vec<u32> = []
+    for n in 0..head.slots {
+        // Free ones have a 0 there.
+        if std.bytes.load_u32_le(table.view_of(), n * 8 + 4) != 0 { out.push(std.bytes.load_u32_le(table.view_of(), n * 8)) }
+    }
+    (head.size, out)
+}
+
+/// Removes what's of no use any more, and what's too much.
+priv fn Keeper.clean_up(mut k: Keeper) needs { linux.Sys } fails { std.os.Errno } {
+    k.key = k.ask_key()?
+    let folder = linux.open(FOLDER, linux.O_DIRECTORY)?
+    defer { let _ = linux.Sys.close(folder) }
+    let kept: Vec<Kept> = []
+    for bytes in linux.list_folder(folder)? {
+        let name = std.text.from_utf8_lossy(bytes.view_of())
+        if k.is_useful(name) {
+            let facts = linux.look_at(folder, bytes.view_of())?
+            kept.push(Kept { name, made: facts.seconds, size: facts.size })
+        } else {
+            linux.remove_file(folder, bytes.view_of())?
+        }
+    }
+    for name in too_much(mut kept, MOST_KEPT) { linux.remove_file(folder, std.bytes.of_str(name).view_of())? }
+}
+
+/// A file with translations.
+struct Kept { name: str, made: i64, size: u64 }
+
+/// Which files to remove when all of them together have more than `most` bytes. The oldest go first. What's still
+/// in use comes back.
+fn too_much(mut files: Vec<Kept>, most: u64) -> Vec<str> {
+    let total: u64 = 0
+    for f in files { total += f.size }
+    let out: Vec<str> = []
+    if total <= most { return out }
+    files.sort_by { a, b => a.made.cmp(b.made) }
+    for f in files {
+        // Some more, or it would be too much again right away.
+        if total <= most / 4 * 3 { break }
+        out.push(f.name.clone())
+        total -= f.size
+    }
+    out
+}
+
+/// Whether there's still a program for this file, and FEX can use it.
+priv fn Keeper.is_useful(k: Keeper, name: str) -> bool needs { linux.Sys } {
+    let program = Program.parse(name) ?? return false
+    let program_file = k.open_program(program) ?? return false
+    let _ = linux.Sys.close(program_file)
+    let file = linux.open("$FOLDER/$name", linux.O_RDONLY) ?? return false
+    let head = try read_head(file)
+    let _ = linux.Sys.close(file)
+    head is .Ok(h) && h.key == k.key
+}
+
+/// FEX says it when it gets an empty program.
+priv fn Keeper.ask_key(k: Keeper) -> u64 needs { linux.Sys } fails { std.os.Errno } {
+    let (from, to) = linux.pipe()?
+    let started = try linux.start_program([FEX, "--vial-translate"], [], [k.null, to, k.null, k.null, k.null])
+    let _ = linux.Sys.close(to)
+    let answer = try linux.read_all(from)
+    let _ = linux.Sys.close(from)
+    let _ = linux.wait_for(started?)?
+    let b = answer?
+    if b.len() < HEAD || std.bytes.load_u64_le(b.view_of(), 0) != MAGIC { fail std.os.Errno { code: linux.EINVAL } }
+    std.bytes.load_u64_le(b.view_of(), 8)
+}

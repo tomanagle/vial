@@ -1,0 +1,92 @@
+namespace agent
+
+// Datagrams. Each message to or from the Mac is one, behind a byte that says nothing.
+
+/// Sends the Mac something that a container sent. Datagrams can get lost, so failures don't matter.
+fn Agent.send_letter(mut a: Agent, i: u64, bytes: [u8]) needs { linux.Sys } {
+    a.links[i].seen = a.now
+    if a.links[i].stage == .Joined {
+        let message = std.bytes.Bytes.with_capacity(bytes.len + 1)
+        message.push_byte(0)
+        message.push_bytes(bytes)
+        let _ = (try linux.Sys.send(a.links[i].ends[OUTER].fd, message.view_of(), linux.MSG_NOSIGNAL)).ok()
+    } else if a.links[i].early.len() < EARLY_MAX {
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(bytes)
+        a.links[i].early.push(copy)
+    }
+}
+
+const EARLY_MAX: u64 = 64
+
+/// Passes on the datagrams that both ends have.
+fn Agent.pass_letters(mut a: Agent, i: u64) needs { std.sys.Host, linux.Sys } {
+    let (inner, outer) = (a.links[i].ends[INNER].fd, a.links[i].ends[OUTER].fd)
+    let rounds: u64 = 0
+    while a.links[i].ends[INNER].readable && inner != NO_FILE && rounds < ROUNDS {
+        rounds += 1
+        a.buffer.set(0, 0)
+        let got = try linux.Sys.read(inner, mut a.buffer.slice_mut(1, CHUNK))
+        match got {
+            .Ok(n) => {
+                let _ = (try linux.Sys.send(outer, a.buffer.view_range(0, n.to_u64() + 1), linux.MSG_NOSIGNAL)).ok()
+                a.moved(i, false)
+            }
+            // Anything else is about something we sent before.
+            .Err(e) => if e.code == linux.EAGAIN { a.links[i].ends[INNER].readable = false }
+        }
+    }
+    while a.links[i].ends[OUTER].readable && rounds < 2 * ROUNDS {
+        rounds += 1
+        let got = try linux.Sys.read(outer, mut a.buffer.slice_mut(0, CHUNK))
+        match got {
+            .Ok(0) => {
+                a.drop_link(i)
+                return
+            }
+            .Ok(n) => {
+                if a.links[i].flow.kind == .Ping {
+                    a.answer_ping(i, n.to_u64())
+                } else {
+                    let _ = (try linux.Sys.send(inner, a.buffer.view_range(1, n.to_u64()), linux.MSG_NOSIGNAL)).ok()
+                    a.moved(i, true)
+                }
+            }
+            .Err(e) => {
+                if e.code != linux.EAGAIN {
+                    a.drop_link(i)
+                    return
+                }
+                a.links[i].ends[OUTER].readable = false
+            }
+        }
+    }
+    if a.links[i].ends[INNER].readable && inner != NO_FILE || a.links[i].ends[OUTER].readable { a.make_busy(i) }
+}
+
+/// Gives a container the answer to its echo request. macOS hands out the whole packet, and hands the
+/// answers to every program's requests to all of them.
+priv fn Agent.answer_ping(mut a: Agent, i: u64, size: u64) needs { linux.Sys } {
+    let flow = a.links[i].flow
+    if size < 1 + 20 + 8 { return }
+    let packet = a.buffer.view_range(1, size)
+    let top = (packet[0] & 15).to_u64() * 4
+    if packet.len < top + 8 || packet[top] != 0 || std.bytes.load_u16_be(packet, top + 4) != flow.from.port { return }
+    let out = ping_packet(flow.to.ip, flow.from.ip, packet[8], packet[top..packet.len])
+    let _ = (try linux.send_to(a.raw, linux.Place { ip: flow.from.ip, port: 0 }, out.view_of())).ok()
+}
+
+/// An IP packet with an ICMP message. Linux fills in the checksum of the header.
+fn ping_packet(from: u32, to: u32, hops_left: u8, message: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x45, 0])
+    out.push_u16_be((20 + message.len).to_u16())
+    out.push_u32_be(0)
+    out.push_byte(hops_left)
+    out.push_byte(1)
+    out.push_u16_be(0)
+    out.push_u32_be(from)
+    out.push_u32_be(to)
+    out.push_bytes(message)
+    out
+}

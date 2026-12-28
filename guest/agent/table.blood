@@ -1,0 +1,192 @@
+namespace agent
+
+/// What the engine knows about networks and who is on them.
+struct Table {
+    networks: Vec<Network>
+    members: Vec<Member>
+    /// Which member has an address.
+    by_ip: std.Map<u32, u64>
+    /// The addresses for a name, which starts with the number of the network. If only one container calls them
+    /// that, it starts with `of` and the number of the container.
+    by_name: std.Map<str, Vec<u32>>
+    /// The file of the network that containers with `--network host` share, if there is one.
+    host: str
+    /// The engine's number for this table.
+    number: u64
+    /// Projects that sleep, or would, and which of them a container belongs to.
+    sleepers: Vec<Sleeper>
+    sleeper_of: std.Map<u64, u64>
+}
+
+struct Network {
+    name: str
+    subnet: u32
+    mask: u32
+    gateway: u32
+    internal: bool
+}
+
+/// A container on a network. One that's on several has as many of these.
+struct Member {
+    container: u64
+    network: u64
+    name: str
+    asks_others: bool
+    /// The file of its network, if the Mac can reach what listens on its 127.0.0.1.
+    inside: str
+}
+
+// The same in JSON.
+
+@derive(std.Json)
+struct Report {
+    networks: Vec<NetworkReport>
+    members: Vec<MemberReport>
+    @std.Json(default: true)
+    host: str
+    @std.Json(default: true)
+    number: u64
+    @std.Json(default: true)
+    sleepers: Vec<SleeperReport>
+}
+
+@derive(std.Json)
+struct NetworkReport {
+    name: str
+    subnet: str
+    gateway: str
+    internal: bool
+}
+
+@derive(std.Json)
+struct MemberReport {
+    container: u64
+    network: u64
+    ip: str
+    /// The first is what its address is called.
+    names: Vec<str>
+    /// It has name servers of its own for everything that isn't a container.
+    asks_others: bool
+    /// What only this container calls others.
+    @std.Json(default: true)
+    links: Vec<LinkReport>
+    @std.Json(default: true)
+    inside: str
+}
+
+@derive(std.Json)
+struct LinkReport { name: str, ip: str }
+
+fn Table.empty() -> Table {
+    Table {
+        networks: [], members: [], by_ip: std.Map.new<u32, u64>(), by_name: std.Map.new<str, Vec<u32>>(), host: "", number: 0, sleepers: [], sleeper_of: std.Map.new<u64, u64>()
+    }
+}
+
+fn Table.parse(bytes: [u8]) -> Option<Table> {
+    let report = std.json.decode_bytes<Report>(bytes) ?? return .None
+    let t = Table.empty()
+    t.host = report.host.clone()
+    t.number = report.number
+    for s in report.sleepers {
+        for c in s.containers { t.sleeper_of.insert(c, t.sleepers.len()) }
+        t.sleepers.push(Sleeper { group: s.group, asleep: s.asleep, told: 0 })
+    }
+    for n in report.networks {
+        let slash = n.subnet.find("/") ?? return .None
+        let bits = std.num.parse_u32(n.subnet[slash + 1..n.subnet.len()]) ?? return .None
+        if bits > 32 { return .None }
+        let mask: u32 = if bits == 0 { 0 } else { 0xffffffffu32 << 32 - bits }
+        t.networks.push(Network {
+            name: n.name.clone()
+            subnet: read_ip(n.subnet[0..slash]) ?? return .None
+            mask
+            gateway: read_ip(n.gateway) ?? 0
+            internal: n.internal
+        })
+    }
+    for m in report.members {
+        let ip = read_ip(m.ip) ?? return .None
+        if m.network >= t.networks.len() { return .None }
+        t.by_ip.insert(ip, t.members.len())
+        t.members.push(Member { container: m.container, network: m.network, name: m.names.get(0) ?? "", asks_others: m.asks_others, inside: m.inside.clone() })
+        for name in m.names { t.by_name.push_entry("${m.network} ${std.text.ascii_lower_str(name)}", ip) }
+        for l in m.links { t.by_name.push_entry("of ${m.container} ${std.text.ascii_lower_str(l.name)}", read_ip(l.ip) ?? return .None) }
+    }
+    .Some(t)
+}
+
+fn read_ip(text: str) -> Option<u32> {
+    let ip = std.sys.Ipv4Addr.parse(text) ?? return .None
+    .Some(ip.bits())
+}
+
+/// Where something that a container sends should go.
+@derive(Copy, Eq)
+enum Where {
+    /// To programs on the Mac itself.
+    Mac
+    /// To this address, from the Mac.
+    Beyond { ip: u32 }
+    /// It isn't allowed, or doesn't exist.
+    Nowhere
+}
+
+fn Table.where_to(t: Table, from: u32, to: u32) -> Where {
+    for n in t.networks {
+        if from & n.mask == n.subnet && n.internal { return .Nowhere }
+    }
+    if to == ports.MAC { return .Mac }
+    for n in t.networks {
+        // On other computers, that's where the ports are that containers publish.
+        if to == n.gateway { return .Mac }
+        // Networks are separate.
+        if to & n.mask == n.subnet { return .Nowhere }
+    }
+    let first = to >> 24
+    // This network, this computer, our own special addresses, and everything from multicast on.
+    if first == 0 || first == 127 || to >> 8 == ports.MAC >> 8 || first >= 224 { return .Nowhere }
+    .Beyond { ip: to }
+}
+
+/// The addresses that `name` stands for, to a container with the address `asker`. `.None` when no
+/// container it can reach is called that.
+fn Table.find_name(t: Table, asker: u32, name: str) -> Option<Vec<u32>> {
+    let member = t.by_ip.lookup(asker) ?? return .None
+    if t.by_name.lookup("of ${t.members[member].container} $name") is .Some(ips) { return .Some(ips) }
+    for m in t.members {
+        if m.container != t.members[member].container { continue }
+        // It can have the name with that of the network behind it.
+        let suffix = ".${std.text.ascii_lower_str(t.networks[m.network].name)}"
+        let short = if name.ends_with(suffix) { name[0..name.len() - suffix.len()] } else { name }
+        for n in [name.clone(), short.clone()] {
+            if t.by_name.lookup("${m.network} $n") is .Some(ips) { return .Some(ips) }
+        }
+    }
+    .None
+}
+
+/// Whether a container gets answers about names outside its networks. One that can't send anything
+/// outside could still tell someone a secret by asking for it. And when we have no answer, programs go
+/// on to the next name server.
+fn Table.may_look_up(t: Table, asker: u32) -> bool {
+    let member = t.by_ip.lookup(asker) ?? return true
+    if t.members[member].asks_others { return false }
+    for m in t.members {
+        if m.container == t.members[member].container && !t.networks[m.network].internal { return true }
+    }
+    false
+}
+
+/// What the container with this address is called.
+fn Table.find_address(t: Table, asker: u32, ip: u32) -> Option<str> {
+    let member = t.by_ip.lookup(asker) ?? return .None
+    let found = t.by_ip.lookup(ip) ?? return .None
+    let network = t.members[found].network
+    for m in t.members {
+        if m.container == t.members[member].container && m.network == network && t.members[found].name != "" {
+            return .Some("${t.members[found].name}.${t.networks[network].name}")
+        }
+    }
+    .None
+}

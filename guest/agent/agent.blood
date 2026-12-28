@@ -1,0 +1,246 @@
+/// Joins the containers' network connections to the Mac's. It runs in the VM, and the engine starts it.
+///
+/// No packet of a container leaves the VM. When a container connects to somewhere, this program has the
+/// Mac make the connection, and then takes the container's place at one end and the Mac's at the other.
+/// The container sees the address it asked for. What containers send to each other doesn't pass here.
+namespace agent
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, linux.Sys } {
+        // The first process starts these two, and the engine the other.
+        let args = std.os.args()
+        if !args.is_empty() {
+            if args[0] == "translations" { keep_translations() } else { save_memory() }
+            return 0
+        }
+        let got = try serve()
+        match got {
+            .Ok(_) => 0
+            .Err(e) => {
+                std.sys.Stdio.eprintln("agent: ${e.what}: ${std.sys.io_of(e.code, "").kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+struct Failure { what: str, code: i32 }
+
+fn tried<T>(what: str, move got: Result<T, std.os.Errno>) -> T fails { Failure } {
+    match move got {
+        .Ok(value) => value
+        .Err(e) => fail Failure { what: what.clone(), code: e.code }
+    }
+}
+
+/// Everything there is to keep track of.
+struct Agent {
+    poller: std.sys.Poller
+    /// The packets that wait for us to decide about them.
+    queue: i32
+    /// For packets with an address that isn't ours.
+    raw: i32
+    /// Packets from one project to another, to look at.
+    passing: i32
+    /// There are rules that show them to us.
+    has_list: bool
+    /// Connections and flows. Entries get used again, so numbers of others stay right.
+    links: Vec<Link>
+    free: Vec<u64>
+    known: std.Map<Flow, u64>
+    /// Links with more to do, although nothing new happened to them.
+    busy: Vec<u64>
+    /// Empty ones, to use again.
+    pipes: Vec<Pipe>
+    table: Table
+    /// The network that containers with `--network host` share, or -1.
+    host_net: i32
+    names: Names
+    /// The part of a table that has arrived.
+    line: std.bytes.Bytes
+    buffer: std.bytes.Bytes
+    now: u64
+    swept: u64
+    clock: Clock
+    /// For `linux.look_again`.
+    mac: i32
+}
+
+// What an event is about. Links have numbers from `1 << 32`.
+const CONTROL: u64 = 1
+const QUEUE: u64 = 2
+const DOOR: u64 = 3
+const DELIVERIES: u64 = 4
+const LETTERS: u64 = 5
+const RESOLVER: u64 = 6
+const CLOCK: u64 = 7
+const PASSING: u64 = 8
+// There are several of these. The number of the file goes with them.
+const QUESTIONS: u64 = 0x1000000
+const LONG_QUESTIONS: u64 = 0x2000000
+
+/// With at least this many CPUs, we can do without the first one.
+const CPUS_TO_SPARE: u64 = 4
+/// The most to move at once.
+const CHUNK: u64 = 131072
+const SECOND: u64 = 1000000000
+/// How often to look for links that nobody uses.
+const SWEEP_EVERY: u64 = 5 * SECOND
+
+/// Serves until the engine closes our input.
+priv fn serve() needs { std.sys.Host, linux.Sys } fails { Failure } {
+    // Containers must not lose their connections when memory runs out.
+    let _ = (try linux.write_setting(linux.HERE, "/proc/self/oom_score_adj", "-999")).ok()
+    let open_files: i32 = 7
+    tried("raise the limit for open files", try linux.Sys.set_limit(open_files, [1048576, 1048576]))?
+    std.sys.Process.ignore_sigpipe()
+    tried("set up the network", try prepare_network())?
+    let queue = tried("open the packet queue", try linux.open_queue(QUEUE_NUMBER, 65535, .Decide))?
+    tried("set up the network", try watch_nobody())?
+    let passing = tried("open the packet queue", try linux.open_queue(PASSING_NUMBER, PASSING_SIZE, .Look))?
+    let door = tried("take connections", try open_door())?
+    let deliveries = tried("listen for the Mac", try linux.listen_vsock(ports.DELIVER))?
+    tried("listen for the Mac", try linux.give_room(deliveries, ROOM))?
+    let letters = tried("listen for the Mac", try linux.listen_messages(ports.DELIVER_LETTERS))?
+    let a = Agent {
+        poller: std.sys.Poll.open() ?? fail Failure { what: "wait for events", code: 0 }
+        queue
+        raw: tried("open a socket for packets", try linux.open_raw())?
+        passing, has_list: false
+        links: [], free: [], known: std.Map.new<Flow, u64>(), busy: [], pipes: []
+        table: Table.empty()
+        host_net: -1
+        names: Names.new()
+        line: std.bytes.Bytes.new()
+        buffer: std.bytes.Bytes.zeroed(CHUNK)
+        now: std.sys.Clock.now()
+        swept: 0
+        clock: Clock.open()
+        mac: linux.open_mac()
+    }
+    let files: Vec<(i32, u64)> = [(0i32, CONTROL), (queue, QUEUE), (passing, PASSING), (door, DOOR), (deliveries, DELIVERIES), (letters, LETTERS)]
+    for ip in [ports.NAMES, ports.NAMES_BEHIND] {
+        for (protocol, kind) in [(linux.UDP, QUESTIONS), (linux.TCP, LONG_QUESTIONS)] {
+            let fd = tried("answer questions about names", try open_questions(ip, protocol))?
+            files.push((fd, kind | fd.to_u64()))
+        }
+    }
+    for (fd, token) in files {
+        std.sys.Poll.register(mut a.poller, fd, std.sys.Token { raw: token }, .of(.Readable)) ?? fail Failure { what: "wait for events", code: 0 }
+    }
+    a.hear_clock()
+    // Linux handles what comes from the Mac on the first CPU, and tends to keep us there once we were. Then we'd wait
+    // for each other, which costs a quarter of the speed when there are many connections.
+    let _ = (try linux.leave_first_cpu(CPUS_TO_SPARE)).ok()
+    tried("tell the engine", try linux.write_all(0, "ready\n"))?
+    a.run(door, deliveries, letters)?
+}
+
+/// Waits for the Mac to say that its clock jumped.
+priv fn Agent.hear_clock(mut a: Agent) needs { std.sys.Host } {
+    if !a.clock.fresh || a.clock.fd < 0 { return }
+    a.clock.fresh = false
+    let _ = (try std.sys.Poll.register(mut a.poller, a.clock.fd, std.sys.Token { raw: CLOCK }, .of(.Readable))).ok()
+}
+
+priv fn Agent.run(mut a: Agent, door: i32, deliveries: i32, letters: i32) needs { std.sys.Host, linux.Sys } fails { Failure } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        events.clear()
+        let quiet = a.clock.due.saturating_sub(std.sys.Clock.now())
+        let timeout = if !a.busy.is_empty() {
+            0
+        } else if a.links.len() > a.free.len() || a.names.is_open() {
+            std.num.min(quiet, SWEEP_EVERY)
+        } else {
+            quiet
+        }
+        let _ = std.sys.Poll.wait(mut a.poller, mut events, .Some(timeout)) ?? fail Failure { what: "wait for events", code: 0 }
+        a.now = std.sys.Clock.now()
+        for e in events {
+            match e.token.raw {
+                CONTROL => if !a.read_table() { return }
+                QUEUE => a.take_packets()
+                PASSING => a.take_passing()
+                DOOR => a.take_joined(door)
+                DELIVERIES => a.take_deliveries(deliveries, .Tcp)
+                LETTERS => a.take_deliveries(letters, .Udp)
+                RESOLVER => a.hear_resolver(e)
+                CLOCK => a.clock.due = 0
+                other => {
+                    let socket = (other & 0xffffff).to_i32()
+                    match other & ~0xffffff {
+                        QUESTIONS => a.take_questions(socket)
+                        LONG_QUESTIONS => a.take_long_questions(socket)
+                        _ => a.link_ready(e)
+                    }
+                }
+            }
+        }
+        let busy = std.mem.replace(mut a.busy, [])
+        for i in busy {
+            a.links[i].busy = false
+            a.advance(i)
+        }
+        if a.now >= a.clock.due {
+            a.clock.check()
+            a.hear_clock()
+        }
+        if a.now - a.swept > SWEEP_EVERY {
+            a.swept = a.now
+            a.sweep()
+        }
+    }
+}
+
+/// Reads what the engine sent. Each line has everything there is to know about the networks. Returns
+/// false when the engine is gone.
+priv fn Agent.read_table(mut a: Agent) -> bool needs { std.sys.Host, linux.Sys } {
+    loop {
+        // Only reading mustn't wait. What we say has to arrive.
+        let got = try linux.Sys.receive(0, mut a.buffer.slice_mut(0, CHUNK), linux.MSG_DONTWAIT)
+        match got {
+            .Ok(0) => return false
+            .Ok(n) => a.line.push_bytes(a.buffer.view_range(0, n.to_u64()))
+            .Err(_) => break
+        }
+    }
+    let end: Option<u64> = .None
+    let start: u64 = 0
+    for n in 0..a.line.len() {
+        if a.line.byte(n) == NEWLINE {
+            // Only the last one still matters.
+            if end is .Some(before) { start = before + 1 }
+            end = .Some(n)
+        }
+    }
+    if end is .Some(at) {
+        let answer = "ok"
+        match Table.parse(a.line.view_range(start, at)) {
+            .Some(table) => {
+                if !same_sleepers(a.table.sleepers, table.sleepers) && (try a.watch_sleepers(table.sleepers)) is .Err(e) {
+                    std.sys.Stdio.eprintln("agent: could not watch projects: ${std.sys.io_of(e.code, "").kind.message()}")
+                    // One that sleeps now might never wake.
+                    answer = "failed"
+                    table.sleepers = []
+                    table.sleeper_of = std.Map.new<u64, u64>()
+                }
+                if table.host != a.table.host {
+                    if a.host_net >= 0 { let _ = linux.Sys.close(a.host_net) }
+                    a.host_net = linux.open(table.host, linux.O_RDONLY) ?? -1
+                }
+                a.table = table
+                a.mention_waiting()
+            }
+            .None => std.sys.Stdio.eprintln("agent: could not read what the engine said")
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(a.line.view_range(at + 1, a.line.len()))
+        a.line = rest
+        // The engine may wait until we know about this.
+        let _ = (try linux.write_all(0, "$answer ${a.table.number}\n")).ok()
+    }
+    true
+}
+
+const NEWLINE: u8 = 10
