@@ -3,7 +3,7 @@
 
 compute() { d run --rm --gpus all "${@:4}" t-graphics check /mix.spv "$1" "$2" "$3" 2>&1 | tail -1; }
 # The processes on the Mac that do it. The first one starts the others.
-helpers() { pgrep -P "$(pgrep -f "viald boot .*$HOME/.vial/data.img" | head -1)" -f virgl_render_server; }
+helpers() { pgrep -P "$(test_vm_pid)" -f virgl_render_server; }
 workers() { for p in $(helpers); do pgrep -P "$p"; done; }
 
 graphics() {

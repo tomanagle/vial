@@ -48,7 +48,7 @@ d-front GET /c HTTP/1.1}"
   has "two can't" "$(d run --rm -p $http:80 $image true 2>&1)" "Bind for 0.0.0.0:$http failed: port is already allocated"
   d rm -f d-front >/dev/null
   is "after it's gone" "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:$http/)" 404
-  pkill -f "^$PWD/build/app/libexec/domains"
+  pkill -P "$(test_vm_pid)" -x domains || say FAILED "stopping the test domain service"
   sleep 1.5
   is "after the program for domains crashed" "$(get http://d-web.vial.local:$http/ | cut -d ' ' -f 1)" "d-web"
   "$vial" sleep d-web >/dev/null

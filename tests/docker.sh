@@ -41,14 +41,11 @@ setup() {
   # Without the plugins, `vial start` downloads them, and that's 110 MB.
   mkdir -p "$HOME/.docker/cli-plugins"
   for name in docker-compose docker-buildx; do
-    if [ -x "$plugins/$name" ]; then ln -s "$plugins/$name" "$HOME/.docker/cli-plugins/$name"; else
-      touch "$HOME/.docker/cli-plugins/$name"
-      echo "skipped: $name isn't in ~/.docker/cli-plugins"
-      building() { :; }; intel() { :; }; versions() { :; }; graphics() { :; }
-      [ $name = docker-buildx ] || composing() { :; }
-    fi
+    if [ -x "$plugins/$name" ]; then ln -s "$plugins/$name" "$HOME/.docker/cli-plugins/$name"; fi
   done
   local got; got=$("$vial" start) || { echo "$got"; exit 1; }
+  # Let Vial provide any missing plugins. Never report success with part of the suite disabled.
+  d compose version && d buildx version || { say FAILED "Compose and Buildx are required"; exit 1; }
   has "vial start" "$got" "To use it: docker context use vial"
   has "starting it again does nothing" "$("$vial" start)" "Vial is already running."
   has "vial status" "$("$vial" status)" "0 running, 0 stopped"
@@ -158,6 +155,8 @@ crowd() {
   is "40 at once" "$(for n in $(seq 40); do run echo $n & done | sort -n | tr '\n' ' '; wait)" "$(seq 40 | tr '\n' ' ')"
 }
 
+. tests/test_vm.sh
+
 # What's left when everything stops, or is cut off.
 restarts() {
   # The first program of a container ignores requests to end, unless it knows about them.
@@ -180,7 +179,7 @@ bye"
   d run -d --rm --name goes $image sleep 1000 >/dev/null
   d create --rm --name early $image sleep 1000 >/dev/null; d create --rm --name later $image echo later >/dev/null
   d run --rm --privileged --pid host $image sh -c "mkdir -p /proc/1/root/data/containers/$(d inspect early --format '{{.Id}}')/work/work/incompat/volatile; sync"
-  pkill -9 -f "$HOME/.vial/data.img"
+  kill -9 "$(test_vm_pid)" || { say FAILED "stopping the test VM"; return; }
   sleep 0.3
   "$vial" start >/dev/null
   is "after a crash" "$(until_is "rests
@@ -217,8 +216,15 @@ look_up
 
 setup
 # These have nothing to do with each other.
-for part in ${PARTS:-output terminal life settings images crowd networks ports names volumes filling nameless mounts folders content deleting syncing right_away usb_stick events copying health happenings sharing committing limits saving pushing composing building intel versions sleeping storing napping sharers interface domains machines graphics agents}; do $part & done
-wait
+parts=(${PARTS:-output terminal life settings images crowd networks ports names volumes filling nameless mounts folders content deleting syncing right_away usb_stick events copying health happenings sharing committing limits saving pushing composing building intel versions sleeping storing napping sharers interface domains machines graphics agents})
+jobs=()
+for part in "${parts[@]}"; do
+  "$part" &
+  jobs+=("$!")
+done
+for index in "${!jobs[@]}"; do
+  wait "${jobs[$index]}" || say FAILED "${parts[$index]} exited early"
+done
 is "nothing is left behind" "$(d ps -a --format '{{.Names}} {{.Image}} {{.Status}}'; d volume ls -q)" ""
 restarts
 machines_again

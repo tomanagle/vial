@@ -9,6 +9,11 @@ machines() {
   local folder="$PWD/build/test-home/m-files"
   mkdir -p "$folder"
   has "no machine yet" "$(m ls; m shell)" "vial machine create ubuntu"
+  # Compare the same disposable file with and without the default home mount.
+  echo shared >"$folder/marker"
+  has "machine without Mac files" "$(m create --no-mac-files alpine m-private)" "m-private is ready"
+  is "private machine cannot see the marker" "$(m shell m-private -- sh -c 'test ! -e "$1" && echo private' sh "$folder/marker")" private
+  m rm --yes m-private >/dev/null
   m create alpine m-alpine >/dev/null &
   has "making a machine" "$(m create debian:13 m-debian)" "m-debian is ready"
   wait $!
@@ -38,6 +43,7 @@ open"
 7
 err"
   has "a terminal" "$(expect -c "set timeout 20; set stty_init {rows 30 columns 100}; spawn -noecho $vial machine shell m-debian; expect {\\$ }; send \"stty size; tty\r\"; expect {pts}; expect {\\$ }; send \"sleep 50\r\"; sleep 0.5; send \003; expect {\\$ }; send \"exit 4\r\"; expect eof; catch wait r; puts \"ended [lindex \$r 3]\"" | tr -d '\r')" "ended 4"
+  is "default machine sees the marker" "$(in_debian cat "$folder/marker" </dev/null)" shared
   in_debian sh -c "echo from >'$folder/there'" </dev/null
   is "files of the Mac" "$(cat "$folder/there"; stat -f %Su "$folder/there")" "from
 $(id -un)"
