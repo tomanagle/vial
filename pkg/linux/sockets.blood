@@ -1,0 +1,192 @@
+namespace linux
+
+// Sockets for programs that take part in connections of others. None of them wait. An IPv4 address is
+// a plain number, with its first part in the highest bits.
+
+/// An address and a port.
+@derive(Copy, Eq, Hash)
+pub struct Place {
+    pub ip: u32
+    pub port: u16
+}
+
+pub fn show_ip(ip: u32) -> str { "${ip >> 24}.${ip >> 16 & 255}.${ip >> 8 & 255}.${ip & 255}" }
+
+pub const TCP: u8 = 6
+pub const UDP: u8 = 17
+
+/// A `sockaddr_in`.
+priv fn Place.encode(p: Place) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(AF_INET.to_u16())
+    out.push_u16_be(p.port)
+    out.push_u32_be(p.ip)
+    out.push_u64_le(0)
+    out
+}
+
+priv fn Place.decode(b: [u8]) -> Place { Place { ip: std.bytes.load_u32_be(b, 4), port: std.bytes.load_u16_be(b, 2) } }
+
+/// A new IPv4 socket. `protocol` is `TCP` or `UDP`.
+pub fn open_socket(protocol: u8) -> i32 needs { Sys } fails { std.os.Errno } {
+    let kind = if protocol == TCP { SOCK_STREAM } else { SOCK_DGRAM }
+    Sys.socket(AF_INET.to_i32(), kind | SOCK_QUIET, 0)?
+}
+
+const SOCK_DGRAM: i32 = 2
+const SOCK_RAW: i32 = 3
+const SOCK_SEQPACKET: i32 = 5
+const SOL_IP: i32 = 0
+const SOL_SOCKET: i32 = 1
+
+/// Lets a socket take part in connections to addresses that aren't ours.
+pub fn stand_in(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let transparent: i32 = 19
+    set_option(fd, SOL_IP, transparent, 1)?
+}
+
+/// Lets several sockets have the same address, as long as they talk to different ones.
+pub fn share_address(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let reuse_address: i32 = 2
+    set_option(fd, SOL_SOCKET, reuse_address, 1)?
+}
+
+/// Has reads fail when nothing comes for a second.
+pub fn lose_patience(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let receive_timeout: i32 = 20
+    // A `struct timeval`, whose first half is on its own a time that Linux understands.
+    let second: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Sys.set_bytes_option(fd, SOL_SOCKET, receive_timeout, second, 16)?
+}
+
+/// Sends every write on its own, instead of waiting for more to send with it.
+pub fn send_at_once(fd: i32) needs { Sys } {
+    let (tcp, no_delay): (i32, i32) = (6, 1)
+    let _ = (try set_option(fd, tcp, no_delay, 1)).ok()
+}
+
+/// Has whoever writes to a socket hear about new room even while up to `bytes` are still on their way. Otherwise, Linux
+/// waits until only about 100 KB are left.
+pub fn hear_of_room(fd: i32, bytes: i32) needs { Sys } {
+    let send_buffer_force: i32 = 32
+    // Linux doubles it, and wakes writers when half of that is free.
+    let _ = (try set_option(fd, SOL_SOCKET, send_buffer_force, bytes)).ok()
+}
+
+priv fn set_option(fd: i32, level: i32, name: i32, value: i32) needs { Sys } fails { std.os.Errno } {
+    let v = value
+    let _ = Sys.set_option(fd, level, name, mut v, 4)?
+}
+
+pub fn bind_to(fd: i32, at: Place) needs { Sys } fails { std.os.Errno } { let _ = Sys.bind(fd, at.encode().view_of(), 16)? }
+
+/// Listens for connections. Unlike the others here, this one waits for them, in `accept_one`.
+pub fn listen_tcp(at: Place) -> i32 needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.socket(AF_INET.to_i32(), SOCK_STREAM | O_CLOEXEC.to_i32(), 0)?
+    let got = try {
+        share_address(fd)?
+        bind_to(fd, at)?
+        let _ = Sys.listen(fd, BACKLOG)?
+    }
+    if got is .Err(e) {
+        let _ = Sys.close(fd)
+        fail e
+    }
+    fd
+}
+
+/// Waits for a connection. Reading from it waits too.
+pub fn accept_one(listener: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.accept(listener, .None, .None, O_CLOEXEC.to_i32())?
+    send_at_once(fd)
+    fd
+}
+
+/// Starts to connect. The socket becomes writable once `connected` knows how it went.
+pub fn connect_to(fd: i32, to: Place) needs { Sys } fails { std.os.Errno } { started(try Sys.connect(fd, to.encode().view_of(), 16))? }
+
+priv fn started(got: Result<i32, std.os.Errno>) fails { std.os.Errno } {
+    let in_progress: i32 = 115
+    if got is .Err(e) && e.code != in_progress { fail e }
+}
+
+pub fn connected(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let (code, size): (i32, u32) = (0, 4)
+    let error: i32 = 4
+    let _ = Sys.option(fd, SOL_SOCKET, error, mut code, mut size)?
+    if code != 0 { fail std.os.Errno { code } }
+}
+
+/// The address a socket has here, and the one at its other end.
+pub fn ends_of(fd: i32) -> (Place, Place) needs { Sys } fails { std.os.Errno } {
+    let address: [u8; 16] = [0; 16]
+    let size: u32 = 16
+    let _ = Sys.own_address(fd, mut address, mut size)?
+    let ours = Place.decode(address)
+    let _ = Sys.other_address(fd, mut address, mut size)?
+    (ours, Place.decode(address))
+}
+
+/// Reads one datagram, and says who sent it.
+pub fn receive_from(fd: i32, mut to: [u8]) -> (u64, Place) needs { Sys } fails { std.os.Errno } {
+    let address: [u8; 16] = [0; 16]
+    let size: u32 = 16
+    let n = Sys.receive_from(fd, mut to, 0, mut address, mut size)?
+    (n.cast_unsigned(), Place.decode(address))
+}
+
+pub fn send_to(fd: i32, to: Place, bytes: [u8]) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.send_to(fd, bytes, 0, to.encode().view_of(), 16)?
+}
+
+/// A socket for whole packets, with the header that says who they're from.
+pub fn open_raw() -> i32 needs { Sys } fails { std.os.Errno } {
+    let anything: i32 = 255
+    Sys.socket(AF_INET.to_i32(), SOCK_RAW | SOCK_QUIET, anything)?
+}
+
+/// Closes a TCP connection in the way that tells the other end it broke off.
+pub fn break_off(fd: i32) needs { Sys } {
+    // Linger, for no time.
+    let (on, linger): (u64, i32) = (1, 13)
+    let _ = (try Sys.set_long_option(fd, SOL_SOCKET, linger, mut on, 8)).ok()
+    let _ = Sys.close(fd)
+}
+
+/// Starts to connect to a vsock port of the Mac. With `messages`, what's sent stays apart.
+pub fn start_call(port: u32, messages: bool, room: u64) -> i32 needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.socket(AF_VSOCK, (if messages { SOCK_SEQPACKET } else { SOCK_STREAM }) | SOCK_QUIET, 0)?
+    let got = try {
+        give_room(fd, room)?
+        be_patient(fd)?
+        let address = vsock_address(HOST, port)
+        started(try Sys.connect(fd, address.view_of(), 16))?
+    }
+    if got is .Err(e) {
+        let _ = Sys.close(fd)
+        fail e
+    }
+    fd
+}
+
+/// Lets the other end of a vsock connection send `bytes` before we have read any. Connections that a
+/// listener takes have what the listener has.
+pub fn give_room(fd: i32, bytes: u64) needs { Sys } fails { std.os.Errno } {
+    for name in [2i32, 0] {
+        let size = bytes
+        let _ = Sys.set_long_option(fd, AF_VSOCK, name, mut size, 8)?
+    }
+}
+
+/// The checksum that IP and ICMP use, over an even number of bytes or an odd one.
+pub fn checksum(bytes: [u8]) -> u16 {
+    let sum: u32 = 0
+    let at: u64 = 0
+    while at + 1 < bytes.len {
+        sum += std.bytes.load_u16_be(bytes, at).to_u32()
+        at += 2
+    }
+    if at < bytes.len { sum += bytes[at].to_u32() << 8 }
+    while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
+    ~sum.to_u16()
+}

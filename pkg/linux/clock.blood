@@ -1,0 +1,38 @@
+namespace linux
+
+/// Moves the clock by `nanoseconds` at once. Programs may see the time go back.
+pub fn move_clock(nanoseconds: i64) needs { Sys } fails { std.os.Errno } {
+    let second: i64 = 1000000000
+    let part = (nanoseconds % second + second) % second
+    adjust(SET_OFFSET, 0, 0, (nanoseconds - part) / second, part)?
+}
+
+/// Has the clock catch up by `nanoseconds` over the next minutes, by running faster or slower. Linux
+/// learns from this how fast the clock should run, so call it regularly even when little is missing.
+pub fn steer_clock(nanoseconds: i64) needs { Sys } fails { std.os.Errno } {
+    adjust(OFFSET | STATUS | TIME_CONSTANT | ERRORS, nanoseconds, PHASE_LOCKED, 0, 0)?
+}
+
+const OFFSET: u32 = 1
+const ERRORS: u32 = 4 | 8
+const STATUS: u32 = 0x10
+const TIME_CONSTANT: u32 = 0x20
+const SET_OFFSET: u32 = 0x100
+const NANOSECONDS: u32 = 0x2000
+const PHASE_LOCKED: u64 = 1
+/// How fast the clock catches up. With this it's mostly done after a minute.
+const EAGERNESS: u64 = 3
+/// How wrong we tell programs that the clock may be, in microseconds.
+const DOUBT: u64 = 1000
+
+priv fn adjust(what: u32, offset: i64, status: u64, seconds: i64, nanoseconds: i64) needs { Sys } fails { std.os.Errno } {
+    // A `struct timex`, which is 208 bytes long: what to change, the offset, frequency, largest and
+    // likely error, status, time constant, precision and tolerance, and then a time.
+    let t = std.bytes.Bytes.new()
+    for n in [(what | NANOSECONDS).to_u64(), offset.cast_unsigned(), 0, DOUBT, DOUBT, status, EAGERNESS, 0, 0, seconds.cast_unsigned(), nanoseconds.cast_unsigned()] {
+        t.push_u64_le(n)
+    }
+    let how: [u8; 208] = [0; 208]
+    for i in 0..t.len() { how[i] = t.byte(i) }
+    let _ = Sys.adjust_clock(mut how)?
+}

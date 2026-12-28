@@ -1,0 +1,176 @@
+namespace linux
+
+/// Starts a program as a child of this one, without waiting for it. Its open files are `files`, in
+/// that order from 0, and no others. All of ours must close by themselves when a program starts.
+pub fn start_program(program: [str], environment: [str], files: [i32]) -> i32 needs { Sys } fails { std.os.Errno } {
+    // Copying into the first few numbers could overwrite a file that's still to be copied.
+    let high: Vec<i32> = []
+    defer {
+        for n in 0..high.len() { let _ = Sys.close(high[n]) }
+    }
+    for fd in files { high.push(Sys.file_control(fd, F_DUPFD_CLOEXEC, 32)?) }
+
+    let (texts, path_at) = lay_out(program, environment)?
+    // The two objects that describe the start are at most this big.
+    let objects: u64 = 1024
+    let size = objects + texts.len()
+    let at = reserve(size)?
+    defer { let _ = Sys.munmap(at, size) }
+    let list = at + objects
+    // The addresses in the block count from its start.
+    let block = std.bytes.Bytes.zeroed(texts.len())
+    block.copy_from_slice(0, texts.view_of(), 0, texts.len())
+    for n in 0..program.len + environment.len + 2 {
+        let offset = std.bytes.load_u64_le(texts.view_of(), n * 8)
+        block.put_u64_le(n * 8, if offset == 0 { 0 } else { list + offset })
+    }
+    let _ = Sys.copy_in(list, block.view_of(), block.len())
+
+    let (actions, attributes) = (at, at + objects / 2)
+    let _ = Sys.actions_init(actions)
+    defer { let _ = Sys.actions_destroy(actions) }
+    let _ = Sys.attributes_init(attributes)
+    let set_mask: i16 = 8
+    let codes: Vec<i32> = [Sys.attributes_flags(attributes, set_mask), Sys.attributes_mask(attributes, NO_SIGNALS)]
+    for n in 0..high.len() { codes.push(Sys.actions_copy(actions, high[n], n.to_i32())) }
+    for code in codes {
+        if code != 0 { fail std.os.Errno { code } }
+    }
+    let pid: i32 = 0
+    let code = Sys.spawn(mut pid, list + path_at, actions, attributes, list, list + (program.len + 1) * 8)
+    if code != 0 { fail std.os.Errno { code } }
+    pid
+}
+
+const F_DUPFD_CLOEXEC: i32 = 1030
+
+/// Two lists of offsets, each with a 0 at its end, and then the texts they point at. Also returns
+/// where the program's path is.
+priv fn lay_out(program: [str], environment: [str]) -> (std.bytes.Bytes, u64) fails { std.os.Errno } {
+    let lists = (program.len + environment.len + 2) * 8
+    let out = std.bytes.Bytes.new()
+    let texts = std.bytes.Bytes.new()
+    for list in [program, environment] {
+        for t in list {
+            out.push_u64_le(lists + texts.len())
+            texts.push_bytes(text(t)?.view_of())
+        }
+        out.push_u64_le(0)
+    }
+    out.push_bytes(texts.view_of())
+    (out, lists)
+}
+
+/// Has Linux kill this process when the one that started it ends.
+pub fn end_with_parent() needs { Sys } fails { std.os.Errno } {
+    let on_parent_death: i32 = 1
+    let _ = Sys.control(on_parent_death, SIGKILL.to_u64(), 0, 0, 0)?
+}
+
+/// Takes hold of a process, so that its number can't come to mean another one.
+pub fn open_process(pid: i32) -> i32 needs { Sys } fails { std.os.Errno } { Sys.open_process(434, pid, 0)?.to_i32() }
+
+/// Copies an open file of another process.
+pub fn take_file(process: i32, fd: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    Sys.take_file(438, process, fd, 0)?.to_i32()
+}
+
+/// A child of this process that has ended, with its `waitpid` status. `.None` when there's none now.
+pub fn next_ended() -> Option<(i32, i32)> needs { Sys } {
+    let without_waiting: i32 = 1
+    let status: i32 = 0
+    let pid = Sys.wait(-1, mut status, without_waiting) ?? 0
+    if pid > 0 { .Some((pid, status)) } else { .None }
+}
+
+/// Waits for a child to end.
+pub fn wait_for(pid: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let status: i32 = 0
+    loop {
+        let got = try Sys.wait(pid, mut status, 0)
+        match got {
+            .Ok(_) => return status
+            .Err(e) => if e.code != EINTR { fail e }
+        }
+    }
+}
+
+/// Turns what `waitpid` says into what a shell says: 128 and more is a signal.
+pub fn exit_status(status: i32) -> u8 {
+    let signal = status & 0x7f
+    (if signal == 0 { status >> 8 & 0xff } else { 128 + signal }).to_u8()
+}
+
+/// Two connected files that both read and write, for talking to a program that this one starts.
+pub fn talk() -> (i32, i32) needs { Sys } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let local: i32 = 1
+    let _ = Sys.socket_pair(local, SOCK_STREAM | O_CLOEXEC.to_i32(), 0, mut ends)?
+    (ends.read, ends.write)
+}
+
+/// Reading and writing a file fails with `EAGAIN` from now on when it would have to wait.
+pub fn never_wait(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let set_flags: i32 = 4
+    let _ = Sys.file_control(fd, set_flags, O_NONBLOCK)?
+}
+
+/// Reading and writing a file waits from now on when it has to.
+pub fn may_wait(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let set_flags: i32 = 4
+    let _ = Sys.file_control(fd, set_flags, 0)?
+}
+
+/// Has one signal wait in a file until something reads it.
+pub fn watch_signals(which: [i32]) -> i32 needs { Sys } fails { std.os.Errno } {
+    let set = NO_SIGNALS
+    for signal in which { set[0] |= 1 << (signal - 1).to_u64() }
+    let _ = Sys.signal_mask(REPLACE_MASK, set, 0)?
+    let quiet: i32 = 0x80800
+    Sys.signal_file(-1, set, quiet)?
+}
+
+// Terminals.
+
+/// The other end of a new terminal, which programs use. It needs no path, so nothing in the container
+/// can stand in for it.
+pub fn open_terminal(master: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let unlock: [u8; 4] = [0; 4]
+    let _ = Sys.ioctl(master, 0x40045431, unlock)?
+    // Opening it mustn't make it this process's own terminal.
+    let not_ours: u64 = 0x100
+    Sys.ioctl_value(master, 0x5441, O_RDWR | not_ours | O_CLOEXEC)?
+}
+
+/// Makes a group of this process and those that it starts, which the terminal then listens to if there
+/// is one.
+pub fn lead_group() needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.set_process_group(0, 0)?
+    let pid = std.bytes.Bytes.new()
+    pid.push_u32_le(Sys.getpid().cast_unsigned())
+    // It fails without a terminal. With one, the signal that this causes has to be held back.
+    let _ = (try Sys.ioctl(0, 0x5410, pid.view_of())).ok()
+}
+
+/// Makes a terminal the one that this session listens to, for signals such as control-C.
+pub fn use_terminal(terminal: i32) needs { Sys } fails { std.os.Errno } { let _ = Sys.ioctl_value(terminal, 0x540e, 0)? }
+
+pub fn resize_terminal(terminal: i32, rows: u16, columns: u16) needs { Sys } fails { std.os.Errno } {
+    let size = std.bytes.Bytes.new()
+    size.push_u16_le(rows)
+    size.push_u16_le(columns)
+    size.push_u32_le(0)
+    let _ = Sys.ioctl(terminal, 0x5414, size.view_of())?
+}
+
+/// Keeps this process, and those that it starts from now on, off the first CPU, if there are at least `least`.
+pub fn leave_first_cpu(least: u64) needs { Sys } fails { std.os.Errno } {
+    // One bit for each CPU.
+    let cpus: [u64; 16] = [0; 16]
+    let _ = Sys.get_cpus(0, 128, mut cpus)?
+    let count: u64 = 0
+    for part in cpus { count += part.popcount() }
+    if count < least { return }
+    cpus[0] = cpus[0] & ~1u64
+    let _ = Sys.set_cpus(0, 128, cpus)?
+}

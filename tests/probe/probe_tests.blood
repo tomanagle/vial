@@ -1,0 +1,23 @@
+namespace probe
+
+test "the total line is not a CPU" {
+    assert count_cpus("cpu  9 0 9\ncpu0 4 0 4\ncpu1 5 0 5\nintr 12\n") == 2
+}
+
+test "describes the kernel" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/sys/kernel")?
+        std.sys.write_text("/proc/sys/kernel/osrelease", "6.18.70\n")?
+        std.sys.write_text("/proc/stat", "cpu  1\ncpu0 1\n")?
+        assert describe()? == "Linux 6.18.70, 1 CPU"
+    }
+}
+
+test "each boot is counted, and a damaged count starts over" {
+    provide { std.sys.MemFs } {
+        assert count_boot("/boots")? == 1
+        assert count_boot("/boots")? == 2
+        std.sys.write_text("/boots", "junk")?
+        assert count_boot("/boots")? == 1
+    }
+}

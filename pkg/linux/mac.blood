@@ -1,0 +1,14 @@
+namespace linux
+
+/// The Mac's files are here, starting with its `/`.
+pub const MAC: str = "/mac"
+
+/// A file for `look_again`, or -1 if the VM has none of the Mac's files.
+pub fn open_mac() -> i32 needs { Sys } { (try open(MAC, O_RDONLY | O_DIRECTORY)).ok() ?? -1 }
+
+/// Has Linux ask again about each file of the Mac before it relies on what it remembers. It takes less than a
+/// microsecond, and has to happen before anything starts that somebody on the Mac asked for. They may have changed
+/// files just before that, and expect it to see them.
+pub fn look_again(mac: i32) needs { Sys } {
+    if mac >= 0 { let _ = (try set_attribute(mac, "trusted.vial.forget", "1")).ok() }
+}

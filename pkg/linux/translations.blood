@@ -1,0 +1,34 @@
+namespace linux
+
+// Linux hands the translations of Intel programs to FEX, and tells us which ones FEX lacked. That's our own
+// patch, `guest/kernel/patches/translations-of-programs.patch`.
+
+const PR_VIAL_TRANSLATIONS: i32 = 0x56414c54
+
+/// Says which folder they are in. From then on, Linux keeps the disk that it's on busy. With -1, it lets go of it.
+pub fn keep_translations(folder: i32) needs { Sys } fails { std.os.Errno } {
+    let keep: u64 = 3
+    let _ = Sys.control(PR_VIAL_TRANSLATIONS, keep, folder.cast_unsigned().to_u64(), 0, 0)?
+}
+
+/// Waits until a program lacked something, for at most this many milliseconds. Returns the size of what it put into
+/// `to`, which has to have room for 536 bytes, or 0 when the time was up.
+pub fn next_wanted(mut to: [u8], milliseconds: u64) -> u64 needs { Sys } fails { std.os.Errno } {
+    let next: u64 = 4
+    Sys.control_into(PR_VIAL_TRANSLATIONS, next, mut to, to.len, milliseconds)?.to_u64()
+}
+
+/// Opens a file for reading by its number on a disk. Fails if it's gone, even if another file has the number now.
+/// `disk` is any open file on that disk.
+pub fn open_by_number(disk: i32, number: u32, generation: u32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let handle: [u8; 16] = [0; 16]
+    // The size of what follows the first two numbers, and its kind.
+    std.bytes.store_u32_le_slice(mut handle, 0, 8)
+    std.bytes.store_u32_le_slice(mut handle, 4, 1)
+    std.bytes.store_u32_le_slice(mut handle, 8, number)
+    std.bytes.store_u32_le_slice(mut handle, 12, generation)
+    Sys.open_by_handle(disk, handle, (O_RDONLY | O_CLOEXEC | O_NONBLOCK).to_i32())?
+}
+
+/// Has this process and those that it starts leave the CPUs to others. 0 is usual, and 19 is the most.
+pub fn be_nice(how: i32) needs { Sys } fails { std.os.Errno } { let _ = Sys.set_priority(0, 0, how)? }

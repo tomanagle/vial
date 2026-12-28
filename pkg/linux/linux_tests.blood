@@ -1,0 +1,105 @@
+namespace linux
+
+/// A message from the packet queue with these fields.
+fn queued(fields: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let length = 20 + fields.len.to_u32()
+    out.push_u32_le(length)
+    out.push_u16_le(3 << 8)
+    out.push_bytes([0u8; 10])
+    out.push_bytes([2, 0, 0, 0])
+    out.push_bytes(fields)
+    out
+}
+
+test "packets from a queue" {
+    // Its number, then something we don't know, then the packet, which ends on an odd byte.
+    let one = queued([11, 0, 1, 0, 0, 0, 0, 7, 8, 0, 1, 0, 8, 0, 99, 0, 1, 2, 3, 4, 7, 0, 10, 0, 'a', 'b', 'c'])
+    let both = one.clone()
+    both.push_byte(0)
+    both.push_bytes(one.view_of())
+    let got = read_queue(both.view_of())
+    assert got.len() == 2 && got[0].id == 7 && got[0].packet.view_of() == b"abc" && got[1].packet.view_of() == b"abc"
+    // Cut off anywhere, it gives what's whole.
+    for size in 0..one.len() { assert read_queue(one.view_range(0, size)).is_empty() }
+    // A field that claims to be longer than the message, or shorter than itself.
+    assert read_queue(queued([200, 0, 10, 0, 'a']).view_of())[0].packet.is_empty()
+    assert read_queue(queued([0, 0, 10, 0, 'a']).view_of())[0].packet.is_empty()
+}
+
+test "addresses" {
+    assert show_ip(0xac110002) == "172.17.0.2" && big(0xac110002).view_of() == [172, 17, 0, 2]
+}
+
+test "names in a folder" {
+    let one = std.bytes.Bytes.new()
+    for name in [".", "..", "a", ".b", "longer"] {
+        one.push_bytes([0u8; 16])
+        one.push_u16_le((name.len() + 24).to_u16())
+        one.push_byte(8)
+        one.push_str(name)
+        one.push_bytes([0u8; 5])
+    }
+    let names: Vec<std.bytes.Bytes> = []
+    read_entries(one.view_of(), mut names)
+    assert names.len() == 3 && names[0].view_of() == b"a" && names[1].view_of() == b".b" && names[2].view_of() == b"longer"
+    // Cut off anywhere, or with a size that can't be, it ends.
+    for size in 0..one.len() { read_entries(one.view_range(0, size), mut names) }
+    let none: Vec<std.bytes.Bytes> = []
+    read_entries([0u8; 40], mut none)
+    assert none.is_empty()
+}
+
+/// What Linux says about a socket: the kind of address, the port, and the address as four words.
+fn entry(family: u8, port: u16, words: [u32; 4]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([family, 10, 0, 0])
+    out.push_u16_be(port)
+    out.push_u16_be(0)
+    for w in words { out.push_u32_be(w) }
+    out
+}
+
+/// What Linux says about a connection, with both of its addresses.
+fn joined(family: u8, port: u16, own: [u32; 4], with: [u32; 4]) -> std.bytes.Bytes {
+    let out = entry(family, port, own)
+    for w in with { out.push_u32_be(w) }
+    out
+}
+
+test "who is connected" {
+    let (web, db): (u32, u32) = (0xac110002, 0xac110003)
+    let wanted = Option.Some(Connection { port: 5432, with: web })
+    assert read_connection(joined(2, 5432, [db, 0, 0, 0], [web, 0, 0, 0]).view_of()) == wanted
+    // The same through a socket for IPv6.
+    assert read_connection(joined(10, 5432, [0, 0, 0xffff, db], [0, 0, 0xffff, web]).view_of()) == wanted
+    assert read_connection(joined(10, 5432, [0xfd000000, 0, 0, 1], [0xfd000000, 0, 0, 2]).view_of()) == .Some(Connection { port: 5432, with: 0 })
+    // With itself.
+    assert read_connection(joined(2, 5432, [0x7f000001, 0, 0, 0], [0x7f000001, 0, 0, 0]).view_of()) is .None
+    assert read_connection(joined(2, 5432, [db, 0, 0, 0], [db, 0, 0, 0]).view_of()) is .None
+    assert read_connection(joined(10, 5432, [0, 0, 0, 1], [0, 0, 0, 1]).view_of()) is .None
+    assert read_connection(joined(10, 5432, [0, 0, 0xffff, 0x7f000001], [0, 0, 0xffff, 0x7f000001]).view_of()) is .None
+    // Cut off anywhere, it's nothing.
+    let whole = joined(2, 5432, [db, 0, 0, 0], [web, 0, 0, 0])
+    for size in 0..whole.len() { assert read_connection(whole.view_range(0, size)) is .None }
+}
+
+test "programs that listen" {
+    let (tcp, udp): (u8, u8) = (6, 17)
+    let everyone = read_listener(entry(2, 80, [0; 4]).view_of(), tcp)
+    assert everyone == .Some(Listener { protocol: tcp, port: 80, local: false, at: 0 })
+    assert read_listener(entry(2, 80, [0x7f000001, 0, 0, 0]).view_of(), tcp) == .Some(Listener { protocol: tcp, port: 80, local: true, at: 0 })
+    // On one address only.
+    assert read_listener(entry(2, 80, [0xac110002, 0, 0, 0]).view_of(), tcp) == .Some(Listener { protocol: tcp, port: 80, local: false, at: 0xac110002 })
+    assert read_listener(entry(10, 80, [0; 4]).view_of(), tcp) == everyone && read_listener(entry(10, 80, [0, 0, 0, 1]).view_of(), tcp) is .None
+    assert read_listener(entry(10, 80, [0, 0, 0xffff, 0x7f000001]).view_of(), tcp) == .Some(Listener { protocol: tcp, port: 80, local: true, at: 0 })
+    assert read_listener(entry(2, 0, [0; 4]).view_of(), tcp) is .None && read_listener(entry(2, 40000, [0; 4]).view_of(), udp) is .None
+    assert read_listener(entry(2, 40000, [0; 4]).view_of(), tcp) is .Some(_) && read_listener(entry(2, 53, [0; 4]).view_of(), udp) is .Some(_)
+    assert read_listener(entry(2, 80, [0; 4]).view_range(0, 23), tcp) is .None
+
+    let all: Vec<Listener> = []
+    add_listener(mut all, Listener { protocol: tcp, port: 80, local: true, at: 0 })
+    add_listener(mut all, Listener { protocol: udp, port: 80, local: true, at: 0 })
+    add_listener(mut all, Listener { protocol: tcp, port: 80, local: false, at: 0 })
+    assert all == [Listener { protocol: tcp, port: 80, local: false, at: 0 }, Listener { protocol: udp, port: 80, local: true, at: 0 }]
+}

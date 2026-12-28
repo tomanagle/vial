@@ -1,0 +1,124 @@
+namespace linux
+
+// Small programs that Linux runs itself, when the processes in a control group do something.
+
+/// What a program decides about.
+@derive(Copy, Eq)
+pub enum Question {
+    /// Which devices may be used.
+    Devices
+    /// Where connections go.
+    Connect
+    /// Where single messages go, and where they seem to come from.
+    Send
+    Receive
+    /// The same for sockets that do both IPv4 and IPv6, such as Java's. Linux asks `Send` about theirs.
+    ConnectBoth
+    ReceiveBoth
+}
+
+/// The kind of program, and the event it's for, in Linux's numbers.
+priv fn Question.numbers(q: Question) -> (u32, u32) {
+    match q {
+        .Devices => (15, 6)
+        .Connect => (18, 10)
+        .Send => (18, 14)
+        .Receive => (18, 19)
+        .ConnectBoth => (18, 11)
+        .ReceiveBoth => (18, 20)
+    }
+}
+
+/// Has a program answer a question for the processes in a control group, and in all groups below it.
+pub fn answer_with(program: std.bytes.Bytes, q: Question, cgroup: i32) needs { Sys } fails { std.os.Errno } {
+    let license = text("MIT")?
+    let program_at = lend(program)?
+    defer take_back(program_at, program)
+    let license_at = lend(license)?
+    defer take_back(license_at, license)
+
+    let (kind, event) = q.numbers()
+    let load = std.bytes.Bytes.new()
+    load.push_u32_le(kind)
+    load.push_u32_le((program.len() / 8).to_u32())
+    load.push_u64_le(program_at)
+    load.push_u64_le(license_at)
+    while load.len() < 68 { load.push_byte(0) }
+    load.push_u32_le(event)
+    let fd = Sys.bpf(280, 5, load.view_of(), 72)?.to_i32()
+
+    let place = std.bytes.Bytes.new()
+    place.push_u32_le(cgroup.cast_unsigned())
+    place.push_u32_le(fd.cast_unsigned())
+    place.push_u32_le(event)
+    // Groups below may have programs too, as in containers that start others. What one of them forbids
+    // stays forbidden, whatever the rest say.
+    let allow_more: u32 = 2
+    place.push_u32_le(allow_more)
+    let got = try Sys.bpf(280, 8, place.view_of(), 16)
+    // The group keeps the program for as long as it exists.
+    let _ = Sys.close(fd)
+    if got is .Err(e) { fail e }
+}
+
+/// Answers a question about addresses, but not `Devices`: when the address is `from`, and the port is
+/// `port`, it becomes `to`.
+pub fn swap_address(q: Question, from: u32, to: u32, port: u16, cgroup: i32) needs { Sys } fails { std.os.Errno } {
+    let (answer, about, value): (u8, u8, u8) = (0, 1, 2)
+    let (load, store, unless, set, exit): (u8, u8, u8, u8, u8) = (0x61, 0x63, 0x56, 0xb4, 0x95)
+    let port_at: u16 = 24
+    let out = std.bytes.Bytes.new()
+    // In an IPv6 address, IPv4's is at the end, and before it is what says so.
+    let both = q == .ConnectBoth || q == .ReceiveBoth
+    let address_at: u16 = if both { 20 } else { 4 }
+    if both {
+        push_step(mut out, load, value | about << 4, 16, 0)
+        push_step(mut out, unless, value, 6, swapped(0xffff))
+    }
+    push_step(mut out, load, value | about << 4, address_at, 0)
+    push_step(mut out, unless, value, 4, swapped(from))
+    push_step(mut out, load, value | about << 4, port_at, 0)
+    push_step(mut out, unless, value, 2, swapped(port.to_u32() << 16))
+    push_step(mut out, set, value, 0, swapped(to))
+    push_step(mut out, store, about | value << 4, address_at, 0)
+    push_step(mut out, set, answer, 0, 1)
+    push_step(mut out, exit, 0, 0, 0)
+    answer_with(out, q, cgroup)?
+}
+
+/// A program for `Connect`: when process `pid` calls `from` at any port but `port`, it reaches `to`.
+/// Other processes don't notice.
+pub fn redirect_one(pid: i32, from: u32, to: u32, port: u16) -> std.bytes.Bytes {
+    let (answer, value, about): (u8, u8, u8) = (0, 2, 6)
+    let (load, store, unless, when, set, exit): (u8, u8, u8, u8, u8, u8) = (0x61, 0x63, 0x56, 0x16, 0xb4, 0x95)
+    let (copy_long, call, shift_long): (u8, u8, u8) = (0xbf, 0x85, 0x77)
+    let (address_at, port_at): (u16, u16) = (4, 24)
+    let out = std.bytes.Bytes.new()
+    // What it's about comes in register 1, and calls overwrite that.
+    push_step(mut out, copy_long, about | 1 << 4, 0, 0)
+    let who_is_it: i32 = 14
+    push_step(mut out, call, 0, 0, who_is_it)
+    // The process is in the upper half, and the thread in the lower one.
+    push_step(mut out, shift_long, answer, 0, 32)
+    push_step(mut out, unless, answer, 6, pid)
+    push_step(mut out, load, value | about << 4, address_at, 0)
+    push_step(mut out, unless, value, 4, swapped(from))
+    push_step(mut out, load, value | about << 4, port_at, 0)
+    push_step(mut out, when, value, 2, swapped(port.to_u32() << 16))
+    push_step(mut out, set, value, 0, swapped(to))
+    push_step(mut out, store, about | value << 4, address_at, 0)
+    push_step(mut out, set, answer, 0, 1)
+    push_step(mut out, exit, 0, 0, 0)
+    out
+}
+
+/// A number whose bytes are in the order that networks use, as this computer reads them.
+priv fn swapped(n: u32) -> i32 { std.bytes.load_u32_le(big(n).view_of(), 0).cast_signed() }
+
+/// One `bpf_insn`. `registers` has the target in its low half and the source in its high half.
+priv fn push_step(mut out: std.bytes.Bytes, code: u8, registers: u8, offset: u16, value: i32) {
+    out.push_byte(code)
+    out.push_byte(registers)
+    out.push_u16_le(offset)
+    out.push_u32_le(value.cast_unsigned())
+}

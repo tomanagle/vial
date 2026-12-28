@@ -1,0 +1,449 @@
+namespace linux
+
+// How Linux's networking is set up: with messages over a socket of its own. An IPv4 address is a
+// plain number here, with its first part in the highest bits.
+
+/// One message. What it's about comes first, then attributes, which can hold others.
+pub struct Message {
+    priv bytes: std.bytes.Bytes
+    /// Where the attributes start that aren't finished yet.
+    priv open: Vec<u64>
+}
+
+const REQUEST: u16 = 1
+const ACKNOWLEDGE: u16 = 4
+const HEADER: u64 = 16
+/// Attributes that hold others are marked.
+const NESTED: u16 = 0x8000
+
+pub const NLM_F_REPLACE: u16 = 0x100
+pub const NLM_F_EXCL: u16 = 0x200
+pub const NLM_F_CREATE: u16 = 0x400
+pub const NLM_F_APPEND: u16 = 0x800
+
+/// A message that asks for a change. Linux says whether it worked.
+pub fn Message.new(kind: u16, flags: u16) -> Message { Message.start(kind, REQUEST | ACKNOWLEDGE | flags) }
+
+/// A message that gets no answer unless something is wrong with it.
+pub fn Message.quiet(kind: u16, flags: u16) -> Message { Message.start(kind, REQUEST | flags) }
+
+priv fn Message.start(kind: u16, flags: u16) -> Message {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(0)
+    bytes.push_u16_le(kind)
+    bytes.push_u16_le(flags)
+    bytes.push_u64_le(0)
+    Message { bytes, open: [] }
+}
+
+/// Adds to the part before the attributes.
+pub fn Message.push(mut m: Message, bytes: [u8]) { m.bytes.push_bytes(bytes) }
+
+/// Starts an attribute that holds others, until `end`.
+pub fn Message.begin(mut m: Message, kind: u16) {
+    m.open.push(m.bytes.len())
+    m.bytes.push_u16_le(0)
+    m.bytes.push_u16_le(kind | NESTED)
+}
+
+pub fn Message.end(mut m: Message) {
+    let at = m.open.pop() ?? return
+    m.bytes.put_u16_le(at, (m.bytes.len() - at).to_u16())
+}
+
+pub fn Message.add(mut m: Message, kind: u16, value: [u8]) {
+    m.bytes.push_u16_le((4 + value.len).to_u16())
+    m.bytes.push_u16_le(kind)
+    m.bytes.push_bytes(value)
+    while m.bytes.len() % 4 != 0 { m.bytes.push_byte(0) }
+}
+
+pub fn Message.add_text(mut m: Message, kind: u16, value: str) {
+    let bytes = std.bytes.of_str(value)
+    bytes.push(0)
+    m.add(kind, bytes)
+}
+
+/// A number the way this computer keeps it.
+pub fn Message.add_number(mut m: Message, kind: u16, value: u32) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(value)
+    m.add(kind, bytes.view_of())
+}
+
+/// A number the way it's sent over networks, which is also how addresses go.
+pub fn Message.add_big(mut m: Message, kind: u16, value: u32) { m.add(kind, big(value).view_of()) }
+
+/// The whole message, with its size filled in.
+pub fn Message.finish(move m: Message) -> std.bytes.Bytes {
+    m.bytes.put_u32_le(0, m.bytes.len().to_u32())
+    m.bytes
+}
+
+pub fn big(value: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(value)
+    out
+}
+
+/// Opens a socket for messages about links, addresses and routes (0), or the firewall (12).
+pub fn open_netlink(what: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    Sys.socket(16, 3 | O_CLOEXEC.to_i32(), what)?
+}
+
+pub const ROUTES: i32 = 0
+pub const FIREWALL: i32 = 12
+/// Other sockets on the same network.
+pub const SOCKETS: i32 = 4
+
+/// Sends a message, and waits for Linux to say whether it worked.
+pub fn tell(fd: i32, move m: Message) needs { Sys } fails { std.os.Errno } { tell_all(fd, m.finish(), 1)? }
+
+/// Sends several messages at once. `answers` is how many of them asked to be acknowledged. The first
+/// one that failed is what this fails with.
+pub fn tell_all(fd: i32, messages: std.bytes.Bytes, answers: u64) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.send(fd, messages.view_of(), 0)?
+    let buffer: [u8; 8192] = [0; 8192]
+    let problem: i32 = 0
+    let heard: u64 = 0
+    while heard < answers {
+        let size = Sys.receive(fd, mut buffer, 0)?.to_u64()
+        let at: u64 = 0
+        while at + HEADER + 4 <= size {
+            let length = std.bytes.load_u32_le(buffer, at).to_u64()
+            if length < HEADER { break }
+            let error: u16 = 2
+            if std.bytes.load_u16_le(buffer, at + 4) == error {
+                let code = std.bytes.load_u32_le(buffer, at + HEADER).cast_signed()
+                if code != 0 && problem == 0 { problem = -code }
+                heard += 1
+            }
+            at += length + 3 & ~3
+        }
+        // Linux gives up on a list of messages at the first bad one, so there may be nothing more.
+        if problem != 0 { fail std.os.Errno { code: problem } }
+    }
+}
+
+// Links, which is what Linux calls network interfaces.
+
+const NEW_LINK: u16 = 16
+const DELETE_LINK: u16 = 17
+const NEW_ADDRESS: u16 = 20
+const NEW_ROUTE: u16 = 24
+const NEW_RULE: u16 = 32
+const UP: u32 = 1
+const AF_INET: u8 = 2
+
+/// The part that every message about a link starts with. Link 0 is the one that's named further on.
+priv fn link_message(kind: u16, flags: u16, link: i32, up: bool) -> Message {
+    let m = Message.new(kind, flags)
+    let front = std.bytes.Bytes.new()
+    front.push_u32_le(0)
+    front.push_u32_le(link.cast_unsigned())
+    front.push_u32_le(if up { UP } else { 0 })
+    front.push_u32_le(if up { UP } else { 0 })
+    m.push(front.view_of())
+    m
+}
+
+const NAME: u16 = 3
+const MTU: u16 = 4
+const MASTER: u16 = 10
+const LINK_INFO: u16 = 18
+const NETWORK_FILE: u16 = 28
+const GROUP: u16 = 27
+const HARDWARE_ADDRESS: u16 = 1
+
+/// Makes a bridge, which joins the links that have it as their master. `group` marks it for the
+/// firewall.
+pub fn add_bridge(fd: i32, name: str, hardware: [u8], group: u32, mtu: u32) needs { Sys } fails { std.os.Errno } {
+    let m = link_message(NEW_LINK, NLM_F_CREATE | NLM_F_EXCL, 0, true)
+    m.add_text(NAME, name)
+    // Without one of its own, it would change with the links that come and go.
+    m.add(HARDWARE_ADDRESS, hardware)
+    m.add_number(GROUP, group)
+    m.add_number(MTU, mtu)
+    m.begin(LINK_INFO)
+    m.add_text(1, "bridge")
+    m.end()
+    tell(fd, m)?
+}
+
+/// Makes a pair of links that are each other's far end. One stays here as part of `bridge`, and the
+/// other goes to the network namespace that `inside` is open on. `group` marks ours for the firewall.
+pub fn add_pair(fd: i32, name: str, bridge: i32, group: u32, inside: i32, their_name: str, hardware: [u8], mtu: u32) needs { Sys } fails { std.os.Errno } {
+    let m = link_message(NEW_LINK, NLM_F_CREATE | NLM_F_EXCL, 0, true)
+    m.add_text(NAME, name)
+    m.add_number(MASTER, bridge.cast_unsigned())
+    m.add_number(GROUP, group)
+    m.add_number(MTU, mtu)
+    m.begin(LINK_INFO)
+    m.add_text(1, "veth")
+    m.begin(2)
+    m.begin(1)
+    let far = std.bytes.Bytes.zeroed(16)
+    m.push(far.view_of())
+    m.add_text(NAME, their_name)
+    m.add(HARDWARE_ADDRESS, hardware)
+    m.add_number(MTU, mtu)
+    m.add_number(NETWORK_FILE, inside.cast_unsigned())
+    m.end()
+    m.end()
+    m.end()
+    tell(fd, m)?
+}
+
+pub fn start_link(fd: i32, link: i32) needs { Sys } fails { std.os.Errno } { tell(fd, link_message(NEW_LINK, 0, link, true))? }
+
+/// Removes a link. This can take 50 ms, because Linux then waits until nobody can still be using it.
+pub fn remove_link(fd: i32, name: str) needs { Sys } fails { std.os.Errno } {
+    let m = link_message(DELETE_LINK, 0, 0, false)
+    m.add_text(NAME, name)
+    tell(fd, m)?
+}
+
+/// Takes a link out of its bridge.
+pub fn free_link(fd: i32, name: str) needs { Sys } fails { std.os.Errno } {
+    let m = link_message(NEW_LINK, 0, 0, false)
+    m.add_text(NAME, name)
+    m.add_number(MASTER, 0)
+    tell(fd, m)?
+}
+
+/// Takes a link out of the network namespace `network` for good. It goes to one that ends right away,
+/// where Linux removes it in the background.
+pub fn take_link(network: i32, name: str) needs { Sys } fails { std.os.Errno } {
+    let (elsewhere, here) = start_network()?
+    let got = try {
+        let _ = Sys.join_namespaces(network, NEW_NETWORK.to_i32())?
+        let fd = open_netlink(ROUTES)?
+        let m = link_message(NEW_LINK, 0, 0, false)
+        m.add_text(NAME, name)
+        m.add_number(NETWORK_FILE, elsewhere.cast_unsigned())
+        let moved = try tell(fd, m)
+        let _ = Sys.close(fd)
+        moved?
+    }
+    let _ = Sys.close(elsewhere)
+    go_back(here)?
+    got?
+}
+
+/// The number of the link with this name, where this process is.
+pub fn find_link(name: str) -> i32 needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.socket(2, 2 | O_CLOEXEC.to_i32(), 0)?
+    let request: [u8; 40] = [0; 40]
+    let bytes = std.bytes.of_str(name)
+    for n in 0..std.num.min(bytes.len(), 15) { request[n] = bytes[n] }
+    let got = try Sys.ioctl_answer(fd, 0x8933, mut request)
+    let _ = Sys.close(fd)
+    if got is .Err(e) { fail e }
+    std.bytes.load_u32_le(request, 16).cast_signed()
+}
+
+/// Gives a link an address in a network of `bits` bits.
+pub fn add_address(fd: i32, link: i32, address: u32, bits: u8) needs { Sys } fails { std.os.Errno } {
+    let m = Message.new(NEW_ADDRESS, NLM_F_CREATE | NLM_F_REPLACE)
+    let front = std.bytes.Bytes.new()
+    front.push_byte(AF_INET)
+    front.push_byte(bits)
+    front.push_u16_le(0)
+    front.push_u32_le(link.cast_unsigned())
+    m.push(front.view_of())
+    m.add_big(1, address)
+    m.add_big(2, address)
+    // The network's last address reaches everyone in it.
+    if bits < 31 { m.add_big(4, address | 0xffffffffu32 >> bits.to_u32()) }
+    tell(fd, m)?
+}
+
+/// Where packets go: through a gateway, over a link, or to this computer itself.
+@derive(Copy)
+pub struct Route {
+    pub to: u32 = 0
+    /// 0 stands for every address.
+    pub bits: u8 = 0
+    pub gateway: u32 = 0
+    pub link: i32 = 0
+    /// The address that packets come from.
+    pub source: u32 = 0
+    /// Take in packets for these addresses, as if they were ours.
+    pub local: bool = false
+    pub table: u8 = 254
+}
+
+pub fn add_route(fd: i32, r: Route) needs { Sys } fails { std.os.Errno } {
+    let m = Message.new(NEW_ROUTE, NLM_F_CREATE | NLM_F_REPLACE)
+    let (everywhere, directly, this_computer): (u8, u8, u8) = (0, 253, 254)
+    let scope = if r.local { this_computer } else if r.gateway != 0 { everywhere } else { directly }
+    let started_by_us: u8 = 4
+    m.push([AF_INET, r.bits, 0, 0, r.table, started_by_us, scope, if r.local { 2 } else { 1 }, 0, 0, 0, 0])
+    if r.bits > 0 { m.add_big(1, r.to) }
+    if r.gateway != 0 { m.add_big(5, r.gateway) }
+    if r.link != 0 { m.add_number(4, r.link.cast_unsigned()) }
+    if r.source != 0 { m.add_big(7, r.source) }
+    tell(fd, m)?
+}
+
+/// Has packets with `mark` follow the routes in `table`.
+pub fn route_marked(fd: i32, mark: u32, table: u8) needs { Sys } fails { std.os.Errno } {
+    let m = Message.new(NEW_RULE, NLM_F_CREATE | NLM_F_EXCL)
+    m.push([AF_INET, 0, 0, 0, table, 0, 0, 1, 0, 0, 0, 0])
+    m.add_number(10, mark)
+    tell(fd, m)?
+}
+
+/// Moves this process to a new network namespace. Returns a file that stands for it, and what
+/// `go_back` needs. The process must have a single thread.
+pub fn start_network() -> (i32, i32) needs { Sys } fails { std.os.Errno } {
+    let here = open("/proc/self/ns/net", O_RDONLY)?
+    let made = try {
+        let _ = Sys.unshare(NEW_NETWORK.to_i32())?
+        open("/proc/self/ns/net", O_RDONLY)?
+    }
+    match made {
+        .Ok(inside) => (inside, here)
+        .Err(e) => {
+            go_back(here)?
+            fail e
+        }
+    }
+}
+
+/// Moves this process to another network namespace. What it opens there stays there. Returns what
+/// `go_back` needs.
+pub fn enter_network(network: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let here = open("/proc/self/ns/net", O_RDONLY)?
+    let moved = try Sys.join_namespaces(network, NEW_NETWORK.to_i32())
+    if moved is .Err(e) {
+        let _ = Sys.close(here)
+        fail e
+    }
+    here
+}
+
+/// Returns to where `enter_network` left from.
+pub fn go_back(here: i32) needs { Sys } fails { std.os.Errno } {
+    let moved = try Sys.join_namespaces(here, NEW_NETWORK.to_i32())
+    let _ = Sys.close(here)
+    if moved is .Err(e) { fail e }
+}
+
+/// A port where a program waits for others.
+@derive(Copy, Eq)
+pub struct Listener {
+    /// `TCP` or `UDP`.
+    pub protocol: u8
+    pub port: u16
+    /// Only programs on the same computer can reach it.
+    pub local: bool
+    /// The only address that it can be reached at, or 0.
+    pub at: u32
+}
+
+/// Who listens on the network that `fd` was opened in.
+pub fn listeners(fd: i32) -> Vec<Listener> needs { Sys } fails { std.os.Errno } {
+    let (listening, unconnected): (u32, u32) = (1 << 10, 1 << 7)
+    let out: Vec<Listener> = []
+    for (protocol, states) in [(TCP, listening), (UDP, unconnected)] {
+        for family in [AF_INET, AF_INET6] {
+            for m in sockets(fd, family, protocol, states)? {
+                if read_listener(m.view_of(), protocol) is .Some(l) { add_listener(mut out, l) }
+            }
+        }
+    }
+    out
+}
+
+/// One end of a TCP connection.
+@derive(Copy, Eq)
+pub struct Connection {
+    pub port: u16
+    /// The address of the other end, for IPv4, or 0.
+    pub with: u32
+}
+
+/// The connections on the network that `fd` was opened in, without those that a computer has with itself.
+pub fn connections(fd: i32) -> Vec<Connection> needs { Sys } fails { std.os.Errno } {
+    let established: u32 = 1 << 1
+    let out: Vec<Connection> = []
+    for family in [AF_INET, AF_INET6] {
+        for m in sockets(fd, family, TCP, established)? {
+            if read_connection(m.view_of()) is .Some(c) { out.push(c) }
+        }
+    }
+    out
+}
+
+const AF_INET6: u8 = 10
+
+/// What Linux says about each socket in one of these states.
+priv fn sockets(fd: i32, family: u8, protocol: u8, states: u32) -> Vec<std.bytes.Bytes> needs { Sys } fails { std.os.Errno } {
+    let (ask, all, error, done): (u16, u16, u16, u16) = (20, 0x300, 2, 3)
+    let m = Message.quiet(ask, all)
+    let front = std.bytes.Bytes.new()
+    for b in [family, protocol, 0, 0] { front.push_byte(b) }
+    front.push_u32_le(states)
+    while front.len() < 56 { front.push_byte(0) }
+    m.push(front.view_of())
+    let _ = Sys.send(fd, m.finish().view_of(), 0)?
+    let out: Vec<std.bytes.Bytes> = []
+    let buffer: [u8; 32768] = [0; 32768]
+    loop {
+        let size = Sys.receive(fd, mut buffer, 0)?.to_u64()
+        let at: u64 = 0
+        while at + HEADER <= size {
+            let length = std.bytes.load_u32_le(buffer, at).to_u64()
+            let kind = std.bytes.load_u16_le(buffer, at + 4)
+            if kind == done || length < HEADER { return out }
+            if kind == error { fail std.os.Errno { code: -std.bytes.load_u32_le(buffer, at + HEADER).cast_signed() } }
+            let one = std.bytes.Bytes.new()
+            one.push_bytes(buffer[at + HEADER..std.num.min(at + length, size)])
+            out.push(one)
+            at += length + 3 & ~3
+        }
+    }
+}
+
+/// An address for IPv4 at `at`, or 0 if it's one that only IPv6 has.
+priv fn read_address(m: [u8], at: u64) -> u32 {
+    if m[0] == AF_INET { return std.bytes.load_u32_be(m, at) }
+    let inside = std.bytes.load_u32_be(m, at) == 0 && std.bytes.load_u32_be(m, at + 4) == 0 && std.bytes.load_u32_be(m, at + 8) == 0xffff
+    if inside { std.bytes.load_u32_be(m, at + 12) } else { 0 }
+}
+
+/// Reads one entry of a connection.
+fn read_connection(m: [u8]) -> Option<Connection> {
+    if m.len < 40 { return .None }
+    let (own, with) = (read_address(m, 8), read_address(m, 24))
+    let same = own == with && m[8..24] == m[24..40]
+    if same || with >> 24 == 127 { return .None }
+    .Some(Connection { port: std.bytes.load_u16_be(m, 4), with })
+}
+
+/// Reads one entry, which starts with the kind of address.
+fn read_listener(m: [u8], protocol: u8) -> Option<Listener> {
+    if m.len < 24 { return .None }
+    let port = std.bytes.load_u16_be(m, 4)
+    // Programs that only ask others something get higher ones, and mostly say nothing about them.
+    if port == 0 || protocol == UDP && port >= 32768 { return .None }
+    let words: [u32; 4] = [std.bytes.load_u32_be(m, 8), std.bytes.load_u32_be(m, 12), std.bytes.load_u32_be(m, 16), std.bytes.load_u32_be(m, 20)]
+    let ip = if m[0] == AF_INET { words[0] } else {
+        // Those for all of IPv6 are for IPv4 too, and others can have an IPv4 address in them.
+        if words[0] != 0 || words[1] != 0 || words[2] != 0 && words[2] != 0xffff || words[2] == 0 && words[3] != 0 { return .None }
+        words[3]
+    }
+    let local = ip >> 24 == 127
+    .Some(Listener { protocol, port, local, at: if local { 0 } else { ip } })
+}
+
+/// Several programs can share a port. The one that more can reach counts.
+priv fn add_listener(mut all: Vec<Listener>, l: Listener) {
+    for n in 0..all.len() {
+        if all[n].protocol != l.protocol || all[n].port != l.port { continue }
+        if all[n].local || !l.local && l.at == 0 { all[n] = l }
+        return
+    }
+    all.push(l)
+}

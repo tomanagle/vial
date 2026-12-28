@@ -1,0 +1,273 @@
+namespace linux
+
+/// Linux calls that `std` doesn't cover. Link only into programs that run in the VM.
+///
+/// Texts passed as bytes must end with a zero byte, which `text` adds.
+pub shareable extern service Sys {
+    fn getpid() -> i32 = "getpid"
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "mount"
+    fn umount(target: std.ffi.CStr) -> i32 fails { std.os.Errno } = "umount"
+    fn reboot(command: i32) -> i32 fails { std.os.Errno } = "reboot"
+    fn sync() = "sync"
+
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, @ptr address: [u8], size: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, waiting: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn connect(fd: i32, @ptr address: [u8], size: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn accept(fd: i32, address: Option<std.ffi.Ptr<u8>>, size: Option<std.ffi.Ptr<u8>>, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn receive(fd: i32, mut to: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn receive_from(fd: i32, mut to: [u8], flags: i32, @ptr mut address: [u8], mut size: u32) -> i64 fails { std.os.Errno } = "recvfrom"
+    fn send_to(fd: i32, from: [u8], flags: i32, @ptr address: [u8], size: u32) -> i64 fails { std.os.Errno } = "sendto"
+    fn own_address(fd: i32, @ptr mut address: [u8], mut size: u32) -> i32 fails { std.os.Errno } = "getsockname"
+    fn other_address(fd: i32, @ptr mut address: [u8], mut size: u32) -> i32 fails { std.os.Errno } = "getpeername"
+    fn option(fd: i32, level: i32, name: i32, mut value: i32, mut size: u32) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn set_option(fd: i32, level: i32, name: i32, mut value: i32, size: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn set_bytes_option(fd: i32, level: i32, name: i32, @ptr value: [u8], size: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn set_long_option(fd: i32, level: i32, name: i32, mut value: u64, size: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown"
+    fn close(fd: i32) -> i32 = "close"
+
+    fn socket_pair(family: i32, kind: i32, protocol: i32, mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "socketpair"
+    fn pipe(mut ends: std.sys.PipePair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn read(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn read_at(fd: i32, mut to: [u8], at: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn ioctl(fd: i32, request: i32, @ptr data: [u8]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_answer(fd: i32, request: i32, @ptr mut data: [u8]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_value(fd: i32, request: i32, value: u64) -> i32 fails { std.os.Errno } = "ioctl"
+    fn file_control(fd: i32, command: i32, value: u64) -> i32 fails { std.os.Errno } = "fcntl"
+    fn move_fd(from: i32, to: i32, flags: i32) -> i32 fails { std.os.Errno } = "dup3"
+    fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access"
+    fn mkdir(at: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
+    fn rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
+    fn mknod(at: i32, @ptr path: [u8], mode: u32, device: u64) -> i32 fails { std.os.Errno } = "mknodat"
+    fn chown(at: i32, @ptr path: [u8], user: u32, group: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat"
+    fn chown_open(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn chmod_open(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn chmod(at: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat"
+    /// Seconds and nanoseconds of the last use, and then of the last change.
+    fn set_times(at: i32, @ptr path: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn set_attribute(fd: i32, @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fsetxattr"
+    fn list_attributes(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "flistxattr"
+    fn attribute(fd: i32, @ptr name: [u8], mut to: [u8]) -> i64 fails { std.os.Errno } = "fgetxattr"
+    fn send_file(to: i32, from: i32, position: u64, size: u64) -> i64 fails { std.os.Errno } = "sendfile"
+    /// Moves data to or from a pipe. The positions are 0 for files that have none.
+    fn splice(from: i32, from_position: u64, to: i32, to_position: u64, size: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice"
+    fn entries(call: i64, fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "syscall"
+    fn unlink(at: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
+    fn link(from: i32, @ptr path: [u8], to: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    fn rename(from: i32, @ptr path: [u8], to: i32, @ptr name: [u8]) -> i32 fails { std.os.Errno } = "renameat"
+    fn stat(at: i32, @ptr path: [u8], @ptr mut to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fstatat"
+    fn statfs(@ptr path: [u8], @ptr mut to: [u8]) -> i32 fails { std.os.Errno } = "statfs"
+    fn adjust_clock(@ptr mut how: [u8]) -> i32 fails { std.os.Errno } = "adjtimex"
+    fn swap_on(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "swapon"
+    fn allocate(fd: i32, mode: i32, from: i64, size: i64) -> i32 fails { std.os.Errno } = "fallocate"
+    fn sync_disk(fd: i32) -> i32 fails { std.os.Errno } = "syncfs"
+    fn sync_part(fd: i32, from: i64, size: i64, how: u32) -> i32 fails { std.os.Errno } = "sync_file_range"
+    fn symlink(@ptr to: [u8], at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlinkat"
+    fn readlink(at: i32, @ptr path: [u8], mut to: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
+    fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn umount_with(@ptr target: [u8], flags: i32) -> i32 fails { std.os.Errno } = "umount2"
+    fn detach(target: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
+
+    fn wait(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn kill_all(everyone: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn exit(status: i32) = "_exit"
+    /// The addresses of the path and of two lists of texts, each ending with a 0.
+    fn execve(path: u64, arguments: u64, environment: u64) -> i32 fails { std.os.Errno } = "execve"
+    /// Containers may only use this one, because their filter can't see what `clone3` asks for.
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn set_process_group(pid: i32, group: i32) -> i32 fails { std.os.Errno } = "setpgid"
+    fn signal(signal: i32, handler: u64) -> u64 = "signal"
+    fn signal_mask(how: i32, @ptr set: [u64], old: u64) -> i32 fails { std.os.Errno } = "sigprocmask"
+    fn next_signal(@ptr set: [u64], info: u64) -> i32 fails { std.os.Errno } = "sigwaitinfo"
+    /// A file to read signals from.
+    fn signal_file(fd: i32, @ptr set: [u64], flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+
+    // These return an `errno` instead of setting it.
+    fn spawn(mut pid: i32, path: u64, actions: u64, attributes: u64, arguments: u64, environment: u64) -> i32 = "posix_spawn"
+    fn actions_init(actions: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn actions_copy(actions: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn actions_destroy(actions: u64) -> i32 = "posix_spawn_file_actions_destroy"
+    fn attributes_init(attributes: u64) -> i32 = "posix_spawnattr_init"
+    fn attributes_flags(attributes: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn attributes_mask(attributes: u64, @ptr set: [u64]) -> i32 = "posix_spawnattr_setsigmask"
+
+    fn join_namespaces(fd: i32, kinds: i32) -> i32 fails { std.os.Errno } = "setns"
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+    fn set_host_name(name: [u8]) -> i32 fails { std.os.Errno } = "sethostname"
+    fn set_domain_name(name: [u8]) -> i32 fails { std.os.Errno } = "setdomainname"
+    fn set_limit(resource: i32, @ptr soft_and_hard: [u64]) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn set_groups(count: u64, @ptr groups: [u32]) -> i32 fails { std.os.Errno } = "setgroups"
+    fn set_group(real: u32, effective: u32, saved: u32) -> i32 fails { std.os.Errno } = "setresgid"
+    fn set_user(real: u32, effective: u32, saved: u32) -> i32 fails { std.os.Errno } = "setresuid"
+    fn control(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    /// Has it fill `to`.
+    fn control_into(option: i32, a: u64, @ptr mut to: [u8], size: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn open_by_handle(disk: i32, @ptr handle: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open_by_handle_at"
+    fn set_priority(kind: i32, who: u32, value: i32) -> i32 fails { std.os.Errno } = "setpriority"
+    fn get_cpus(process: i32, size: u64, @ptr mut to: [u64]) -> i32 fails { std.os.Errno } = "sched_getaffinity"
+    fn set_cpus(process: i32, size: u64, @ptr cpus: [u64]) -> i32 fails { std.os.Errno } = "sched_setaffinity"
+
+    // The C library has no functions for these. The first argument is the call's number.
+    fn clone3(call: i64, @ptr arguments: [u64], size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn pivot_root(call: i64, new: std.ffi.CStr, old: std.ffi.CStr) -> i64 fails { std.os.Errno } = "syscall"
+    fn openat2(call: i64, at: i32, @ptr path: [u8], @ptr how: [u64], size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn open_tree(call: i64, at: i32, @ptr path: [u8], flags: u32) -> i64 fails { std.os.Errno } = "syscall"
+    fn move_mount(call: i64, from: i32, path: std.ffi.CStr, to: i32, target: std.ffi.CStr, flags: u32) -> i64 fails { std.os.Errno } = "syscall"
+    fn mount_setattr(call: i64, at: i32, path: std.ffi.CStr, flags: u32, @ptr attributes: [u64], size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsopen(call: i64, @ptr kind: [u8], flags: u32) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsconfig_text(call: i64, fd: i32, command: u32, @ptr key: [u8], @ptr value: [u8], extra: i32) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsconfig_flag(call: i64, fd: i32, command: u32, @ptr key: [u8], value: u64, extra: i32) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsconfig_create(call: i64, fd: i32, command: u32, key: u64, value: u64, extra: i32) -> i64 fails { std.os.Errno } = "syscall"
+    fn fsmount(call: i64, fd: i32, flags: u32, attributes: u32) -> i64 fails { std.os.Errno } = "syscall"
+    fn open_process(call: i64, pid: i32, flags: u32) -> i64 fails { std.os.Errno } = "syscall"
+    fn take_file(call: i64, process: i32, fd: i32, flags: u32) -> i64 fails { std.os.Errno } = "syscall"
+    fn close_range(call: i64, first: u32, last: u32, flags: u32) -> i64 fails { std.os.Errno } = "syscall"
+    fn capset(call: i64, @ptr header: [u32], @ptr sets: [u32]) -> i64 fails { std.os.Errno } = "syscall"
+    fn keyctl(call: i64, operation: i32, argument: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn seccomp(call: i64, operation: u32, flags: u32, @ptr program: [u64]) -> i64 fails { std.os.Errno } = "syscall"
+    fn bpf(call: i64, command: i32, @ptr attributes: [u8], size: u32) -> i64 fails { std.os.Errno } = "syscall"
+
+    fn mmap(at: u64, size: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn munmap(at: u64, size: u64) -> i32 = "munmap"
+    fn copy_in(to: u64, @ptr from: [u8], size: u64) -> u64 = "memcpy"
+}
+
+/// `RB_POWER_OFF`
+pub const POWER_OFF: i32 = 0x4321fedc
+
+pub const MS_NOSUID: u64 = 2
+pub const MS_NODEV: u64 = 4
+pub const MS_NOEXEC: u64 = 8
+pub const MS_NOATIME: u64 = 1024
+
+pub const EAGAIN: i32 = 11
+/// There was more to say than there was room for.
+pub const ENOBUFS: i32 = 105
+pub const MSG_NOSIGNAL: i32 = 0x4000
+/// Leaves what it reads where it is.
+pub const MSG_PEEK: i32 = 2
+/// Fails with `EAGAIN` when there's nothing yet, although other calls would wait.
+pub const MSG_DONTWAIT: i32 = 0x40
+pub const SHUT_WR: i32 = 1
+
+/// `SOCK_NONBLOCK | SOCK_CLOEXEC`
+const SOCK_QUIET: i32 = 0x80800
+/// `O_NONBLOCK | O_CLOEXEC`
+pub const PIPE_QUIET: i32 = 0x80800
+const SOCK_STREAM: i32 = 1
+const AF_UNIX: i32 = 1
+const AF_VSOCK: i32 = 40
+const VMADDR_CID_ANY: u32 = 0xffffffff
+/// Connections that may wait to be accepted.
+const BACKLOG: i32 = 1024
+
+/// Listens for connections from the host on a vsock port, without blocking.
+pub fn listen_vsock(port: u32) -> i32 needs { Sys } fails { std.os.Errno } { listen_for(port, SOCK_STREAM)? }
+
+/// The same, for connections that keep messages apart.
+pub fn listen_messages(port: u32) -> i32 needs { Sys } fails { std.os.Errno } { listen_for(port, SOCK_SEQPACKET)? }
+
+priv fn listen_for(port: u32, kind: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.socket(AF_VSOCK, kind | SOCK_QUIET, 0)?
+    let got = try {
+        let address = vsock_address(VMADDR_CID_ANY, port)
+        let _ = Sys.bind(fd, address.view_of(), address.len().to_u32())?
+        let _ = Sys.listen(fd, BACKLOG)?
+    }
+    if got is .Err(e) {
+        let _ = Sys.close(fd)
+        fail e
+    }
+    fd
+}
+
+/// Listens for connections from programs in the VM. Whatever was at `path` before goes away.
+pub fn listen_at(path: str) -> i32 needs { Sys } fails { std.os.Errno } {
+    let _ = (try remove_file(HERE, path)).ok()
+    let fd = Sys.socket(AF_UNIX, SOCK_STREAM | SOCK_QUIET, 0)?
+    let got = try {
+        let address = unix_address(path)?
+        let _ = Sys.bind(fd, address.view_of(), address.len().to_u32())?
+        let _ = Sys.chmod(HERE, text(path)?.view_of(), 0o660, 0)?
+        let _ = Sys.listen(fd, BACKLOG)?
+    }
+    if got is .Err(e) {
+        let _ = Sys.close(fd)
+        fail e
+    }
+    fd
+}
+
+priv fn unix_address(path: str) -> std.bytes.Bytes fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(AF_UNIX.to_u16())
+    out.push_bytes(text(path)?.view_of())
+    out
+}
+
+/// Connects to a program in the VM that listens at `path`.
+pub fn call_program(path: str) -> i32 needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.socket(AF_UNIX, SOCK_STREAM | O_CLOEXEC.to_i32(), 0)?
+    let got = try {
+        let address = unix_address(path)?
+        let _ = Sys.connect(fd, address.view_of(), address.len().to_u32())?
+    }
+    if got is .Err(e) {
+        let _ = Sys.close(fd)
+        fail e
+    }
+    fd
+}
+
+/// Takes a waiting connection, which doesn't block either. `.None` when there are no more.
+pub fn accept_next(listener: i32) -> Option<i32> needs { Sys } {
+    (try Sys.accept(listener, .None, .None, SOCK_QUIET)).ok()
+}
+
+/// Connects to a vsock port of the Mac, and waits until it answers.
+pub fn call_host(port: u32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.socket(AF_VSOCK, SOCK_STREAM | O_CLOEXEC.to_i32(), 0)?
+    let address = vsock_address(HOST, port)
+    let got = try {
+        be_patient(fd)?
+        let _ = Sys.connect(fd, address.view_of(), address.len().to_u32())?
+    }
+    if got is .Err(e) {
+        let _ = Sys.close(fd)
+        fail e
+    }
+    fd
+}
+
+/// Linux gives up on a vsock connection after 2 seconds. When a lot runs on the Mac, viald may need longer than that to
+/// answer, and it always answers in the end.
+fn be_patient(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let connect_timeout: i32 = 6
+    // Seconds and microseconds.
+    let time = std.bytes.Bytes.new()
+    time.push_u64_le(CALL_SECONDS)
+    time.push_u64_le(0)
+    let _ = Sys.set_bytes_option(fd, AF_VSOCK, connect_timeout, time.view_of(), 16)?
+}
+
+const CALL_SECONDS: u64 = 3600
+
+/// `VMADDR_CID_HOST`
+const HOST: u32 = 2
+
+/// A `sockaddr_vm`: family, padding, port, address, flags and more padding.
+fn vsock_address(machine: u32, port: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(AF_VSOCK.cast_unsigned())
+    out.push_u32_le(port)
+    out.push_u32_le(machine)
+    out.push_u32_le(0)
+    out
+}

@@ -1,0 +1,426 @@
+namespace linux
+
+// What a new process gets its own of.
+pub const NEW_MOUNTS: u64 = 0x20000
+pub const NEW_CGROUPS: u64 = 0x2000000
+pub const NEW_NAMES: u64 = 0x4000000
+pub const NEW_IPC: u64 = 0x8000000
+pub const NEW_PIDS: u64 = 0x20000000
+pub const NEW_NETWORK: u64 = 0x40000000
+
+/// Copies this process, like `fork`, with its own of whatever `new` lists. The copy starts out in the
+/// control group behind `cgroup`; moving it there later would make every process in the VM wait.
+/// Returns 0 in the copy and its number in the original.
+///
+/// With `beside`, the copy isn't this process's child but its parent's, which can then wait for it
+/// after this one has gone. The process may only have one thread.
+pub fn split(new: u64, cgroup: i32, beside: bool) -> i32 needs { Sys } fails { std.os.Errno } {
+    let into_cgroup: u64 = 0x200000000
+    let same_parent: u64 = 0x8000
+    let (how, signal) = if beside { (into_cgroup | same_parent, 0u64) } else { (into_cgroup, SIGCHLD.to_u64()) }
+    // flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup
+    let arguments: [u64; 11] = [new | how, 0, 0, 0, signal, 0, 0, 0, 0, 0, cgroup.to_u64()]
+    Sys.clone3(435, arguments, 88)?.to_i32()
+}
+
+pub const SIGINT: i32 = 2
+pub const SIGKILL: i32 = 9
+pub const SIGUSR2: i32 = 12
+pub const SIGPIPE: i32 = 13
+pub const SIGTERM: i32 = 15
+pub const SIGCHLD: i32 = 17
+
+/// Every signal, for calls that take a set.
+pub const ALL_SIGNALS: [u64; 16] = [
+    0xffffffffffffffff, 0xffffffffffffffff, 0, 0, 0, 0, 0, 0
+    0, 0, 0, 0, 0, 0, 0, 0
+]
+pub const NO_SIGNALS: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+/// `SIG_SETMASK`
+pub const REPLACE_MASK: i32 = 2
+
+pub const O_RDONLY: u64 = 0
+pub const O_WRONLY: u64 = 1
+pub const O_PATH: u64 = 0x200000
+pub const O_DIRECTORY: u64 = 0x4000
+pub const O_CLOEXEC: u64 = 0x80000
+/// `AT_FDCWD`: relative to the working directory.
+pub const HERE: i32 = -100
+
+/// Opens `path` as if `root` were the root directory. Links in the path can't lead outside it, and
+/// neither can the ones in `/proc` that stand for open files.
+pub fn open_in(root: i32, path: str, flags: u64) -> i32 needs { Sys } fails { std.os.Errno } {
+    let no_magic_links: u64 = 0x02
+    let how: [u64; 3] = [flags | O_CLOEXEC, 0, IN_ROOT | no_magic_links]
+    Sys.openat2(437, root, text(path)?.view_of(), how, 24)?.to_i32()
+}
+
+/// The same, but a link anywhere in the path is an error.
+pub fn open_exact(root: i32, path: str, flags: u64) -> i32 needs { Sys } fails { std.os.Errno } {
+    let no_links: u64 = 0x04
+    let how: [u64; 3] = [flags | O_CLOEXEC, 0, IN_ROOT | no_links]
+    Sys.openat2(437, root, text(path)?.view_of(), how, 24)?.to_i32()
+}
+
+const IN_ROOT: u64 = 0x10
+
+pub fn open(path: str, flags: u64) -> i32 needs { Sys } fails { std.os.Errno } {
+    let how: [u64; 3] = [flags | O_CLOEXEC, 0, 0]
+    Sys.openat2(437, HERE, text(path)?.view_of(), how, 24)?.to_i32()
+}
+
+// Mount attributes.
+pub const READ_ONLY: u64 = 0x01
+pub const NO_SUID: u64 = 0x02
+pub const NO_DEVICES: u64 = 0x04
+pub const NO_PROGRAMS: u64 = 0x08
+pub const NO_ACCESS_TIME: u64 = 0x10
+pub const STRICT_ACCESS_TIME: u64 = 0x20
+pub const NO_DIRECTORY_ACCESS_TIME: u64 = 0x80
+pub const NO_LINKS: u64 = 0x200000
+/// To clear before setting one of the first two access time attributes.
+pub const ACCESS_TIME: u64 = 0x70
+
+const EMPTY_PATH: u32 = 0x1000
+const RECURSIVE: u32 = 0x8000
+const CLOSE_ON_EXEC: u32 = 0x80000
+
+/// Makes a file system that isn't attached anywhere yet. An option without a value is a switch.
+pub fn new_filesystem(kind: str, options: [(str, Option<str>)], attributes: u64) -> i32
+    needs { Sys }
+    fails { std.os.Errno }
+{
+    let fd = Sys.fsopen(430, text(kind)?.view_of(), 1)?.to_i32()
+    let got = try {
+        for (key, value) in options {
+            let _ = match value {
+                .Some(v) => Sys.fsconfig_text(431, fd, 1, text(key)?.view_of(), text(v)?.view_of(), 0)?
+                .None => Sys.fsconfig_flag(431, fd, 0, text(key)?.view_of(), 0, 0)?
+            }
+        }
+        let _ = Sys.fsconfig_create(431, fd, 6, 0, 0, 0)?
+        Sys.fsmount(432, fd, 1, attributes.to_u32())?.to_i32()
+    }
+    let _ = Sys.close(fd)
+    match got {
+        .Ok(mount) => mount
+        .Err(e) => fail e
+    }
+}
+
+/// Copies what's mounted at `path`, which with `deep` includes the mounts inside. An empty path means
+/// `at` itself.
+pub fn copy_mount(at: i32, path: str, deep: bool) -> i32 needs { Sys } fails { std.os.Errno } {
+    Sys.open_tree(428, at, text(path)?.view_of(), 1 | CLOSE_ON_EXEC | EMPTY_PATH | if deep { RECURSIVE } else { 0 })?.to_i32()
+}
+
+pub fn change_mount(mount: i32, set: u64, clear: u64, deep: bool) needs { Sys } fails { std.os.Errno } {
+    let attributes: [u64; 4] = [set, clear, 0, 0]
+    let _ = Sys.mount_setattr(442, mount, c"", EMPTY_PATH | if deep { RECURSIVE } else { 0 }, attributes, 32)?
+}
+
+pub fn attach(mount: i32, at: i32) needs { Sys } fails { std.os.Errno } {
+    let both_by_fd: u32 = 0x04 | 0x40
+    let _ = Sys.move_mount(429, mount, c"", at, c"", both_by_fd)?
+}
+
+/// Takes away what's mounted at `path`, once nobody uses it any more.
+pub fn unmount(path: str) needs { Sys } fails { std.os.Errno } {
+    let when_unused: i32 = 2
+    let _ = Sys.umount_with(text(path)?.view_of(), when_unused)?
+}
+
+/// Makes `path` the root directory, with nothing else in sight.
+pub fn enter_root(path: str) needs { Sys } fails { std.os.Errno } {
+    enter_directory(path)?
+    // The old root ends up mounted on top of the new one.
+    let _ = Sys.pivot_root(41, c".", c".")?
+    let lazily: i32 = 2
+    let _ = Sys.detach(c".", lazily)?
+    enter_directory("/")?
+}
+
+/// Stops mounts made from now on from showing up in the namespace this process came from.
+pub fn separate_mounts() needs { Sys } fails { std.os.Errno } {
+    let deep: u64 = 0x4000
+    let private_mounts: u64 = 0x40000
+    let _ = Sys.mount(c"", c"/", c"", deep | private_mounts, .None)?
+}
+
+/// Relative paths start at `path` from now on.
+pub fn enter_directory(path: str) needs { Sys } fails { std.os.Errno } { let _ = Sys.chdir(text(path)?.view_of())? }
+
+pub fn create_directory(at: i32, name: str) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.mkdir(at, text(name)?.view_of(), 0o755)?
+}
+
+/// `kind` is the type and permissions: a `S_IF…` constant and the usual nine bits.
+pub fn create_node(at: i32, name: str, kind: u32, major: u32, minor: u32) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.mknod(at, text(name)?.view_of(), kind, device_number(major, minor))?
+}
+
+pub fn device_number(major: u32, minor: u32) -> u64 {
+    (minor.to_u64() & 0xff) | (major.to_u64() & 0xfff) << 8 | (minor.to_u64() & ~0xff) << 12 | (major.to_u64() & ~0xfff) << 32
+}
+
+/// The major and minor number in what `device_number` makes.
+pub fn device_parts(device: u64) -> (u32, u32) {
+    let major = (device >> 8 & 0xfff) | (device >> 32 & ~0xfff)
+    let minor = (device & 0xff) | (device >> 12 & ~0xff)
+    ((major & 0xffffffff).to_u32(), (minor & 0xffffffff).to_u32())
+}
+
+pub const S_IFIFO: u32 = 0x1000
+pub const S_IFCHR: u32 = 0x2000
+pub const S_IFLNK: u32 = 0xa000
+pub const S_IFBLK: u32 = 0x6000
+pub const S_IFREG: u32 = 0x8000
+
+pub fn create_link(at: i32, name: str, to: str) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.symlink(text(to)?.view_of(), at, text(name)?.view_of())?
+}
+
+/// Where a link leads. Fails with `EINVAL` for anything else.
+pub fn read_link(at: i32, name: str) -> str needs { Sys } fails { std.os.Errno } {
+    let to: [u8; 4096] = [0; 4096]
+    let size = Sys.readlink(at, text(name)?.view_of(), mut to)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(to[0..size.to_u64()])
+    out.to_str() ?? fail std.os.Errno { code: EINVAL }
+}
+
+/// Changes who owns `name`, but not what it links to.
+pub fn give(at: i32, name: str, user: u32, group: u32) needs { Sys } fails { std.os.Errno } {
+    let no_follow: i32 = 0x100
+    let _ = Sys.chown(at, text(name)?.view_of(), user, group, no_follow)?
+}
+
+pub fn remove_directory(path: str) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.rmdir(text(path)?.view_of())?
+}
+
+/// Writes all of `value` at once, which the files in `/proc` and `/sys` require.
+pub fn write_setting(at: i32, path: str, value: str) needs { Sys } fails { std.os.Errno } {
+    let fd = open_in(at, path, O_WRONLY)?
+    let got = try Sys.write(fd, value)
+    let _ = Sys.close(fd)
+    if got is .Err(e) { fail e }
+}
+
+/// Whether this program's own file is on a read-only file system.
+pub fn is_protected() -> bool needs { Sys } {
+    let to_write: i32 = 2
+    let path = text("/proc/self/exe") ?? return false
+    let got = try Sys.access(path.view_of(), to_write)
+    got is .Err(e) && e.code == EROFS
+}
+
+const EROFS: i32 = 30
+
+/// Reads a small file, such as those in `/proc` and `/sys`.
+pub fn read_setting(at: i32, path: str) -> str needs { Sys } fails { std.os.Errno } {
+    let fd = open_in(at, path, O_RDONLY)?
+    let got = try read_all(fd)
+    let _ = Sys.close(fd)
+    match got {
+        .Ok(bytes) => bytes.to_str() ?? ""
+        .Err(e) => fail e
+    }
+}
+
+/// Reads until the other side is done.
+pub fn read_all(fd: i32) -> std.bytes.Bytes needs { Sys } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    let part: [u8; 4096] = [0; 4096]
+    loop {
+        let got = try Sys.read(fd, mut part)
+        match got {
+            .Ok(n) => {
+                if n == 0 { return out }
+                out.push_bytes(part[0..n.to_u64()])
+            }
+            .Err(e) => if e.code != EINTR { fail e }
+        }
+    }
+}
+
+/// A pipe's reading and writing ends, which close by themselves when this process runs a program.
+pub fn pipe() -> (i32, i32) needs { Sys } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Sys.pipe(mut ends, O_CLOEXEC.to_i32())?
+    (ends.read, ends.write)
+}
+
+/// Turns on the network interface that programs use to reach their own container.
+pub fn start_loopback() needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.socket(2, 2 | CLOSE_ON_EXEC.to_i32(), 0)?
+    // An `ifreq`: the name, then the flags for up and running.
+    let request = std.bytes.Bytes.new()
+    request.push_str("lo")
+    while request.len() < 16 { request.push_byte(0) }
+    request.push_u16_le(0x41)
+    while request.len() < 40 { request.push_byte(0) }
+    let got = try Sys.ioctl(fd, 0x8914, request.view_of())
+    let _ = Sys.close(fd)
+    if got is .Err(e) { fail e }
+}
+
+/// Has a file close by itself when this process runs a program.
+pub fn close_later(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let set_flags: i32 = 2
+    let _ = Sys.file_control(fd, set_flags, 1)?
+}
+
+/// Closes every file from `first` up.
+pub fn close_from(first: u32) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.close_range(436, first, 0xffffffff, 0)?
+}
+
+/// Gives this process a keyring that it doesn't share with its parent.
+pub fn new_keyring() needs { Sys } fails { std.os.Errno } { let _ = Sys.keyctl(219, 1, 0)? }
+
+const PR_SET_DUMPABLE: i32 = 4
+const PR_SET_KEEPCAPS: i32 = 8
+const PR_CAPBSET_DROP: i32 = 24
+const PR_SET_NO_NEW_PRIVS: i32 = 38
+const PR_CAP_AMBIENT: i32 = 47
+
+/// Hides this process's memory and files from others until it runs its next program.
+pub fn hide_process() needs { Sys } fails { std.os.Errno } { let _ = Sys.control(PR_SET_DUMPABLE, 0, 0, 0, 0)? }
+
+/// From here on, no program can gain rights that this process doesn't have.
+pub fn forbid_new_rights() needs { Sys } fails { std.os.Errno } { let _ = Sys.control(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)? }
+
+/// Lets a process that stops being root keep its capabilities until it runs its next program.
+pub fn keep_capabilities() needs { Sys } fails { std.os.Errno } { let _ = Sys.control(PR_SET_KEEPCAPS, 1, 0, 0, 0)? }
+
+/// Gives up every capability that isn't in `kept`, for this process and all it starts.
+pub fn drop_capabilities(kept: u64) needs { Sys } fails { std.os.Errno } {
+    // Linux says which one doesn't exist. A newer kernel may know more than we do.
+    for n in 0..64 {
+        if kept >> n & 1 == 1 { continue }
+        let got = try Sys.control(PR_CAPBSET_DROP, n, 0, 0, 0)
+        if got is .Err(e) {
+            if e.code == EINVAL && n > 0 { break }
+            fail e
+        }
+    }
+}
+
+pub fn set_capabilities(effective: u64, permitted: u64, inheritable: u64) needs { Sys } fails { std.os.Errno } {
+    let header: [u32; 2] = [0x20080522, 0]
+    let low: u64 = 0xffffffff
+    let sets: [u32; 6] = [
+        (effective & low).to_u32(), (permitted & low).to_u32(), (inheritable & low).to_u32()
+        (effective >> 32).to_u32(), (permitted >> 32).to_u32(), (inheritable >> 32).to_u32()
+    ]
+    let _ = Sys.capset(91, header, sets)?
+}
+
+/// Has programs keep these capabilities even when they aren't root.
+pub fn set_ambient_capabilities(which: u64) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.control(PR_CAP_AMBIENT, 4, 0, 0, 0)?
+    for n in 0..64 {
+        if which >> n & 1 == 1 { let _ = Sys.control(PR_CAP_AMBIENT, 2, n, 0, 0)? }
+    }
+}
+
+pub const ENOENT: i32 = 2
+pub const EINTR: i32 = 4
+pub const EIO: i32 = 5
+pub const ENOEXEC: i32 = 8
+pub const EACCES: i32 = 13
+pub const EBUSY: i32 = 16
+pub const EEXIST: i32 = 17
+pub const ENOTDIR: i32 = 20
+pub const EINVAL: i32 = 22
+
+/// Runs a seccomp program on every system call this process and its children make from now on.
+pub fn filter_calls(program: std.bytes.Bytes, flags: u64) needs { Sys } fails { std.os.Errno } {
+    let at = lend(program)?
+    defer take_back(at, program)
+    // A `sock_fprog`: how many instructions, and where they are.
+    let whole: [u64; 2] = [program.len() / 8, at]
+    let _ = Sys.seccomp(277, 1, flags.to_u32(), whole)?
+}
+
+/// Turns this process into the program that `arguments` starts with, which it looks for in the `PATH` of
+/// the environment if it's only a name. Returns the reason if that fails.
+pub fn run_by_name(arguments: [str], environment: [str]) -> std.os.Errno needs { Sys } {
+    let name = arguments[0]
+    let why = std.os.Errno { code: ENOENT }
+    if name.contains("/") {
+        let got = try run_program(name, arguments, environment)
+        return if got is .Err(e) { e } else { why }
+    }
+    for folder in (value_of(environment, "PATH") ?? USUAL_PATH).split(":") {
+        let place = if folder.is_empty() { "." } else { folder }
+        let got = try run_program("$place/$name", arguments, environment)
+        if got is .Err(e) && e.code != ENOENT && e.code != ENOTDIR { why = e }
+    }
+    why
+}
+
+/// The value of an environment variable.
+pub fn value_of(environment: [str], name: str) -> Option<str> {
+    for e in environment {
+        if e.starts_with("$name=") { return .Some(e[name.len() + 1..e.len()].clone()) }
+    }
+    .None
+}
+
+const USUAL_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+/// Runs another program in place of this one, so it only returns if that fails.
+pub fn run_program(path: str, arguments: [str], environment: [str]) needs { Sys } fails { std.os.Errno } {
+    // The two lists of addresses come first, each with a 0 at its end, and then the texts.
+    let block = std.bytes.Bytes.new()
+    let lists = (arguments.len + environment.len + 2) * 8
+    let size = lists + path.len + 1
+    for t in arguments { size += t.len + 1 }
+    for t in environment { size += t.len + 1 }
+    let at = reserve(size)?
+    let next = at + lists
+    let texts = text(path)?
+    for list in [arguments, environment] {
+        for t in list {
+            block.push_u64_le(next + texts.len())
+            texts.push_bytes(text(t)?.view_of())
+        }
+        block.push_u64_le(0)
+    }
+    block.push_bytes(texts.view_of())
+    let _ = Sys.copy_in(at, block.view_of(), size)
+    let got = try Sys.execve(next, at, at + (arguments.len + 1) * 8)
+    let _ = Sys.munmap(at, size)
+    if got is .Err(e) { fail e }
+}
+
+/// A text as C wants it. One with a zero byte inside would be cut short, so it's refused.
+pub fn text(s: str) -> std.bytes.Bytes fails { std.os.Errno } {
+    let bytes: [u8] = s
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len { fail std.os.Errno { code: EINVAL } }
+    let out = std.bytes.Bytes.with_capacity(s.len + 1)
+    out.push_str(s)
+    out.push_byte(0)
+    out
+}
+
+/// Copies bytes to where Linux can find them by address. Blood may move its own.
+fn lend(bytes: std.bytes.Bytes) -> u64 needs { Sys } fails { std.os.Errno } {
+    let at = reserve(bytes.len())?
+    let _ = Sys.copy_in(at, bytes.view_of(), bytes.len())
+    at
+}
+
+priv fn reserve(size: u64) -> u64 needs { Sys } fails { std.os.Errno } {
+    let read_and_write: i32 = 3
+    let private_memory: i32 = 0x22
+    let at = Sys.mmap(0, size, read_and_write, private_memory, -1, 0)
+    if at == 0xffffffffffffffff { fail std.os.Errno { code: ENOMEM } }
+    at
+}
+
+const ENOMEM: i32 = 12
+
+fn take_back(at: u64, bytes: std.bytes.Bytes) needs { Sys } { let _ = Sys.munmap(at, bytes.len()) }

@@ -1,0 +1,82 @@
+namespace probe
+
+/// Everything sent here comes back.
+const ECHO_PORT: u32 = 1024
+/// A connection here ends `serve_echo`.
+const STOP_PORT: u32 = 1025
+const CHUNK: u64 = 262144
+
+/// A connection. What it sent that hasn't gone back yet is at `returned..held` in `buffer`.
+struct Echo {
+    buffer: std.bytes.Bytes
+    held: u64
+    returned: u64
+}
+
+/// What a connection waits for.
+@derive(Copy)
+priv enum Next { Input, Room, Closed }
+
+/// Serves echo connections from the host until something connects to `STOP_PORT`.
+priv fn serve_echo() needs { linux.Sys, std.sys.Poll, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let echo = linux.listen_vsock(ECHO_PORT)?
+    let stop = linux.listen_vsock(STOP_PORT)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = (try std.sys.Poll.close(mut poller)).ok() }
+    std.sys.Poll.register(mut poller, echo, token(echo), .of(.Readable))?
+    std.sys.Poll.register(mut poller, stop, token(stop), .of(.Readable))?
+    std.sys.Stdio.write_out("vial probe: echoing on vsock port $ECHO_PORT\n")?
+
+    let open = std.Map.new<i32, Echo>()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+        for e in events {
+            let fd = e.token.raw.to_i32()
+            if fd == stop { return }
+            if fd == echo {
+                while linux.accept_next(echo) is .Some(new) {
+                    std.sys.Poll.register(mut poller, new, token(new), .of(.Readable))?
+                    let _ = open.put(new, Echo { buffer: std.bytes.Bytes.zeroed(CHUNK), held: 0, returned: 0 })
+                }
+                continue
+            }
+            let at = open.index_of_opt(fd) ?? continue
+            let all = open.values_view_mut()
+            let next = advance(fd, mut all[at])
+            match next {
+                .Input => std.sys.Poll.modify(mut poller, fd, token(fd), .of(.Readable))?
+                .Room => std.sys.Poll.modify(mut poller, fd, token(fd), .of(.Writable))?
+                .Closed => {
+                    std.sys.Poll.deregister(mut poller, fd)?
+                    let _ = linux.Sys.close(fd)
+                    open.remove(fd)
+                }
+            }
+        }
+    }
+}
+
+priv fn token(fd: i32) -> std.sys.Token { std.sys.Token { raw: fd.to_u64() } }
+
+/// Sends back what the connection sent, until it has to wait.
+priv fn advance(fd: i32, mut e: Echo) -> Next needs { linux.Sys } {
+    loop {
+        while e.returned < e.held {
+            let sent = try linux.Sys.send(fd, e.buffer.view_of()[e.returned..e.held], linux.MSG_NOSIGNAL)
+            match sent {
+                .Ok(n) => e.returned += n.to_u64()
+                .Err(why) => return if why.code == linux.EAGAIN { .Room } else { .Closed }
+            }
+        }
+        e.returned = 0
+        e.held = 0
+        let got = try linux.Sys.receive(fd, mut e.buffer.slice_mut(0, CHUNK), 0)
+        match got {
+            .Ok(0) => return .Closed
+            .Ok(n) => e.held = n.to_u64()
+            .Err(why) => return if why.code == linux.EAGAIN { .Input } else { .Closed }
+        }
+    }
+}

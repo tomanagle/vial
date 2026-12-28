@@ -1,0 +1,238 @@
+namespace linux
+
+// Files and folders by their name in an open folder. Names are bytes, because Linux allows any.
+
+pub const O_RDWR: u64 = 2
+pub const O_CREAT: u64 = 0x40
+pub const O_EXCL: u64 = 0x80
+pub const O_TRUNC: u64 = 0x200
+pub const O_APPEND: u64 = 0x400
+pub const O_NONBLOCK: u64 = 0x800
+
+/// Bytes as C wants a text. One with a zero byte inside would be cut short, so it's refused.
+pub fn ended(bytes: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len { fail std.os.Errno { code: EINVAL } }
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 1)
+    out.push_bytes(bytes)
+    out.push_byte(0)
+    out
+}
+
+fn to_bytes(from: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(from.len)
+    out.push_bytes(from)
+    out
+}
+
+/// Opens a path below `root`, which it can't leave: a link to `/etc` means the one in `root`.
+pub fn open_below(root: i32, path: [u8], flags: u64) -> i32 needs { Sys } fails { std.os.Errno } {
+    let no_magic_links: u64 = 0x02
+    let how: [u64; 3] = [flags | O_CLOEXEC, 0, IN_ROOT | no_magic_links]
+    Sys.openat2(437, root, ended(path)?.view_of(), how, 24)?.to_i32()
+}
+
+pub fn change_mode(path: str, mode: u32) needs { Sys } fails { std.os.Errno } { let _ = Sys.chmod(HERE, text(path)?.view_of(), mode, 0)? }
+
+/// Makes a file that wasn't there, and opens it for writing.
+pub fn create_file(at: i32, name: [u8], mode: u32) -> i32 needs { Sys } fails { std.os.Errno } {
+    let how: [u64; 3] = [O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode.to_u64(), 0]
+    Sys.openat2(437, at, ended(name)?.view_of(), how, 24)?.to_i32()
+}
+
+/// Opens a file to add to, and makes it if it's missing.
+pub fn append_to(path: str) -> i32 needs { Sys } fails { std.os.Errno } {
+    let how: [u64; 3] = [O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o600, 0]
+    Sys.openat2(437, HERE, text(path)?.view_of(), how, 24)?.to_i32()
+}
+
+/// Writes a whole file, in place of what was there. The mode is for a new one.
+pub fn write_file(path: str, bytes: [u8], mode: u32) needs { Sys } fails { std.os.Errno } {
+    let how: [u64; 3] = [O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode.to_u64(), 0]
+    let fd = Sys.openat2(437, HERE, text(path)?.view_of(), how, 24)?.to_i32()
+    let got = try write_all(fd, bytes)
+    let _ = Sys.close(fd)
+    if got is .Err(e) { fail e }
+}
+
+/// Writes all of it, however many calls that takes.
+pub fn write_all(fd: i32, bytes: [u8]) needs { Sys } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let got = try Sys.write(fd, bytes[at..])
+        match got {
+            .Ok(n) => at += n.to_u64()
+            .Err(e) => if e.code != EINTR { fail e }
+        }
+    }
+}
+
+/// Has Linux write out what's in a new file, so that it can get the name of another one: after a power cut, whoever finds
+/// the name also finds the content. ext4 alone doesn't see to that, and may leave nothing or zeros.
+///
+/// It doesn't make sure that the file is on the disk. `fsync` would, and takes 1 ms. Here the content is with the disk, and
+/// ext4 has noted where it is, before this returns. The new name can only be noted later, and before ext4 commits its
+/// notes, it has the disk keep all it was given until then.
+pub fn write_out(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let start_and_wait: u32 = 7
+    let _ = Sys.sync_part(fd, 0, 0, start_and_wait)?
+}
+
+/// Sends all of it to a socket. It fails when nobody is there any more, and doesn't end this process.
+pub fn send_all(fd: i32, bytes: [u8]) needs { Sys } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let got = try Sys.send(fd, bytes[at..], MSG_NOSIGNAL)
+        match got {
+            .Ok(n) => at += n.to_u64()
+            .Err(e) => if e.code != EINTR { fail e }
+        }
+    }
+}
+
+/// What a file is, without following a link.
+@derive(Copy)
+pub struct Facts {
+    pub mode: u32
+    pub device: u64
+    pub size: u64
+    pub uid: u32
+    pub gid: u32
+    /// The disk it's on and its number there, which its other names share.
+    pub place: (u64, u64)
+    /// How many names it has.
+    pub names: u32
+    /// When its contents changed last.
+    pub seconds: i64
+    pub nanoseconds: u32
+}
+
+pub const S_IFMT: u32 = 0xf000
+pub const S_IFDIR: u32 = 0x4000
+
+pub fn Facts.is_folder(f: Facts) -> bool { f.mode & S_IFMT == S_IFDIR }
+
+/// With an empty name, `at` itself.
+pub fn look_at(at: i32, name: [u8]) -> Facts needs { Sys } fails { std.os.Errno } {
+    let to: [u8; 128] = [0; 128]
+    let no_follow: i32 = 0x100
+    let _ = Sys.stat(at, ended(name)?.view_of(), mut to, no_follow | if name.len == 0 { EMPTY_PATH.to_i32() } else { 0 })?
+    Facts {
+        mode: std.bytes.load_u32_le(to, 16)
+        device: std.bytes.load_u64_le(to, 32)
+        size: std.bytes.load_u64_le(to, 48)
+        uid: std.bytes.load_u32_le(to, 24)
+        gid: std.bytes.load_u32_le(to, 28)
+        place: (std.bytes.load_u64_le(to, 0), std.bytes.load_u64_le(to, 8))
+        names: std.bytes.load_u32_le(to, 20)
+        seconds: std.bytes.load_u64_le(to, 88).cast_signed()
+        nanoseconds: std.bytes.load_u32_le(to, 96)
+    }
+}
+
+pub fn remove_file(at: i32, name: [u8]) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.unlink(at, ended(name)?.view_of(), 0)?
+}
+
+/// Gives a file another name. With an empty `path`, the file is `from` itself.
+pub fn link_file(from: i32, path: [u8], to: i32, name: [u8]) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.link(from, ended(path)?.view_of(), to, ended(name)?.view_of(), if path.len == 0 { EMPTY_PATH.to_i32() } else { 0 })?
+}
+
+pub fn rename(from: str, to: str) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.rename(HERE, text(from)?.view_of(), HERE, text(to)?.view_of())?
+}
+
+/// Sets when a file was last changed and used. With an empty name, that's `at` itself.
+pub fn set_time(at: i32, name: [u8], seconds: i64, nanoseconds: u32) needs { Sys } fails { std.os.Errno } {
+    let no_follow: i32 = 0x100
+    let times: [i64; 4] = [seconds, nanoseconds.to_i64(), seconds, nanoseconds.to_i64()]
+    let _ = Sys.set_times(at, ended(name)?.view_of(), times, no_follow | if name.len == 0 { EMPTY_PATH.to_i32() } else { 0 })?
+}
+
+pub fn set_attribute(fd: i32, name: str, value: [u8]) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.set_attribute(fd, text(name)?.view_of(), value, 0)?
+}
+
+/// A file's extra attributes, by name.
+pub fn attributes(fd: i32) -> Vec<(str, std.bytes.Bytes)> needs { Sys } fails { std.os.Errno } {
+    let out: Vec<(str, std.bytes.Bytes)> = []
+    // The most that Linux lets a file have.
+    let names = std.bytes.Bytes.zeroed(65536)
+    let size = Sys.list_attributes(fd, mut names.slice_mut(0, 65536))?.to_u64()
+    if size == 0 { return out }
+    let value = std.bytes.Bytes.zeroed(65536)
+    let from: u64 = 0
+    while from < size {
+        let to = std.bytes.find_byte(names.view_of(), from, size, 0)
+        let name = std.text.from_utf8_lossy(names.view_range(from, to))
+        let length = Sys.attribute(fd, text(name)?.view_of(), mut value.slice_mut(0, 65536))?.to_u64()
+        out.push((name, to_bytes(value.view_range(0, length))))
+        from = to + 1
+    }
+    out
+}
+
+/// Where a link leads. Fails with `EINVAL` for anything else.
+pub fn link_target(at: i32, name: [u8]) -> std.bytes.Bytes needs { Sys } fails { std.os.Errno } {
+    let to: [u8; 4096] = [0; 4096]
+    let size = Sys.readlink(at, ended(name)?.view_of(), mut to)?
+    to_bytes(to[0..size.to_u64()])
+}
+
+/// The names in an open folder, in no order.
+pub fn list_folder(fd: i32) -> Vec<std.bytes.Bytes> needs { Sys } fails { std.os.Errno } {
+    let out: Vec<std.bytes.Bytes> = []
+    let part = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let size = Sys.entries(61, fd, mut part.slice_mut(0, 65536))?.to_u64()
+        if size == 0 { return out }
+        read_entries(part.view_range(0, size), mut out)
+    }
+}
+
+/// Whether nothing is in an open folder.
+pub fn is_empty_folder(fd: i32) -> bool needs { Sys } fails { std.os.Errno } {
+    let out: Vec<std.bytes.Bytes> = []
+    // Big enough for the longest name after the two that are always there.
+    let part: [u8; 1024] = [0; 1024]
+    while out.is_empty() {
+        let size = Sys.entries(61, fd, mut part)?.to_u64()
+        if size == 0 { return true }
+        read_entries(part[0..size], mut out)
+    }
+    false
+}
+
+/// Each entry has a number, a position, its own size, a type and a name that ends with a zero.
+priv fn read_entries(b: [u8], mut out: Vec<std.bytes.Bytes>) {
+    let at: u64 = 0
+    while at + 19 <= b.len {
+        let end = std.num.min(at + std.bytes.load_u16_le(b, at + 16).to_u64(), b.len)
+        if end < at + 19 { return }
+        let name = b[at + 19..std.bytes.find_byte(b, at + 19, end, 0)]
+        if name != b"." && name != b".." { out.push(to_bytes(name)) }
+        at = end
+    }
+}
+
+/// Copies what's in one open file to the end of another, without the bytes passing through here.
+pub fn copy_content(from: i32, to: i32) needs { Sys } fails { std.os.Errno } {
+    // The most that Linux does in one go.
+    let most: u64 = 0x7ffff000
+    while Sys.send_file(to, from, 0, most)? > 0 {}
+}
+
+/// The number of the kind of file system that a path is on.
+pub fn disk_kind(path: str) -> u64 needs { Sys } fails { std.os.Errno } {
+    let to: [u8; 128] = [0; 128]
+    let _ = Sys.statfs(text(path)?.view_of(), mut to)?
+    std.bytes.load_u64_le(to, 0)
+}
+
+/// How much a disk holds and how much of that is free, in bytes.
+pub fn disk_space(path: str) -> (u64, u64) needs { Sys } fails { std.os.Errno } {
+    let to: [u8; 128] = [0; 128]
+    let _ = Sys.statfs(text(path)?.view_of(), mut to)?
+    let block = std.bytes.load_u64_le(to, 8)
+    (std.bytes.load_u64_le(to, 16) * block, std.bytes.load_u64_le(to, 32) * block)
+}

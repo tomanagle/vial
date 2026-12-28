@@ -1,0 +1,448 @@
+namespace linux
+
+// Rules for packets, in Linux's nftables. Each rule is a list of steps. A step that doesn't match
+// ends its rule, and the packet goes on to the next one.
+
+/// A list of changes that Linux makes all at once, or not at all.
+pub struct Rules {
+    priv bytes: std.bytes.Bytes
+    priv answers: u64
+    priv table: str
+    priv family: u8
+}
+
+const NFT: u16 = 10 << 8
+const NEW_TABLE: u16 = NFT | 0
+const DELETE_TABLE: u16 = NFT | 2
+const NEW_CHAIN: u16 = NFT | 3
+const NEW_PACKET_RULE: u16 = NFT | 6
+const DELETE_PACKET_RULE: u16 = NFT | 8
+const BATCH_BEGIN: u16 = 16
+const BATCH_END: u16 = 17
+
+/// A new table for IPv4 packets, instead of the one there may be with this name.
+pub fn Rules.new(table: str) -> Rules {
+    let ipv4: u8 = 2
+    new_table(table, ipv4)
+}
+
+/// The same for whatever goes from one link of a bridge to another.
+pub fn Rules.between_links(table: str) -> Rules { new_table(table, BRIDGE) }
+
+/// Changes to the table that `between_links` made. When a list of rules goes, Linux drops all packets that wait
+/// for a program to decide, whichever list sent them there. When only its rules go, they stay.
+pub fn Rules.between_links_again(table: str) -> Rules { begin_rules(table, BRIDGE) }
+
+const BRIDGE: u8 = 7
+
+priv fn begin_rules(table: str, family: u8) -> Rules {
+    let r = Rules { bytes: std.bytes.Bytes.new(), answers: 0, table: table.clone(), family }
+    let begin = Message.quiet(BATCH_BEGIN, 0)
+    begin.push([0, 0, 0, NFT_SUBSYSTEM])
+    r.bytes.push_bytes(begin.finish().view_of())
+    r
+}
+
+priv fn new_table(table: str, family: u8) -> Rules {
+    let r = begin_rules(table, family)
+    // Only a table that exists can be deleted.
+    for (kind, flags) in [(NEW_TABLE, NLM_F_CREATE), (DELETE_TABLE, 0), (NEW_TABLE, NLM_F_CREATE | NLM_F_EXCL)] {
+        let m = r.message(kind, flags)
+        m.add_text(1, table)
+        r.put(m)
+    }
+    r
+}
+
+const NFT_SUBSYSTEM: u8 = 10
+
+priv fn Rules.message(r: Rules, kind: u16, flags: u16) -> Message {
+    let m = Message.new(kind, flags)
+    m.push([r.family, 0, 0, 0])
+    m
+}
+
+priv fn Rules.put(mut r: Rules, move m: Message) {
+    r.bytes.push_bytes(m.finish().view_of())
+    r.answers += 1
+}
+
+/// The points on a packet's way where rules can look at it.
+@derive(Copy, Eq)
+pub enum Hook {
+    Arriving
+    Leaving
+    /// It goes on to somewhere else.
+    Passing
+}
+
+/// A list of rules at one of those points. Those with a lower `priority` come first.
+pub fn Rules.add_chain(mut r: Rules, name: str, hook: Hook, priority: i32) {
+    let m = r.message(NEW_CHAIN, NLM_F_CREATE | NLM_F_EXCL)
+    m.add_text(1, r.table)
+    m.add_text(3, name)
+    m.begin(4)
+    m.add_big(1, match hook {
+        .Arriving => 0
+        .Passing => 2
+        .Leaving => 3
+    })
+    m.add_big(2, priority.cast_unsigned())
+    m.end()
+    m.add_text(7, if hook == .Leaving { "route" } else { "filter" })
+    r.put(m)
+}
+
+/// A step of a rule. Those that look at a packet let it on when it matches.
+@derive(Copy, Eq)
+pub enum Step {
+    /// It came in over a link of this group.
+    FromGroup { group: u32 }
+    NotFromGroup { group: u32 }
+    /// It's leaving over a link of this group.
+    ToGroup { group: u32 }
+    /// What's in it, such as 0x0800 for IPv4.
+    Kind { number: u16 }
+    /// It isn't for everyone on the network, or for several at once.
+    ToOne
+    /// There weren't more than this in the last second, and a few on top.
+    AtMost { per_second: u64 }
+    /// It came in over this link.
+    FromLink { link: i32 }
+    /// It isn't leaving over this link.
+    NotToLink { link: i32 }
+    /// `6` is TCP, `17` UDP and `1` ICMP.
+    Protocol { number: u8 }
+    Marked { mark: u32 }
+    NotMarked { mark: u32 }
+    /// The bits of the address it goes to that are in `mask` are those of `address`.
+    To { address: u32, mask: u32 }
+    /// The byte at `at` of what comes after the address is `value`, in the bits of `mask`.
+    Byte { at: u32, mask: u8, value: u8 }
+    Mark { mark: u32 }
+    /// It's done here, and goes on its way.
+    Accept
+    Drop
+    /// A program decides what happens to it.
+    Ask { queue: u16 }
+    /// A program gets to see it. If there's none, it goes on its way.
+    Show { queue: u16 }
+    /// A program here takes it, although it's for someone else.
+    Take { port: u16 }
+    /// Says that nobody listens there.
+    Refuse
+    /// Says that there's no way there.
+    Unreachable
+}
+
+/// Takes all rules out of a list.
+pub fn Rules.clear(mut r: Rules, chain: str) {
+    let m = r.message(DELETE_PACKET_RULE, 0)
+    m.add_text(1, r.table)
+    m.add_text(2, chain)
+    r.put(m)
+}
+
+pub fn Rules.add(mut r: Rules, chain: str, steps: [Step]) {
+    let m = r.message(NEW_PACKET_RULE, NLM_F_CREATE | NLM_F_APPEND)
+    m.add_text(1, r.table)
+    m.add_text(2, chain)
+    m.begin(4)
+    for s in steps { m.add_step(s) }
+    m.end()
+    r.put(m)
+}
+
+/// Puts the rules in effect.
+pub fn Rules.apply(move r: Rules, fd: i32) needs { Sys } fails { std.os.Errno } {
+    let end = Message.quiet(BATCH_END, 0)
+    end.push([0, 0, 0, NFT_SUBSYSTEM])
+    r.bytes.push_bytes(end.finish().view_of())
+    tell_all(fd, r.bytes, r.answers)?
+}
+
+// What a packet is asked about.
+const ABOUT_KIND: u32 = 1
+const ABOUT_MARK: u32 = 3
+const ABOUT_LINK: u32 = 4
+const ABOUT_LINK_OUT: u32 = 5
+const ABOUT_PROTOCOL: u32 = 16
+const ABOUT_GROUP: u32 = 21
+const ABOUT_GROUP_OUT: u32 = 22
+
+/// The register that steps pass values in. Register 0 holds what to do with the packet.
+const VALUE: u32 = 1
+
+priv fn Message.add_step(mut m: Message, s: Step) {
+    let (equal, different): (u32, u32) = (0, 1)
+    match s {
+        .FromGroup { group } => m.look(ABOUT_GROUP, equal, native(group))
+        .NotFromGroup { group } => m.look(ABOUT_GROUP, different, native(group))
+        .ToGroup { group } => m.look(ABOUT_GROUP_OUT, equal, native(group))
+        .Kind { number } => m.look(ABOUT_KIND, equal, big_short(number))
+        .ToOne => {
+            // The lowest bit of the hardware address that it goes to.
+            let link_header: u32 = 0
+            m.read_packet(link_header, 0, 1)
+            m.keep_bits(one(1))
+            m.compare(equal, one(0))
+        }
+        .AtMost { per_second } => {
+            m.begin_step("limit")
+            m.add_big_long(1, per_second)
+            m.add_big_long(2, 1)
+            m.add_big(3, 5)
+            m.end_step()
+        }
+        .FromLink { link } => m.look(ABOUT_LINK, equal, native(link.cast_unsigned()))
+        .NotToLink { link } => m.look(ABOUT_LINK_OUT, different, native(link.cast_unsigned()))
+        .Marked { mark } => m.look(ABOUT_MARK, equal, native(mark))
+        .NotMarked { mark } => m.look(ABOUT_MARK, different, native(mark))
+        .Protocol { number } => {
+            let value = std.bytes.Bytes.new()
+            value.push_byte(number)
+            m.look(ABOUT_PROTOCOL, equal, value)
+        }
+        .To { address, mask } => {
+            let (network_header, target): (u32, u32) = (1, 16)
+            m.read_packet(network_header, target, 4)
+            if mask != 0xffffffff { m.keep_bits(big(mask)) }
+            m.compare(equal, big(address))
+        }
+        .Byte { at, mask, value } => {
+            let transport_header: u32 = 2
+            m.read_packet(transport_header, at, 1)
+            if mask != 0xff { m.keep_bits(one(mask)) }
+            m.compare(equal, one(value))
+        }
+        .Mark { mark } => {
+            m.set_value(native(mark))
+            m.begin_step("meta")
+            m.add_big(2, ABOUT_MARK)
+            m.add_big(3, VALUE)
+            m.end_step()
+        }
+        .Accept => m.decide(1)
+        .Drop => m.decide(0)
+        .Ask { queue } => m.queue(queue, 0)
+        .Show { queue } => m.queue(queue, 1)
+        .Take { port } => {
+            m.set_value(big_short(port))
+            m.begin_step("tproxy")
+            let ipv4: u32 = 2
+            m.add_big(1, ipv4)
+            m.add_big(3, VALUE)
+            m.end_step()
+        }
+        .Refuse => m.reject(1, 0)
+        // Host unreachable.
+        .Unreachable => m.reject(0, 1)
+    }
+}
+
+priv fn Message.queue(mut m: Message, queue: u16, flags: u16) {
+    m.begin_step("queue")
+    m.add(1, big_short(queue).view_of())
+    m.add(2, big_short(1).view_of())
+    m.add(3, big_short(flags).view_of())
+    m.end_step()
+}
+
+/// Longer numbers have their first half first too.
+priv fn Message.add_big_long(mut m: Message, kind: u16, value: u64) {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(value)
+    m.add(kind, out.view_of())
+}
+
+priv fn native(value: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(value)
+    out
+}
+
+priv fn big_short(value: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(value)
+    out
+}
+
+priv fn one(value: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(value)
+    out
+}
+
+priv fn Message.begin_step(mut m: Message, name: str) {
+    m.begin(1)
+    m.add_text(1, name)
+    m.begin(2)
+}
+
+priv fn Message.end_step(mut m: Message) {
+    m.end()
+    m.end()
+}
+
+/// Reads something Linux knows about a packet, and compares it.
+priv fn Message.look(mut m: Message, about: u32, how: u32, value: std.bytes.Bytes) {
+    m.begin_step("meta")
+    m.add_big(1, VALUE)
+    m.add_big(2, about)
+    m.end_step()
+    m.compare(how, value)
+}
+
+priv fn Message.read_packet(mut m: Message, header: u32, at: u32, size: u32) {
+    m.begin_step("payload")
+    m.add_big(1, VALUE)
+    m.add_big(2, header)
+    m.add_big(3, at)
+    m.add_big(4, size)
+    m.end_step()
+}
+
+priv fn Message.keep_bits(mut m: Message, mask: std.bytes.Bytes) {
+    m.begin_step("bitwise")
+    m.add_big(1, VALUE)
+    m.add_big(2, VALUE)
+    m.add_big(3, mask.len().to_u32())
+    m.add_value(4, mask)
+    m.add_value(5, std.bytes.Bytes.zeroed(mask.len()))
+    m.end_step()
+}
+
+priv fn Message.compare(mut m: Message, how: u32, value: std.bytes.Bytes) {
+    m.begin_step("cmp")
+    m.add_big(1, VALUE)
+    m.add_big(2, how)
+    m.add_value(3, value)
+    m.end_step()
+}
+
+priv fn Message.set_value(mut m: Message, value: std.bytes.Bytes) {
+    m.begin_step("immediate")
+    m.add_big(1, VALUE)
+    m.add_value(2, value)
+    m.end_step()
+}
+
+priv fn Message.decide(mut m: Message, verdict: u32) {
+    m.begin_step("immediate")
+    m.add_big(1, 0)
+    m.begin(2)
+    m.begin(2)
+    m.add_big(1, verdict)
+    m.end()
+    m.end()
+    m.end_step()
+}
+
+priv fn Message.reject(mut m: Message, kind: u32, code: u8) {
+    m.begin_step("reject")
+    m.add_big(1, kind)
+    m.add(2, [code])
+    m.end_step()
+}
+
+priv fn Message.add_value(mut m: Message, kind: u16, value: std.bytes.Bytes) {
+    m.begin(kind)
+    m.add(1, value.view_of())
+    m.end()
+}
+
+// The queue where packets wait for a program to decide about them.
+
+const QUEUE_VERDICT: u16 = 3 << 8 | 1
+const QUEUE_CONFIG: u16 = 3 << 8 | 2
+
+/// How many packets can wait. Linux drops the rest.
+const QUEUE_LENGTH: u32 = 16384
+
+/// What a queue is for.
+@derive(Copy, Eq)
+pub enum Purpose {
+    /// Someone decides about each packet.
+    Decide
+    /// Someone only looks. When there's no room for more, packets go on without that, and big ones stay whole.
+    Look
+}
+
+/// Opens a queue. Only the first `bytes` of each packet are shown.
+pub fn open_queue(queue: u16, bytes: u32, purpose: Purpose) -> i32 needs { Sys } fails { std.os.Errno } {
+    let fd = open_netlink(FIREWALL)?
+    let got = try {
+        let bind = queue_message(Message.new(QUEUE_CONFIG, 0), queue)
+        bind.add(1, [1, 0, 0, 0])
+        tell(fd, bind)?
+        let show = queue_message(Message.new(QUEUE_CONFIG, 0), queue)
+        let size = big(bytes)
+        // Copy packets, and not only facts about them.
+        size.push_byte(2)
+        show.add(2, size.view_of())
+        tell(fd, show)?
+        let hold = queue_message(Message.new(QUEUE_CONFIG, 0), queue)
+        hold.add_big(3, QUEUE_LENGTH)
+        tell(fd, hold)?
+        if purpose == .Look {
+            let flags = queue_message(Message.new(QUEUE_CONFIG, 0), queue)
+            let (go_on_when_full, whole): (u32, u32) = (1, 4)
+            flags.add_big(4, go_on_when_full | whole)
+            flags.add_big(5, go_on_when_full | whole)
+            tell(fd, flags)?
+        }
+        never_wait(fd)?
+    }
+    if got is .Err(e) {
+        let _ = Sys.close(fd)
+        fail e
+    }
+    fd
+}
+
+priv fn queue_message(move m: Message, queue: u16) -> Message {
+    let front = std.bytes.Bytes.new()
+    front.push_u16_le(0)
+    front.push_u16_be(queue)
+    m.push(front.view_of())
+    m
+}
+
+/// A packet that waits in the queue.
+pub struct Waiting { pub id: u32, pub packet: std.bytes.Bytes }
+
+/// Takes the packets out of what was read from a queue.
+pub fn read_queue(bytes: [u8]) -> Vec<Waiting> {
+    let out: Vec<Waiting> = []
+    let at: u64 = 0
+    while at + HEADER + 4 <= bytes.len {
+        let end = at + std.bytes.load_u32_le(bytes, at).to_u64()
+        if end < at + HEADER + 4 || end > bytes.len { break }
+        let is_packet = std.bytes.load_u16_le(bytes, at + 4) == 3 << 8
+        let w = Waiting { id: 0, packet: std.bytes.Bytes.new() }
+        let field = at + HEADER + 4
+        while is_packet && field + 4 <= end {
+            let size = std.bytes.load_u16_le(bytes, field).to_u64()
+            if size < 4 || field + size > end { break }
+            match std.bytes.load_u16_le(bytes, field + 2) & 0x7fff {
+                1 => if size >= 8 { w.id = std.bytes.load_u32_be(bytes, field + 4) }
+                10 => w.packet.push_bytes(bytes[field + 4..field + size])
+                _ => {}
+            }
+            field += size + 3 & ~3
+        }
+        if is_packet { out.push(w) }
+        at = end + 3 & ~3
+    }
+    out
+}
+
+/// Lets a waiting packet go on, with a mark for the rules that come next, or drops it.
+pub fn decide(fd: i32, queue: u16, id: u32, accept: bool, mark: u32) needs { Sys } fails { std.os.Errno } {
+    let m = queue_message(Message.quiet(QUEUE_VERDICT, 0), queue)
+    let verdict = big(if accept { 1 } else { 0 })
+    verdict.push_u32_be(id)
+    m.add(2, verdict.view_of())
+    if mark != 0 { m.add_big(3, mark) }
+    let _ = Sys.send(fd, m.finish().view_of(), 0)?
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "probe"
+    entry: "probe.main"
+    deps: [Dep { name: "linux", allow_ffi: true }]
+}

@@ -1,0 +1,77 @@
+namespace probe
+
+/// The first process of a test machine. It reports what booted, checks the disk and powers off.
+/// With `echo` on the kernel's command line it serves the host first.
+pub fn main() -> u8 {
+    provide { std.sys.Host, linux.Sys } {
+        let first = linux.Sys.getpid() == 1
+        let status: u8 = try {
+            if first { mount_basics()? }
+            std.sys.Stdio.write_out("vial probe: ${describe()?}\n")?
+            if first && std.sys.Fs.exists(DISK)? {
+                let _ = linux.Sys.mount(c"/dev/vda", c"/data", c"ext4", linux.MS_NOATIME, .None)?
+                std.sys.Stdio.write_out("vial probe: disk mounted, boot ${count_boot(BOOTS)?}\n")?
+                let _ = linux.Sys.umount(c"/data")?
+            }
+            if std.os.args().contains(SERVE) { serve_echo()? }
+            0
+        } catch {
+            std.os.Errno { code } => failed("system call failed with errno $code")
+            std.sys.IoError { kind, path } => failed("could not use ${path}: ${kind.message()}")
+            std.Malformed { .. } => failed("a file held invalid text")
+        }
+        if first { power_off() } else { status }
+    }
+}
+
+/// Returns only if Linux refuses, and the kernel then panics because its first process ended.
+priv fn power_off() -> u8 needs { linux.Sys, std.sys.Stdio } {
+    linux.Sys.sync()
+    try {
+        let _ = linux.Sys.reboot(linux.POWER_OFF)?
+        0
+    } catch {
+        std.os.Errno { code } => failed("could not power off, errno $code")
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vial probe: $why")
+    1
+}
+
+priv fn mount_basics() needs { linux.Sys } fails { std.os.Errno } {
+    let quiet = linux.MS_NOSUID | linux.MS_NODEV | linux.MS_NOEXEC
+    let _ = linux.Sys.mount(c"proc", c"/proc", c"proc", quiet, .None)?
+    let _ = linux.Sys.mount(c"sysfs", c"/sys", c"sysfs", quiet, .None)?
+    let _ = linux.Sys.mount(c"devtmpfs", c"/dev", c"devtmpfs", linux.MS_NOSUID, .None)?
+}
+
+/// Linux passes words that it doesn't know on to its first process.
+const SERVE: str = "echo"
+const DISK: str = "/dev/vda"
+const BOOTS: str = "/data/boots"
+
+/// Adds one to the number in the file at `path`, which starts out missing, and returns it.
+pub fn count_boot(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let before: u64 = if std.sys.Fs.exists(path)? { std.num.parse_u64(std.sys.Fs.read_text(path)?.trim()) ?? 0 } else { 0 }
+    std.sys.write_text(path, "${before + 1}\n")?
+    before + 1
+}
+
+/// One line on the running kernel, such as `Linux 6.18.70, 4 CPUs`.
+pub fn describe() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let release = std.sys.Fs.read_text("/proc/sys/kernel/osrelease")?.trim()
+    let cpus = count_cpus(std.sys.Fs.read_text("/proc/stat")?)
+    let noun = if cpus == 1 { "CPU" } else { "CPUs" }
+    "Linux $release, $cpus $noun"
+}
+
+/// Counts the `cpu0`, `cpu1`… lines of `/proc/stat`. The plain `cpu` line is their total.
+pub fn count_cpus(stat: str) -> u64 {
+    let n: u64 = 0
+    for line in stat.lines() {
+        if line.starts_with("cpu") && !line.starts_with("cpu ") { n += 1 }
+    }
+    n
+}
