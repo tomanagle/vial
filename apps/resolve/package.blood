@@ -1,0 +1,20 @@
+Package {
+    name: "resolve"
+    entry: "resolve.main"
+    ffi: Ffi {
+        symbols: [
+            "DNSServiceCreateConnection"
+            "DNSServiceRefSockFD"
+            "DNSServiceProcessResult"
+            "DNSServiceQueryRecord"
+            "DNSServiceRefDeallocate"
+            "vial_record_found"
+            "strlen"
+            "memcpy"
+            "mmap"
+            "munmap"
+            "__atomic_load_8"
+            "__atomic_store_8"
+        ]
+    }
+}

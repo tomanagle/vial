@@ -1,0 +1,11 @@
+namespace fetch
+
+test "only encrypted addresses, or ones on this Mac" {
+    for url in ["https://registry-1.docker.io/v2/", "http://localhost:5000/v2/", "http://127.0.0.1/", "http://localhost", "http://[::1]:80/"] {
+        assert is_allowed(url)
+    }
+    for url in [
+        "http://example.com/", "http://localhost.example.com/", "http://localhost:x@example.com/", "http://127.0.0.10/"
+        "file:///etc/passwd", "ftp://localhost/", "/v2/", ""
+    ] { assert !is_allowed(url) }
+}

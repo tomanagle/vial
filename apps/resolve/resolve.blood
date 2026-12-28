@@ -1,0 +1,276 @@
+/// Looks up names for the VM, the way programs on this Mac do. So containers get the same answers,
+/// including from a company's name servers, `/etc/hosts` and computers nearby.
+///
+/// It reads questions and writes answers, in any order. `guest/agent/names.blood` says how they look.
+namespace resolve
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Dns, Callback } {
+        let got = try serve()
+        match got {
+            .Ok(_) => 0
+            .Err(why) => {
+                std.sys.Stdio.eprintln("resolve: ${why.what}")
+                1
+            }
+        }
+    }
+}
+
+struct Broken { what: str }
+
+/// A question that macOS is looking into.
+struct Lookup {
+    number: u16
+    kind: u16
+    name: std.bytes.Bytes
+    /// When an old answer will do, if there is one.
+    enough: u64
+    /// That time came. We only wait for macOS to find a new answer, for whoever asks next.
+    answered: bool
+    /// macOS's name for it, and the memory where its answers go.
+    ref: u64
+    block: u64
+}
+
+const INPUT: u64 = 1
+const ANSWERS: u64 = 2
+/// How long to wait for a new answer when there's an old one, in nanoseconds. macOS asks one name server after the
+/// other, and gives each a few seconds. When the first is gone, that's longer than many programs wait. The time is what
+/// RFC 8767 recommends to name servers.
+const PATIENCE: u64 = 1800000000
+/// How long programs may remember an old answer, in seconds. That's from there, too.
+const OLD_FOR: u32 = 30
+/// How many questions macOS gets at once. The others wait.
+const LOOKUPS_MAX: u64 = 500
+
+priv fn serve() needs { std.sys.Host, Dns, Callback } fails { Broken } {
+    let connection: u64 = 0
+    if Dns.connect(mut connection) != 0 { fail Broken { what: "macOS can't look up names" } }
+    let poller = std.sys.Poll.open() ?? fail Broken { what: "could not wait for events" }
+    for (fd, token) in [(0i32, INPUT), (Dns.descriptor(connection), ANSWERS)] {
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: token }, .of(.Readable)) ?? fail Broken { what: "could not wait for events" }
+    }
+    // macOS says with each record whether another one is about to follow, for any of the questions.
+    let more = new_block(0) ?? fail Broken { what: "there's no memory" }
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.new()
+    let lookups: Vec<Lookup> = []
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, time_left(lookups, std.sys.Clock.now())) ?? fail Broken { what: "could not wait for events" }
+        for e in events {
+            if e.token.raw == ANSWERS {
+                // It fails when macOS's service has restarted. So does the VM's connection then, and it
+                // starts us again.
+                if Dns.process(connection) != 0 { fail Broken { what: "macOS stopped looking up names" } }
+            } else {
+                let n = std.sys.Stdio.read_in(mut input) ?? fail Broken { what: "could not read a question" }
+                if n == 0 { return }
+            }
+        }
+        if Dns.load(more, 0) == 0 { finish(mut lookups, std.sys.Clock.now())? }
+        while lookups.len() < LOOKUPS_MAX && next_question(mut input) is .Some(q) {
+            let number = q.number
+            match start(connection, more, move q, lookups) {
+                .Some(lookup) => lookups.push(lookup)
+                .None => answer(number, FAILED, 0, b"")?
+            }
+        }
+    }
+}
+
+/// How long until an old answer will do for one of these.
+fn time_left(lookups: Vec<Lookup>, now: u64) -> Option<u64> {
+    let first: u64 = std.u64.MAX
+    // Where that time is over, there's no old answer, and they wait until macOS gives up.
+    for l in lookups { if !l.answered && l.enough > now { first = std.num.min(first, l.enough) } }
+    if first == std.u64.MAX { .None } else { .Some(first - now) }
+}
+
+struct Question { number: u16, kind: u16, class: u16, name: std.bytes.Bytes }
+
+fn next_question(mut input: std.bytes.Bytes) -> Option<Question> {
+    if input.len() < 2 { return .None }
+    let size = std.bytes.load_u16_be(input.view_of(), 0).to_u64()
+    if input.len() < 2 + size || size < 6 { return .None }
+    let b = input.view_of()
+    let q = Question {
+        number: std.bytes.load_u16_be(b, 2)
+        kind: std.bytes.load_u16_be(b, 4)
+        class: std.bytes.load_u16_be(b, 6)
+        name: escaped(b[8..2 + size])
+    }
+    input.consume(2 + size)
+    .Some(q)
+}
+
+/// A name as macOS wants it: with a backslash before special characters, a dot at the end, so that
+/// it doesn't try others that start with it, and a zero byte.
+fn escaped(name: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for b in name {
+        if b == 0 { continue }
+        if b == BACKSLASH { out.push_byte(BACKSLASH) }
+        out.push_byte(b)
+    }
+    out.push_byte(DOT)
+    out.push_byte(0)
+    out
+}
+
+const DOT: u8 = 46
+const BACKSLASH: u8 = 92
+
+const FAILED: u8 = 2
+const NO_SUCH_NAME: u8 = 3
+
+/// Whether it's the name of a computer nearby. Those say themselves when they leave, so old answers are wrong.
+fn is_nearby(name: [u8]) -> bool {
+    let end = b".local.\0"
+    name.len > end.len && std.text.eq_fold(std.text.from_utf8_lossy(name[name.len - end.len..name.len].to_vec()), ".local.\0")
+}
+
+priv fn start(connection: u64, more: u64, move q: Question, others: Vec<Lookup>) -> Option<Lookup> needs { std.sys.Clock, Dns, Callback } {
+    let block = new_block(more) ?? return .None
+    let ref = connection
+    // Report the names that lead to others too, give up after a while, and use our one connection.
+    let flags: u32 = 0x1000 | 0x10000 | 0x4000 | if is_nearby(q.name.view_of()) { 0 } else { EXPIRED }
+    let everywhere: u32 = 0
+    let code = Dns.query(mut ref, flags, everywhere, q.name.view_of(), q.kind, q.class, Callback.record_found(), block)
+    if code != 0 {
+        free_block(block)
+        return .None
+    }
+    let enough = std.sys.Clock.now()
+    // Nobody has to wait again for what macOS couldn't find just now.
+    if !others.any({ o => o.answered && o.kind == q.kind && o.name.view_of() == q.name.view_of() }) { enough += PATIENCE }
+    let Question { number, kind, name, .. } = move q
+    .Some(Lookup { number, kind, name, enough, answered: false, ref, block })
+}
+
+/// Sends the answers that are complete, and old ones to those who have waited for long enough.
+priv fn finish(mut lookups: Vec<Lookup>, now: u64) needs { std.sys.Stdio, Dns } fails { Broken } {
+    let kept: Vec<Lookup> = []
+    for l in std.mem.take(mut lookups) {
+        let found = read_block(l.block)
+        match outcome(l.kind, found) {
+            .None => {
+                let old = if l.answered || now < l.enough { [] } else { old_answer(l.kind, found) }
+                if !old.is_empty() { send(l.number, 0, old)? }
+                kept.push(Lookup { answered: l.answered || !old.is_empty(), ..l.clone() })
+            }
+            .Some(problem) => {
+                Dns.forget(l.ref)
+                free_block(l.block)
+                if !l.answered { send(l.number, problem, new_answer(found))? }
+            }
+        }
+    }
+    lookups = kept
+}
+
+priv fn send(number: u16, problem: u8, found: Vec<Found>) needs { std.sys.Stdio } fails { Broken } {
+    let records = std.bytes.Bytes.new()
+    for f in found { push_record(mut records, f) }
+    if records.len() > 65000 { answer(number, FAILED, 0, b"")? } else { answer(number, problem, found.len().to_u16(), records.view_of())? }
+}
+
+/// The records that macOS is sure of. After old ones, it starts again and repeats those.
+fn new_answer(found: Vec<Found>) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for f in found {
+        if f.error == 0 && !f.expired && !out.any({ o => o.is_same(f) }) { out.push(f.clone()) }
+    }
+    out
+}
+
+/// What macOS had before it asked anyone, if that leads to an answer. New records that came since then may lead
+/// somewhere else.
+fn old_answer(kind: u16, found: Vec<Found>) -> Vec<Found> {
+    let count: u64 = 0
+    for i in 0..found.len() { if found[i].expired { count = i + 1 } }
+    let out: Vec<Found> = []
+    let there = false
+    for i in 0..count {
+        let f = found[i]
+        if f.error != 0 { return [] }
+        if out.any({ o => o.is_same(f) }) { continue }
+        if f.kind == kind { there = true }
+        out.push(Found { ttl: std.num.min(f.ttl, OLD_FOR), ..f.clone() })
+    }
+    if there { out } else { [] }
+}
+
+fn Found.is_same(f: Found, other: Found) -> bool { f.kind == other.kind && f.class == other.class && f.name == other.name && f.data == other.data }
+
+/// How a lookup went, or `.None` when it isn't over.
+fn outcome(kind: u16, found: Vec<Found>) -> Option<u8> {
+    if found.is_empty() { return .None }
+    let last = found[found.len() - 1]
+    if last.expired { return .None }
+    let (no_such_name, no_such_record): (i32, i32) = (-65538, -65554)
+    if last.error == no_such_name { return .Some(NO_SUCH_NAME) }
+    if last.error == no_such_record { return .Some(0) }
+    if last.error != 0 { return .Some(FAILED) }
+    // A name that leads to another isn't an answer yet.
+    let anything: u16 = 255
+    if last.kind == kind || kind == anything { .Some(0) } else { .None }
+}
+
+/// A record the way it goes over networks.
+fn push_record(mut out: std.bytes.Bytes, f: Found) {
+    push_name(mut out, f.name)
+    out.push_u16_be(f.kind)
+    out.push_u16_be(f.class)
+    out.push_u32_be(f.ttl)
+    out.push_u16_be(f.data.len().to_u16())
+    out.push_bytes(f.data)
+}
+
+/// Writes a name that macOS gave us: `\.` is a dot inside one of its parts, and `\032` a space.
+fn push_name(mut out: std.bytes.Bytes, name: [u8]) {
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < name.len {
+        let b = name[at]
+        at += 1
+        if b == DOT {
+            if !part.is_empty() { push_part(mut out, part) }
+            part.clear()
+            continue
+        }
+        if b == BACKSLASH && at < name.len {
+            if at + 3 <= name.len && is_digit(name[at]) && is_digit(name[at + 1]) && is_digit(name[at + 2]) {
+                let code = (name[at] - 48).to_u32() * 100 + (name[at + 1] - 48).to_u32() * 10 + (name[at + 2] - 48).to_u32()
+                part.push_byte((code & 255).to_u8())
+                at += 3
+            } else {
+                part.push_byte(name[at])
+                at += 1
+            }
+            continue
+        }
+        part.push_byte(b)
+    }
+    if !part.is_empty() { push_part(mut out, part) }
+    out.push_byte(0)
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, part: std.bytes.Bytes) {
+    let size = std.num.min(part.len(), 63)
+    out.push_byte(size.to_u8())
+    out.push_bytes(part.view_range(0, size))
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn answer(number: u16, problem: u8, count: u16, records: [u8]) needs { std.sys.Stdio } fails { Broken } {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be((5 + records.len).to_u16())
+    out.push_u16_be(number)
+    out.push_byte(problem)
+    out.push_u16_be(count)
+    out.push_bytes(records)
+    std.sys.Stdio.write_out(out.view_of()) ?? fail Broken { what: "could not send an answer" }
+}

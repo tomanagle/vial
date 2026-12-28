@@ -1,0 +1,287 @@
+/// macOS's own frameworks. Objects are plain numbers here, and 0 is none.
+namespace apple
+
+/// CoreFoundation and CFNetwork. Whatever a `create_` or `copy_` call returns has to be released.
+pub shareable extern service Sys {
+    /// Where a constant of a framework is, or 0.
+    fn find(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn load(at: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn release(object: u64) = "CFRelease"
+    fn create_string(allocator: u64, bytes: [u8], encoding: u32, external: bool) -> u64 = "CFStringCreateWithBytes"
+    fn string_bytes(string: u64, mut to: [u8], encoding: u32) -> bool = "CFStringGetCString"
+    fn create_url(allocator: u64, bytes: [u8], encoding: u32, base: u64) -> u64 = "CFURLCreateWithBytes"
+    fn create_data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate"
+    fn data_size(data: u64) -> i64 = "CFDataGetLength"
+    fn data_bytes(data: u64, from: i64, size: i64, @ptr mut to: [u8]) = "CFDataGetBytes"
+    fn copy_description(error: u64) -> u64 = "CFErrorCopyDescription"
+    fn error_code(error: u64) -> i64 = "CFErrorGetCode"
+    fn error_domain(error: u64) -> u64 = "CFErrorGetDomain"
+
+    fn create_request(allocator: u64, method: u64, url: u64, version: u64) -> u64 = "CFHTTPMessageCreateRequest"
+    fn set_field(message: u64, name: u64, value: u64) = "CFHTTPMessageSetHeaderFieldValue"
+    fn set_body(message: u64, data: u64) = "CFHTTPMessageSetBody"
+    fn copy_message(message: u64) -> u64 = "CFHTTPMessageCopySerializedMessage"
+    fn create_stream(allocator: u64, request: u64) -> u64 = "CFReadStreamCreateForHTTPRequest"
+    fn create_upload(allocator: u64, request: u64, body: u64) -> u64 = "CFReadStreamCreateForStreamedHTTPRequest"
+    fn wrap_socket(allocator: u64, socket: i32, mut reader: u64, writer: u64) = "CFStreamCreatePairWithSocket"
+    fn set_property(stream: u64, name: u64, value: u64) -> bool = "CFReadStreamSetProperty"
+    fn copy_property(stream: u64, name: u64) -> u64 = "CFReadStreamCopyProperty"
+    fn open(stream: u64) -> bool = "CFReadStreamOpen"
+    fn has_bytes(stream: u64) -> bool = "CFReadStreamHasBytesAvailable"
+    fn status(stream: u64) -> i64 = "CFReadStreamGetStatus"
+    fn this_loop() -> u64 = "CFRunLoopGetCurrent"
+    fn schedule(stream: u64, on: u64, mode: u64) = "CFReadStreamScheduleWithRunLoop"
+    fn unschedule(stream: u64, on: u64, mode: u64) = "CFReadStreamUnscheduleFromRunLoop"
+    fn run_loop(mode: u64, seconds: f64, once: bool) -> i32 = "CFRunLoopRunInMode"
+    fn read(stream: u64, mut to: [u8]) -> i64 = "CFReadStreamRead"
+    fn close(stream: u64) = "CFReadStreamClose"
+    fn copy_error(stream: u64) -> u64 = "CFReadStreamCopyError"
+    fn copy_proxies() -> u64 = "CFNetworkCopySystemProxySettings"
+
+    fn socketpair(family: i32, kind: i32, protocol: i32, mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "socketpair"
+    fn set_option(socket: i32, level: i32, name: i32, value: [u8]) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn send(socket: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn shut(socket: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown"
+    fn close_file(file: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
+const UTF8: u32 = 0x08000100
+
+/// Why macOS couldn't get something, in words that finish "could not download it: ".
+pub struct Failure { pub why: str }
+
+/// An answer from a web server, while its body is on the way.
+pub linear struct Answer {
+    priv stream: u64
+    /// Where the request's body came from. macOS may look at it until the end.
+    priv through: Option<Passage>
+    /// The first part of the body, which had to be read to find out whether the server answered.
+    priv first: std.bytes.Bytes
+    priv ended: bool
+    pub status: u16
+    pub fields: http1.Fields
+}
+
+/// Sends a request and waits for the server's answer. macOS checks the server's certificate against
+/// the keychain, and uses the proxy from System Settings. Redirects are answers like any other.
+pub fn ask(method: str, url: str, fields: [(str, str)], body: [u8]) -> Answer needs { Sys, std.sys.Clock } fails { Failure } {
+    let request = new_request(method, url, fields)?
+    defer Sys.release(request)
+    if body.len > 0 {
+        let data = Sys.create_data(0, body)
+        Sys.set_body(request, data)
+        Sys.release(data)
+    }
+    begin(Sys.create_stream(0, request))?
+}
+
+/// The same with a body that's still on its way through a passage. Without a `content-length` among the
+/// fields, the server gets it in pieces. Once the answer starts, the rest isn't wanted any more, and
+/// `Passage.send` fails. Closing the answer also closes the passage. Without an answer, that's up to the caller.
+pub fn upload(method: str, url: str, fields: [(str, str)], through: Passage) -> Answer needs { Sys, std.sys.Clock } fails { Failure } {
+    defer through.end()
+    let request = new_request(method, url, fields)?
+    defer Sys.release(request)
+    let body: u64 = 0
+    Sys.wrap_socket(0, through.out, mut body, 0)
+    defer Sys.release(body)
+    let answer = begin(Sys.create_upload(0, request, body))?
+    answer.through = .Some(through)
+    answer
+}
+
+/// Two sockets that are connected to each other. One thread sends a request's body into it, and macOS's
+/// networking, which only reads bodies from sockets and files, takes it out.
+@derive(Copy)
+pub struct Passage { priv into: i32, priv out: i32 }
+
+pub fn Passage.new() -> Passage needs { Sys } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Sys.socketpair(AF_UNIX, SOCK_STREAM, 0, mut ends)?
+    // Otherwise the end of the reader would end the program.
+    let on: [u8; 4] = [1, 0, 0, 0]
+    let _ = Sys.set_option(ends.write, SOL_SOCKET, SO_NOSIGPIPE, on)?
+    Passage { into: ends.write, out: ends.read }
+}
+
+/// Nothing goes in any more, and a thread that waits to put something in fails.
+pub fn Passage.end(p: Passage) needs { Sys } {
+    let _ = (try Sys.shut(p.into, SHUT_WRITE)).ok()
+}
+
+pub fn Passage.close(p: Passage) needs { Sys } {
+    let _ = (try Sys.close_file(p.into)).ok()
+    let _ = (try Sys.close_file(p.out)).ok()
+}
+
+const SHUT_WRITE: i32 = 1
+
+const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+const SOL_SOCKET: i32 = 0xffff
+const SO_NOSIGPIPE: i32 = 0x1022
+
+pub fn Passage.send(p: Passage, bytes: [u8]) needs { Sys } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let got = try Sys.send(p.into, bytes[at..], 0)
+        match got {
+            .Ok(n) => at += n.cast_unsigned()
+            .Err(e) => if e.code != EINTR { fail e }
+        }
+    }
+}
+
+const EINTR: i32 = 4
+
+priv fn new_request(method: str, url: str, fields: [(str, str)]) -> u64 needs { Sys } fails { Failure } {
+    let address = Sys.create_url(0, url, UTF8, 0)
+    if address == 0 { fail Failure { why: "macOS can't read the address $url" } }
+    defer Sys.release(address)
+    let word = string(method)
+    let version = string("HTTP/1.1")
+    let request = Sys.create_request(0, word, address, version)
+    Sys.release(word)
+    Sys.release(version)
+    for (name, value) in fields {
+        let (n, v) = (string(name), string(value))
+        Sys.set_field(request, n, v)
+        Sys.release(n)
+        Sys.release(v)
+    }
+    request
+}
+
+/// Sends the request that a stream is for, and waits for the start of the answer.
+priv fn begin(stream: u64) -> Answer needs { Sys, std.sys.Clock } fails { Failure } {
+    let got = try start(stream)
+    match move got {
+        .Ok((first, head)) => Answer { stream, through: .None, ended: first.is_empty(), first, status: head.status, fields: head.fields }
+        .Err(e) => {
+            Sys.release(stream)
+            fail e
+        }
+    }
+}
+
+priv fn start(stream: u64) -> (std.bytes.Bytes, http1.Response) needs { Sys, std.sys.Clock } fails { Failure } {
+    let proxies = Sys.copy_proxies()
+    if proxies != 0 {
+        set(stream, "kCFStreamPropertyHTTPProxy", proxies)
+        Sys.release(proxies)
+    }
+    // Keeps the connection for the next request to the same server.
+    if constant(c"kCFBooleanTrue") is .Some(on) { set(stream, "kCFStreamPropertyHTTPAttemptPersistentConnection", on) }
+    if !Sys.open(stream) { fail problem(stream) }
+    // Reading would wait too. But when the connection fails at just the wrong moment, macOS misses that
+    // and waits forever. So this looks again from time to time.
+    let mode = string("vial")
+    let here = Sys.this_loop()
+    Sys.schedule(stream, here, mode)
+    while !Sys.has_bytes(stream) && Sys.status(stream) < ENDED {
+        let nothing_to_do: i32 = 1
+        if Sys.run_loop(mode, 0.02, true) == nothing_to_do { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    Sys.unschedule(stream, here, mode)
+    Sys.release(mode)
+    let first = std.bytes.Bytes.zeroed(PART)
+    let n = Sys.read(stream, mut first.slice_mut(0, PART))
+    if n < 0 { fail problem(stream) }
+    first.truncate(n.cast_unsigned())
+
+    let name = string("kCFStreamPropertyHTTPResponseHeader")
+    let message = Sys.copy_property(stream, name)
+    Sys.release(name)
+    if message == 0 { fail Failure { why: "the server closed the connection without an answer" } }
+    let head = Sys.copy_message(message)
+    Sys.release(message)
+    if head == 0 { fail Failure { why: "macOS lost the server's answer" } }
+    let bytes = std.bytes.Bytes.zeroed(Sys.data_size(head).cast_unsigned())
+    let size = bytes.len()
+    Sys.data_bytes(head, 0, size.cast_signed(), mut bytes.slice_mut(0, size))
+    Sys.release(head)
+    let answer = http1.Response.parse(bytes.view_of()) ?? fail Failure { why: "the server's answer isn't HTTP" }
+    (first, answer)
+}
+
+/// From this status on, a stream has no more bytes, or failed.
+const ENDED: i64 = 5
+
+/// How much to read at once.
+const PART: u64 = 262144
+
+/// The next part of the body, which is empty at its end.
+pub fn Answer.next(mut a: Answer) -> std.bytes.Bytes needs { Sys } fails { Failure } {
+    if a.ended { return std.bytes.Bytes.new() }
+    if !a.first.is_empty() { return std.mem.take(mut a.first) }
+    let part = std.bytes.Bytes.zeroed(PART)
+    let n = Sys.read(a.stream, mut part.slice_mut(0, PART))
+    if n < 0 { fail problem(a.stream) }
+    a.ended = n == 0
+    part.truncate(n.cast_unsigned())
+    part
+}
+
+pub fn Answer.close(move a: Answer) needs { Sys } {
+    let Answer { stream, through, .. } = move a
+    Sys.close(stream)
+    Sys.release(stream)
+    if through is .Some(p) { p.close() }
+}
+
+priv fn set(stream: u64, name: str, value: u64) needs { Sys } {
+    let key = string(name)
+    let _ = Sys.set_property(stream, key, value)
+    Sys.release(key)
+}
+
+fn string(text: str) -> u64 needs { Sys } { Sys.create_string(0, text, UTF8, false) }
+
+fn text_of(string: u64) -> str needs { Sys } {
+    let to = std.bytes.Bytes.zeroed(1024)
+    if string == 0 || !Sys.string_bytes(string, mut to.slice_mut(0, 1024), UTF8) { return "" }
+    to.truncate(std.bytes.find_byte(to.view_of(), 0, 1024, 0))
+    to.into_str_lossy()
+}
+
+/// The object that a constant holds.
+priv fn constant(name: std.ffi.CStr) -> Option<u64> needs { Sys } {
+    let everywhere: i64 = -2
+    let at = Sys.find(everywhere, name)
+    if at == 0 { .None } else { .Some(Sys.load(at, 0)) }
+}
+
+priv fn problem(stream: u64) -> Failure needs { Sys } {
+    let error = Sys.copy_error(stream)
+    if error == 0 { return Failure { why: "macOS gave no reason" } }
+    let domain = text_of(Sys.error_domain(error))
+    let code = Sys.error_code(error)
+    let description = Sys.copy_description(error)
+    let text = text_of(description)
+    if description != 0 { Sys.release(description) }
+    Sys.release(error)
+    Failure { why: explain(domain, code) ?? "$text ($domain $code)" }
+}
+
+/// Words for the problems people have. macOS's own are little more than a number.
+pub fn explain(domain: str, code: i64) -> Option<str> {
+    match domain {
+        "kCFErrorDomainCFNetwork" => match code {
+            1 | 2 => .Some("there's no server with that name, or this Mac is offline")
+            _ => .None
+        }
+        "NSPOSIXErrorDomain" => match code {
+            50 | 51 => .Some("this Mac is offline")
+            54 => .Some("the server broke off the connection")
+            60 => .Some("the server didn't answer in time")
+            61 => .Some("nothing answers at that address")
+            65 => .Some("there's no way to reach the server")
+            _ => .None
+        }
+        "NSOSStatusErrorDomain" => match code {
+            -9807 | -9808 | -9812 | -9813 | -9814 | -9815 | -9843 => .Some("this Mac doesn't trust the server's certificate")
+            _ => if code <= -9800 && code >= -9899 { .Some("the server and this Mac couldn't agree on a secure connection") } else { .None }
+        }
+        _ => .None
+    }
+}

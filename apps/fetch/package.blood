@@ -1,0 +1,8 @@
+Package {
+    name: "fetch"
+    entry: "fetch.main"
+    deps: [
+        Dep { name: "apple", allow_ffi: true }
+        Dep { name: "http1" }
+    ]
+}

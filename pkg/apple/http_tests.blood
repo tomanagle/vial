@@ -1,0 +1,32 @@
+namespace apple
+
+test "common problems have words" {
+    assert explain("NSPOSIXErrorDomain", 61) == .Some("nothing answers at that address")
+    assert explain("NSOSStatusErrorDomain", -9807) == .Some("this Mac doesn't trust the server's certificate")
+    assert explain("NSOSStatusErrorDomain", -50) is .None && explain("other", 1) is .None
+}
+
+test "nobody listening is a problem, not an answer" {
+    // Port 1 has had no use for decades.
+    provide { Sys, std.sys.Host } {
+        let got = try ask("GET", "http://127.0.0.1:1/", [], b"")
+        match move got {
+            .Ok(a) => {
+                a.close()
+                assert false
+            }
+            .Err(e) => assert e.why == "nothing answers at that address"
+        }
+    }
+}
+
+test "an address that isn't one is refused" {
+    provide { Sys, std.sys.Host } {
+        let got = try ask("GET", "", [], b"")
+        assert got is .Err(_)
+        match move got {
+            .Ok(a) => a.close()
+            .Err(_) => {}
+        }
+    }
+}

@@ -1,0 +1,41 @@
+namespace apple
+
+pub shareable extern service Processes {
+    fn usage(pid: i32, kind: i32, @ptr mut to: [u8]) -> i32 = "proc_pid_rusage"
+    fn socket_option(fd: i32, level: i32, name: i32, @ptr mut to: [u8], @ptr mut size: [u8]) -> i32 = "getsockopt"
+    fn time_base(@ptr mut to: [u8]) -> i32 = "mach_timebase_info"
+}
+
+/// What a program takes from the Mac.
+@derive(Copy, Eq, Default)
+pub struct Cost {
+    /// Its memory in bytes, as Activity Monitor shows it.
+    pub memory: u64
+    /// How long it has kept processors busy so far, in nanoseconds.
+    pub worked: u64
+}
+
+const SOL_LOCAL: i32 = 0
+const LOCAL_PEERPID: i32 = 2
+const RUSAGE_INFO_V0: i32 = 0
+
+/// The number of the program at the other end of a Unix socket, as long as that's open.
+pub fn peer_of(fd: i32) -> Option<i32> needs { Processes } {
+    let pid: [u8; 4] = [0; 4]
+    let size: [u8; 4] = [4, 0, 0, 0]
+    if Processes.socket_option(fd, SOL_LOCAL, LOCAL_PEERPID, mut pid, mut size) != 0 { return .None }
+    .Some(std.bytes.load_u32_le(pid, 0).cast_signed())
+}
+
+/// `.None` if the program is gone, or someone else's.
+pub fn cost_of(pid: i32) -> Option<Cost> needs { Processes } {
+    // Its number (16 bytes), and then 10 numbers of 8 bytes.
+    let facts: [u8; 96] = [0; 96]
+    let base: [u8; 8] = [0; 8]
+    if Processes.usage(pid, RUSAGE_INFO_V0, mut facts) != 0 || Processes.time_base(mut base) != 0 { return .None }
+    // The times count ticks, of which there are 24 in a microsecond on Apple's processors.
+    let ticks = std.bytes.load_u64_le(facts, 16) + std.bytes.load_u64_le(facts, 24)
+    let (times, per) = (std.bytes.load_u32_le(base, 0).to_u64(), std.bytes.load_u32_le(base, 4).to_u64())
+    if per == 0 { return .None }
+    .Some(Cost { memory: std.bytes.load_u64_le(facts, 72), worked: ticks / per * times + ticks % per * times / per })
+}

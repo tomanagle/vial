@@ -1,0 +1,67 @@
+namespace resolve
+
+test "questions arrive in pieces" {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes([0, 9, 0x12, 0x34, 0, 1, 0, 1, 'a', '.'])
+    assert next_question(mut input) is .None
+    input.push_bytes(['b', 0])
+    let q = next_question(mut input) ?? fail Missing {}
+    assert q.number == 0x1234 && q.kind == 1 && q.class == 1 && q.name.view_of() == b"a.b.\0"
+    // What's left is the start of the next one.
+    assert input.len() == 1 && next_question(mut input) is .None
+}
+
+@derive(Copy)
+struct Missing {}
+
+fn on_the_wire(name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_name(mut out, std.bytes.of_str(name))
+    out
+}
+
+test "names the way macOS writes them" {
+    assert escaped(b"a\\b").view_of() == b"a\\\\b.\0"
+    assert on_the_wire("one.two.").view_of() == b"\x03one\x03two\0" && on_the_wire(".").view_of() == b"\0"
+    assert on_the_wire(r"My\032Mac\.x.local.").view_of() == b"\x08My Mac.x\x05local\0"
+    assert on_the_wire(r"a\").view_of() == b"\x02a\\\0"
+}
+
+fn found(kind: u16, error: i32) -> Found { Found { error, expired: false, name: [], kind, class: 1, ttl: 60, data: [] } }
+
+/// A record that says something, and may be old.
+fn record(name: [u8], kind: u16, data: [u8], expired: bool) -> Found { Found { error: 0, expired, name: name.to_vec(), kind, class: 1, ttl: 60, data: data.to_vec() } }
+
+test "when a lookup is over" {
+    let (address, alias): (u16, u16) = (1, 5)
+    assert outcome(address, []) is .None && outcome(address, [found(alias, 0)]) is .None
+    assert outcome(address, [found(alias, 0), found(address, 0)]) == .Some(0) && outcome(255, [found(alias, 0)]) == .Some(0)
+    assert outcome(address, [found(address, -65538)]) == .Some(NO_SUCH_NAME) && outcome(address, [found(address, -65554)]) == .Some(0)
+    assert outcome(address, [found(address, -65537)]) == .Some(FAILED)
+}
+
+test "old answers are only used when there's no new one in time" {
+    let (address, alias): (u16, u16) = (1, 5)
+    // macOS still knew that `www` leads to `one`, but not where that is, and starts again after its old answer.
+    let all: Vec<Found> = [record(b"www", alias, b"one", false), record(b"one", address, b"1111", true), record(b"www", alias, b"one", false)]
+    assert outcome(address, all) is .None
+    let old = old_answer(address, all)
+    assert old.len() == 2 && old[0].data == b"one".to_vec() && old[1].data == b"1111".to_vec() && old[1].ttl == OLD_FOR
+    assert old_answer(28, all).is_empty() && old_answer(address, [record(b"www", address, b"1111", false)]).is_empty()
+    // Half of a new answer mustn't get mixed with it.
+    all.push(record(b"one", alias, b"two", false))
+    assert outcome(address, all) is .None && old_answer(address, all).len() == 2
+    all.push(record(b"two", address, b"2222", false))
+    let new = new_answer(all)
+    assert outcome(address, all) == .Some(0) && new.len() == 3 && !new.any({ f => f.expired || f.data == b"1111".to_vec() })
+    // A new "there's no such name" counts, too.
+    assert outcome(address, [record(b"www", address, b"1111", true), found(address, -65538)]) == .Some(NO_SUCH_NAME)
+}
+
+test "how long to wait" {
+    let one = Lookup { number: 1, kind: 1, name: std.bytes.Bytes.new(), enough: 500, answered: false, ref: 0, block: 0 }
+    assert time_left([], 100) is .None && time_left([one.clone()], 100) == .Some(400) && time_left([one.clone()], 500) is .None
+    assert time_left([one.clone(), Lookup { enough: 900, ..one.clone() }], 600) == .Some(300)
+    assert time_left([Lookup { answered: true, ..one.clone() }], 100) is .None
+    assert is_nearby(b"printer.local.\0") && is_nearby(b"Printer.LOCAL.\0") && !is_nearby(b"local.example.\0") && !is_nearby(b"notlocal.\0")
+}

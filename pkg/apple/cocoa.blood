@@ -1,0 +1,39 @@
+namespace apple
+
+/// Objective-C, for the few things that only AppKit has. Everything here belongs on the main thread.
+pub extern service Cocoa {
+    fn load_library(@ptr path: [u8], mode: i32) -> u64 = "dlopen"
+    fn class_named(@ptr name: [u8]) -> u64 = "objc_getClass"
+    fn selector(@ptr name: [u8]) -> u64 = "sel_registerName"
+    fn send(to: u64, what: u64) -> u64 = "objc_msgSend"
+    fn send_one(to: u64, what: u64, a: u64) -> u64 = "objc_msgSend"
+    fn send_two(to: u64, what: u64, a: u64, b: u64) -> u64 = "objc_msgSend"
+    fn send_three(to: u64, what: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend"
+    fn send_four(to: u64, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 = "objc_msgSend"
+    fn send_text(to: u64, what: u64, @ptr a: [u8]) -> u64 = "objc_msgSend"
+    fn send_number(to: u64, what: u64, a: f64) -> u64 = "objc_msgSend"
+    fn new_pool() -> u64 = "objc_autoreleasePoolPush"
+    fn end_pool(pool: u64) = "objc_autoreleasePoolPop"
+}
+
+/// Sends an object a message without anything else in it. `name` ends with a 0.
+fn tell(to: u64, name: [u8]) -> u64 needs { Cocoa } { Cocoa.send(to, Cocoa.selector(name)) }
+
+/// Whether someone can see any part of this program's windows. Others can be in front of them, for example.
+pub fn is_in_sight() -> bool needs { Cocoa } {
+    let pool = Cocoa.new_pool()
+    defer Cocoa.end_pool(pool)
+    let app = tell(Cocoa.class_named(b"NSApplication\0"), b"sharedApplication\0")
+    // NSApplicationOcclusionStateVisible
+    tell(app, b"occlusionState\0") & 2 != 0
+}
+
+/// Whether the Mac is in dark mode. This only knows once AppKit is there, so once a window is open.
+pub fn is_dark() -> bool needs { Cocoa, Sys } {
+    let pool = Cocoa.new_pool()
+    defer Cocoa.end_pool(pool)
+    let app = tell(Cocoa.class_named(b"NSApplication\0"), b"sharedApplication\0")
+    let name = tell(tell(app, b"effectiveAppearance\0"), b"name\0")
+    // Such as NSAppearanceNameDarkAqua, and there's one with more contrast as well. An `NSString` is also a `CFString`.
+    std.text.contains(text_of(name), "Dark")
+}

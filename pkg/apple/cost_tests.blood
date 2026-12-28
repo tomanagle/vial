@@ -1,0 +1,16 @@
+namespace apple
+
+test "a program's memory and time" {
+    provide { std.sys.Host, Processes } {
+        let me = std.sys.Process.pid().to_i32()
+        let before = cost_of(me) ?? return assert false
+        assert before.memory > 500000 && before.memory < 2000000000
+        // Work for a while, and see that this much of it was counted.
+        let start = std.sys.Clock.now()
+        let sum: u64 = 0
+        while std.sys.Clock.now() - start < 60000000 { sum = sum.wrapping_mul(31).wrapping_add(7) }
+        let worked = (cost_of(me) ?? return assert false).worked - before.worked
+        assert sum != 1 && worked > 20000000 && worked < 1500000000
+        assert cost_of(-5) is .None
+    }
+}

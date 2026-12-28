@@ -1,0 +1,117 @@
+namespace apple
+
+// An item in the menu bar, with a menu. macOS wants an object with a method of its own for each click, but any method that takes
+// one object will do: here it's the one that adds something to an array. So a click leaves what was clicked in the array, and
+// we need neither a class nor functions that macOS calls.
+
+/// Must be used on the main thread, by a program that has nothing else to do.
+pub struct StatusItem {
+    priv app: u64
+    priv button: u64
+    priv item: u64
+    /// Where clicks end up.
+    priv clicks: u64
+}
+
+/// A line of the menu. Without a `title`, it separates others.
+pub struct Entry {
+    title: str
+    /// In grey, at the right.
+    note: str
+    enabled: bool
+}
+
+pub fn Entry.line() -> Entry { Entry { title: "", note: "", enabled: false } }
+
+/// A string that macOS throws away with the pool.
+priv fn text(words: str) -> u64 needs { Cocoa } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(words)
+    bytes.push_str("\0")
+    Cocoa.send_text(Cocoa.class_named(b"NSString\0"), Cocoa.selector(b"stringWithUTF8String:\0"), bytes.view_of())
+}
+
+priv fn with(to: u64, name: [u8], a: u64) -> u64 needs { Cocoa } { Cocoa.send_one(to, Cocoa.selector(name), a) }
+
+/// Puts an item into the menu bar. `symbol` is one of macOS's own, and `name` is for people who can't see it.
+pub fn StatusItem.show(symbol: str, name: str) -> Option<StatusItem> needs { Cocoa } {
+    let _ = Cocoa.load_library(b"/System/Library/Frameworks/AppKit.framework/AppKit\0", 1)
+    let app = tell(Cocoa.class_named(b"NSApplication\0"), b"sharedApplication\0")
+    if app == 0 { return .None }
+    let pool = Cocoa.new_pool()
+    defer Cocoa.end_pool(pool)
+    // NSApplicationActivationPolicyAccessory: neither in the Dock nor with menus at the left.
+    let _ = with(app, b"setActivationPolicy:\0", 1)
+    // NSSquareStatusItemLength
+    let item = tell(Cocoa.send_number(tell(Cocoa.class_named(b"NSStatusBar\0"), b"systemStatusBar\0"), Cocoa.selector(b"statusItemWithLength:\0"), -2.0), b"retain\0")
+    let button = tell(item, b"button\0")
+    if button == 0 { return .None }
+    let clicks = tell(Cocoa.class_named(b"NSMutableArray\0"), b"new\0")
+    let image = Cocoa.send_two(Cocoa.class_named(b"NSImage\0"), Cocoa.selector(b"imageWithSystemSymbolName:accessibilityDescription:\0"), text(symbol), text(name))
+    if image == 0 { let _ = with(button, b"setTitle:\0", text(name)) } else { let _ = with(button, b"setImage:\0", image) }
+    let _ = with(button, b"setTarget:\0", clicks)
+    let _ = with(button, b"setAction:\0", Cocoa.selector(b"addObject:\0"))
+    // NSEventMaskLeftMouseDown and NSEventMaskRightMouseDown: a menu opens as soon as someone presses.
+    let _ = with(button, b"sendActionOn:\0", 2 | 8)
+    let _ = tell(app, b"finishLaunching\0")
+    .Some(StatusItem { app, button, item, clicks })
+}
+
+/// Waits until someone clicks the item. That costs nothing.
+pub fn StatusItem.wait(s: StatusItem) needs { Cocoa } {
+    while tell(s.clicks, b"count\0") == 0 {
+        let pool = Cocoa.new_pool()
+        let forever = tell(Cocoa.class_named(b"NSDate\0"), b"distantFuture\0")
+        let event = Cocoa.send_four(s.app, Cocoa.selector(b"nextEventMatchingMask:untilDate:inMode:dequeue:\0"), std.u64.MAX, forever, text("kCFRunLoopDefaultMode"), 1)
+        if event != 0 { let _ = with(s.app, b"sendEvent:\0", event) }
+        Cocoa.end_pool(pool)
+    }
+    let _ = tell(s.clicks, b"removeAllObjects\0")
+}
+
+/// Shows a menu below the item until someone chooses something or closes it. Returns the number of the entry.
+pub fn StatusItem.choose(s: StatusItem, entries: Vec<Entry>) -> Option<u64> needs { Cocoa } {
+    let pool = Cocoa.new_pool()
+    defer Cocoa.end_pool(pool)
+    let menu = tell(tell(Cocoa.class_named(b"NSMenu\0"), b"new\0"), b"autorelease\0")
+    let _ = with(menu, b"setAutoenablesItems:\0", 0)
+    let _ = Cocoa.send_number(menu, Cocoa.selector(b"setMinimumWidth:\0"), 230.0)
+    let kind = Cocoa.class_named(b"NSMenuItem\0")
+    for n in 0..entries.len() {
+        let e = entries[n]
+        if e.title.is_empty() {
+            let _ = with(menu, b"addItem:\0", tell(kind, b"separatorItem\0"))
+            continue
+        }
+        let item = tell(tell(kind, b"new\0"), b"autorelease\0")
+        let _ = with(item, b"setTitle:\0", text(e.title))
+        let _ = with(item, b"setTag:\0", n)
+        let _ = with(item, b"setEnabled:\0", if e.enabled { 1 } else { 0 })
+        let _ = with(item, b"setTarget:\0", s.clicks)
+        let _ = with(item, b"setAction:\0", Cocoa.selector(b"addObject:\0"))
+        if !e.note.is_empty() {
+            let badge = tell(with(tell(Cocoa.class_named(b"NSMenuItemBadge\0"), b"alloc\0"), b"initWithString:\0", text(e.note)), b"autorelease\0")
+            let _ = with(item, b"setBadge:\0", badge)
+        }
+        let _ = with(menu, b"addItem:\0", item)
+    }
+    // With a menu, a click on the button shows that until it's closed. Later clicks should come to us again.
+    let _ = with(s.item, b"setMenu:\0", menu)
+    let _ = with(s.button, b"performClick:\0", 0)
+    let _ = with(s.item, b"setMenu:\0", 0)
+    let chosen = tell(s.clicks, b"lastObject\0")
+    let number: Option<u64> = if chosen == 0 || chosen == s.button { .None } else { .Some(tell(chosen, b"tag\0")) }
+    let _ = tell(s.clicks, b"removeAllObjects\0")
+    number
+}
+
+/// Tells someone that something didn't work, and waits until they've read it.
+pub fn StatusItem.complain(s: StatusItem, title: str, why: str) needs { Cocoa } {
+    let pool = Cocoa.new_pool()
+    defer Cocoa.end_pool(pool)
+    let _ = with(s.app, b"activateIgnoringOtherApps:\0", 1)
+    let alert = tell(tell(Cocoa.class_named(b"NSAlert\0"), b"new\0"), b"autorelease\0")
+    let _ = with(alert, b"setMessageText:\0", text(title))
+    let _ = with(alert, b"setInformativeText:\0", text(why))
+    let _ = tell(alert, b"runModal\0")
+}

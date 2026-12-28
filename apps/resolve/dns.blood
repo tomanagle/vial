@@ -1,0 +1,113 @@
+namespace resolve
+
+/// Apple's `dns_sd.h`, and what it takes to get answers out of its callback.
+pub shareable extern service Dns {
+    fn connect(mut connection: u64) -> i32 = "DNSServiceCreateConnection"
+    fn descriptor(connection: u64) -> i32 = "DNSServiceRefSockFD"
+    /// Calls `record_found` for everything that arrived.
+    fn process(connection: u64) -> i32 = "DNSServiceProcessResult"
+    fn query(mut ref: u64, flags: u32, interface: u32, @ptr name: [u8], kind: u16, class: u16, found: std.ffi.CFn<u64>, block: u64) -> i32 = "DNSServiceQueryRecord"
+    fn forget(ref: u64) = "DNSServiceRefDeallocate"
+
+    fn length(text: u64) -> u64 = "strlen"
+    fn copy(to: u64, from: u64, size: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u64], size: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
+    fn mmap(at: u64, size: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn munmap(at: u64, size: u64) -> i32 = "munmap"
+    fn load(at: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn store(at: u64, value: u64, order: i32) = "__atomic_store_8"
+}
+
+shareable extern service Callback { @c_symbol("vial_record_found") fn record_found() -> std.ffi.CFn<u64>; }
+
+/// Memory that answers are kept in until we get to them. It starts with how much of it is in use, and
+/// where to put whether another answer follows. Then come the answers: `HEAD` bytes, a name, and the
+/// record's data.
+const BLOCK: u64 = 131072
+const START: u64 = 16
+const HEAD: u64 = 32
+
+/// Asks for answers that have run out too, if macOS still has some, while it looks for new ones. It
+/// marks them the same way.
+const EXPIRED: u32 = 0x80000000
+
+fn new_block(more: u64) -> Option<u64> needs { Dns } {
+    let (read_write, private_anonymous): (i32, i32) = (3, 0x1002)
+    let at = Dns.mmap(0, BLOCK, read_write, private_anonymous, -1, 0)
+    if at == std.u64.MAX { return .None }
+    if more != 0 { Dns.store(at, START, 0) }
+    Dns.store(at + 8, more, 0)
+    .Some(at)
+}
+
+fn free_block(at: u64) needs { Dns } { let _ = Dns.munmap(at, BLOCK) }
+
+/// macOS calls this for each record it found, and when there are none. `context` is our block.
+@c_fn("vial_record_found")
+priv fn record_found(
+    _ref: u64
+    flags: u32
+    _interface: u32
+    error: i32
+    name: u64
+    kind: u16
+    class: u16
+    size: u16
+    data: u64
+    ttl: u32
+    block: u64
+) {
+    provide { Dns } {
+        Dns.store(Dns.load(block + 8, 0), (flags & 1).to_u64(), 0)
+        let used = Dns.load(block, 0)
+        let name_size: u64 = if name == 0 { 0 } else { Dns.length(name) }
+        let data_size: u64 = if data == 0 { 0 } else { size.to_u64() }
+        let end = used + HEAD + name_size + data_size
+        if end > BLOCK { return }
+        let _ = Dns.copy_in(block + used, [
+            error.cast_unsigned().to_u64() | (flags & EXPIRED).to_u64() << 1, kind.to_u64() << 16 | class.to_u64(), ttl.to_u64(), name_size << 32 | data_size
+        ], HEAD)
+        if name_size > 0 { let _ = Dns.copy(block + used + HEAD, name, name_size) }
+        if data_size > 0 { let _ = Dns.copy(block + used + HEAD + name_size, data, data_size) }
+        Dns.store(block, end, 0)
+    }
+}
+
+/// What `record_found` was told.
+struct Found {
+    error: i32
+    /// It was right once. macOS is still looking for a new one.
+    expired: bool
+    name: Vec<u8>
+    kind: u16
+    class: u16
+    ttl: u32
+    data: Vec<u8>
+}
+
+fn read_block(block: u64) -> Vec<Found> needs { Dns } {
+    let end = Dns.load(block, 0)
+    let bytes = std.bytes.Bytes.zeroed(end)
+    let _ = Dns.copy_out(mut bytes.slice_mut(0, end), block, end)
+    let out: Vec<Found> = []
+    let at = START
+    while at + HEAD <= end {
+        let b = bytes.view_of()
+        let what = std.bytes.load_u64_le(b, at + 8)
+        let sizes = std.bytes.load_u64_le(b, at + 24)
+        let name_at = at + HEAD
+        let data_at = name_at + (sizes >> 32)
+        out.push(Found {
+            error: std.bytes.load_u32_le(b, at).cast_signed()
+            expired: std.bytes.load_u32_le(b, at + 4) != 0
+            name: b[name_at..data_at].to_vec()
+            kind: (what >> 16).to_u16()
+            class: (what & 0xffff).to_u16()
+            ttl: std.bytes.load_u32_le(b, at + 16)
+            data: b[data_at..data_at + (sizes & 0xffffffff)].to_vec()
+        })
+        at = data_at + (sizes & 0xffffffff)
+    }
+    out
+}
