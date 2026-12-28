@@ -288,6 +288,7 @@ priv fn Engine.answer_find(mut e: Engine, secure: bool, name: str) -> (str, str)
 }
 
 /// Where a browser gets to for a container. With `sealed`, the container has a certificate of its own.
+@derive(Copy)
 struct WebDoor { ip: u32, port: u16, sealed: bool }
 
 priv fn Engine.find_door(e: Engine, c: u64, secure: bool) -> WebDoor needs { linux.Sys } fails { Problem } {

@@ -2,7 +2,6 @@ namespace desktop
 
 // Colours and sizes, as in `docs/ui.html`.
 
-@derive(Copy)
 struct Look {
     dark: bool
     background: ui.Color

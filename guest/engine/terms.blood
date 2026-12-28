@@ -114,8 +114,7 @@ fn Terms.record(t: Terms, raw: str) -> str fails { Problem } {
     let copied = try {
         while cursor.next_field()? is .Some(f) {
             let name = f.key_str()?
-            let managed = false
-            for (key, _) in fields { if key == name { managed = true; break } }
+            let managed = for (key, _) in fields { if key == name { break true } } else { false }
             if managed { continue }
             let value = std.bytes.to_str(f.value.raw()?) ?? "null"
             out.push("${std.json.encode(name)}:$value,")

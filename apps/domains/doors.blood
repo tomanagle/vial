@@ -2,6 +2,7 @@ namespace domains
 
 /// A port of this Mac that people reach containers by. `taken` is when another program has it, and `retry` when we try
 /// again.
+@derive(Copy)
 struct Door { port: u16, secure: bool, fd: i32, taken: bool, retry: u64 }
 
 /// A container that publishes such a port, so whatever isn't for a name goes there.

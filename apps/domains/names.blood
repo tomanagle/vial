@@ -56,6 +56,7 @@ pub fn read_hello(bytes: [u8]) -> Hello {
 priv fn size_of_hello(message: std.bytes.Bytes) -> u64 { std.bytes.load_u32_be(message.view_of(), 0).to_u64() & 0xffffff }
 
 /// Goes over parts of a message that say how long they are.
+@derive(Copy)
 priv struct Reader { at: u64, end: u64 }
 
 priv fn Reader.skip(mut r: Reader, n: u64) -> Option<u64> {

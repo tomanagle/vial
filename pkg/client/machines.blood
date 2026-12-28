@@ -11,7 +11,7 @@ pub const NOBODY_ANSWERS: str = "Vial doesn't answer. Its log is"
 pub struct Machine { id: str, names: Vec<str>, image: str, state: str, labels: Map<str, str>, ports: Vec<MachinePort> }
 
 /// A port that's also there on the Mac.
-@derive(std.Json)
+@derive(std.Json, Copy)
 @std.Json(rename_all: "PascalCase")
 pub struct MachinePort { private_port: u16 }
 

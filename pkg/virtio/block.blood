@@ -39,6 +39,7 @@ priv fn Bell.wait(b: Bell) {
 }
 
 /// What the workers share.
+@derive(Copy)
 struct Work {
     queue: Queue
     /// How many requests were taken and not handed back yet, and how many of those shouldn't take long.

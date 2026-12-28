@@ -5,6 +5,7 @@ namespace apple
 // we need neither a class nor functions that macOS calls.
 
 /// Must be used on the main thread, by a program that has nothing else to do.
+@derive(Copy)
 pub struct StatusItem {
     priv app: u64
     priv button: u64

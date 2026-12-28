@@ -8,6 +8,7 @@ namespace agent
 // sleep, we mention at once whatever comes. Until then, now and then is enough.
 
 /// A project that sleeps, or would.
+@derive(Copy)
 struct Sleeper {
     /// The group of its containers' links.
     group: u32

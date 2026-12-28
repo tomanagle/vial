@@ -423,7 +423,7 @@ struct CheckView { exit_code: i64, output: str }
 @std.Json(rename_all: "PascalCase")
 struct ConfigView { exposed_ports: Option<Map<str, Nothing>> }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 struct Nothing {}
 
 @derive(std.Json)

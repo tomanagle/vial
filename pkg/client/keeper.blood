@@ -238,7 +238,7 @@ priv struct NewShell { cmd: Vec<str>, attach_stdin: bool, attach_stdout: bool, a
 @std.Json(rename_all: "PascalCase")
 pub struct Made { id: str }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 @std.Json(rename_all: "PascalCase")
 pub struct Ended { exit_code: Option<i64> }
 
@@ -258,7 +258,7 @@ priv struct VolumesUse { items: Option<Vec<Volume>> }
 @std.Json(rename_all: "PascalCase")
 priv struct Volume { name: str, usage_data: Option<Usage> }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 @std.Json(rename_all: "PascalCase")
 priv struct Usage { size: i64 }
 

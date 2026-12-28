@@ -18,8 +18,8 @@ fn Engine.answer(mut e: Engine, n: u64, r: http1.Request, body: std.bytes.Bytes)
         fail problem(503, e.inventory.warnings[0])
     }
     if path.len() > 2 && path[0] == "vial" && path[1] == "machines" {
-        for _ in 0..2 { let _ = path.remove(0) ?? "" }
-        e.answer_about_machines(n, r, t, path, body)?
+        let machine_path = [path[i].clone() for i in 2..path.len()]
+        e.answer_about_machines(n, r, t, machine_path, body)?
         return
     }
     let rest: Vec<str> = []

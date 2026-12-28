@@ -75,7 +75,7 @@ fn Engine.overview(e: Engine) -> Overview needs { std.sys.Fs, std.sys.Clock } {
         }
         out.projects[at].containers.push(e.container_view(c))
     }
-    for p in 0..out.projects.len() { out.projects[p].containers.sort_by { a, b => a.name.cmp(b.name) } }
+    for project in mut out.projects { project.containers.sort_by { a, b => a.name.cmp(b.name) } }
     out.projects.sort_by { a, b => a.facts.name.cmp(b.facts.name) }
     out
 }

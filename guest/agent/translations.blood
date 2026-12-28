@@ -119,6 +119,7 @@ struct Keeper {
 }
 
 /// FEX at work.
+@derive(Copy)
 struct Job { process: i32, program: Program, started: u64 }
 
 const FOLDER: str = "/data/translations"
@@ -315,6 +316,7 @@ priv fn Keeper.accept(mut k: Keeper, program: Program) -> u64 needs { linux.Sys 
 }
 
 /// The start of a file with translations. The table that comes next says where to find the translation for a position.
+@derive(Copy)
 struct Head { key: u64, size: u64, slots: u64 }
 
 const HEAD: u64 = 24

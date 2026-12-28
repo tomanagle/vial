@@ -14,8 +14,7 @@ fn plan_names(images: Vec<Image>, at: u64, move target: Image) -> Vec<ImageChang
     let changes: Vec<ImageChange> = []
     for n in 0..images.len() {
         if n == at { continue }
-        let moved = false
-        for name in target.names { if images[n].names.contains(name) { moved = true; break } }
+        let moved = for name in target.names { if images[n].names.contains(name) { break true } } else { false }
         if !moved { continue }
         let other = images[n].clone()
         for name in target.names { other.drop_name(name) }
