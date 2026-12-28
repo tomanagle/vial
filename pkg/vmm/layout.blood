@@ -1,0 +1,55 @@
+namespace vmm
+
+/// Where the guest finds each part of the machine. The device tree tells Linux the same story.
+const GIC_DISTRIBUTOR: u64 = 0x08000000
+const GIC_DISTRIBUTOR_SIZE: u64 = 0x10000
+const GIC_REDISTRIBUTORS: u64 = 0x10000000
+/// macOS reserves this much whatever the number of CPUs.
+const GIC_REDISTRIBUTORS_SIZE: u64 = 0x2000000
+const UART: u64 = 0x09000000
+const RTC: u64 = 0x09010000
+/// Virtio devices follow each other from here, `DEVICE_SIZE` apart.
+const VIRTIO: u64 = 0x0a000000
+const DEVICE_SIZE: u64 = 0x1000
+const RAM: u64 = 0x40000000
+
+/// Interrupt lines, counted from the GIC's first device interrupt.
+const UART_LINE: u32 = 1
+const RTC_LINE: u32 = 2
+const VIRTIO_LINE: u32 = 16
+/// The GIC numbers its first device interrupt 32.
+const FIRST_LINE: u32 = 32
+
+/// How many virtio devices fit in the space set aside for them.
+const VIRTIO_MAX: u64 = 32
+
+/// Linux wants its image, and likes the rest, on 2 MB boundaries.
+const BIG_PAGE: u64 = 0x200000
+
+/// The affinity that names CPU `index` in `MPIDR_EL1`, the device tree and power calls.
+/// The GIC can address only 16 CPUs at the lowest level.
+pub fn affinity(index: u32) -> u32 { (index / 16) << 8 | index % 16 }
+
+/// The CPU that `affinity` names, or `.None` when it's not one of `count`.
+pub fn cpu_at(affinity: u64, count: u32) -> Option<u32> {
+    let low = affinity & 0xff
+    let high = affinity >> 8 & 0xff
+    if affinity & 0xffffff > 0xffff || affinity >> 32 != 0 || low > 15 { return .None }
+    let index = high * 16 + low
+    if index < count { .Some(index.to_u32()) } else { .None }
+}
+
+/// Rounds up to a multiple of `size`, which must be a power of two.
+priv fn align_up(at: u64, size: u64) -> u64 { (at + size - 1) & ~(size - 1) }
+
+/// `v` in lowercase hexadecimal, without leading zeros.
+pub fn hex(v: u64) -> str {
+    let digits = std.bytes.Bytes.new()
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        let digit = v >> shift & 15
+        if digit != 0 || digits.len() > 0 || shift == 0 { digits.push_byte(std.enc.hex_digit_lower(digit)) }
+    }
+    digits.into_str_lossy()
+}

@@ -1,0 +1,56 @@
+namespace vmm
+
+/// What the guest did to make the CPU stop, read from its `ESR_EL2`.
+@derive(Copy, Eq)
+pub enum Trap {
+    Load { size: u32, reg: u32, signed: bool, wide: bool }
+    Store { size: u32, reg: u32 }
+    /// `hvc`, which leaves the guest already past the instruction.
+    Hypercall
+    /// `smc`, which doesn't.
+    SecureCall
+    SysRead { reg: u32 }
+    SysWrite
+    Wait
+    Other { class: u32 }
+}
+
+/// Reading or writing this register number means the zero register.
+pub const ZERO_REG: u32 = 31
+
+pub fn Trap.parse(syndrome: u64) -> Trap {
+    let class = (syndrome >> 26 & 0x3f).to_u32()
+    match class {
+        0x01 => .Wait
+        0x16 => .Hypercall
+        0x17 => .SecureCall
+        0x18 => {
+            if syndrome & 1 == 1 { .SysRead { reg: (syndrome >> 5 & 31).to_u32() } } else { .SysWrite }
+        }
+        0x24 => {
+            // The CPU describes the access only for plain loads and stores of one register.
+            if syndrome >> 24 & 1 == 0 { return .Other { class } }
+            let size: u32 = 1 << (syndrome >> 22 & 3).to_u32()
+            let reg = (syndrome >> 16 & 31).to_u32()
+            if syndrome >> 6 & 1 == 1 {
+                .Store { size, reg }
+            } else {
+                .Load { size, reg, signed: syndrome >> 21 & 1 == 1, wide: syndrome >> 15 & 1 == 1 }
+            }
+        }
+        _ => .Other { class }
+    }
+}
+
+/// Whether the guest used an address where it has no memory, or no right to it.
+pub fn is_fault(syndrome: u64) -> bool { (syndrome >> 26 & 0x3f) is 0x20 | 0x24 }
+
+/// The value a load of `size` bytes leaves in its register.
+priv fn extend(value: u64, size: u32, signed: bool, wide: bool) -> u64 {
+    if size >= 8 { return value }
+    let bits = size * 8
+    let low = value & ((1 << bits.to_u64()) - 1)
+    if !signed || low >> (bits - 1).to_u64() == 0 { return low }
+    let filled = low | ~((1 << bits.to_u64()) - 1)
+    if wide { filled } else { filled & 0xffffffff }
+}

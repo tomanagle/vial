@@ -1,0 +1,34 @@
+namespace viald
+
+layer Working: hv.Prober {
+    fn probe() -> hv.Probe { hv.Probe { max_vcpus: 8, ipa_bits: 36, answer: 42 } }
+}
+
+layer WrongAnswer: hv.Prober {
+    fn probe() -> hv.Probe { hv.Probe { max_vcpus: 8, ipa_bits: 36, answer: 7 } }
+}
+
+layer Unsigned: hv.Prober {
+    fn probe() -> hv.Probe fails { hv.Error } { fail .Denied }
+}
+
+test "check passes when the guest answers" {
+    provide { Working } { assert check() is .Ready { .. } }
+}
+
+test "check fails on a wrong answer" {
+    provide { WrongAnswer } { assert check() is .Broken { .. } }
+}
+
+test "check fails when macOS denies access" {
+    provide { Unsigned } { assert check() is .Broken { .. } }
+}
+
+test "ports are read as a port and a path" {
+    let ports = parse_ports(["1024=/tmp/a=b.sock", "0=x"]) ?? []
+    assert ports.len() == 2
+    assert ports[0].0 == 1024 && ports[0].1 == "/tmp/a=b.sock"
+    for bad in ["1024", "=/x", "abc=/x", "1024=", "4294967296=/x", "-1=/x"] {
+        assert parse_ports([bad.clone()]) is .None
+    }
+}

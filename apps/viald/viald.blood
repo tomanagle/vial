@@ -1,0 +1,143 @@
+namespace viald
+
+/// The background service. For now it can only check this Mac and boot a test machine.
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Create a small virtual machine to confirm this Mac can run Vial")
+    Check
+    @cli.Command(help: "Boot a Linux machine, with its console on standard output")
+    Boot {
+        @cli.Command(value_name: "PATH", help: "Uncompressed arm64 kernel image")
+        kernel: str
+        @cli.Command(value_name: "PATH", help: "Archive with the first root filesystem, unless a disk holds it")
+        initrd: Option<str>
+        @cli.Command(default: "4", value_name: "N", help: "CPUs to give the machine")
+        cpus: u32
+        @cli.Command(default: "1024", value_name: "MB", help: "Memory to give the machine")
+        memory: u32
+        @cli.Command(value_name: "MB", help: "How much of it Linux starts with. It takes the rest when it needs it")
+        first_memory: Option<u32>
+        @cli.Command(value_name: "PATH", help: "File to use as a disk; repeat for more")
+        disk: Vec<str>
+        @cli.Command(value_name: "PATH", help: "The same for one that never changes. These come before the others")
+        image: Vec<str>
+        @cli.Command(value_name: "PORT=PATH", help: "Make a Unix socket that leads to a vsock port in the machine; repeat for more")
+        socket: Vec<str>
+        @cli.Command(value_name: "PORT=PATH", help: "Start a program for each connection from the machine to a vsock port of this Mac; repeat for more")
+        service: Vec<str>
+        @cli.Command(value_name: "PORT", help: "Let the machine use this Mac's network through a vsock port of this Mac")
+        network: Option<u32>
+        @cli.Command(help: "Let the machine use this Mac's files, with your rights")
+        share: bool
+        @cli.Command(value_name: "FOLDER", help: "Let the machine use this Mac's graphics chip, through the programs in this folder")
+        graphics: Option<str>
+        @cli.Command(default: "", value_name: "WORDS", help: "More words for the kernel command line")
+        append: str
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        provide { hv.Sys, hv.Watches, sharefs.Mac, sharefs.Events, hv.Prober.Live, std.tasks.PoolTasks } { run(std.os.args())? }
+    }
+}
+
+fn run(args: Vec<str>) -> u8
+    needs {
+        hv.Prober, hv.Sys, sharefs.Mac, sharefs.Events, std.sys.Fs, std.sys.Net, std.sys.Unix, bus.Watch, std.sys.Process
+        std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+    }
+    fails { std.sys.IoError }
+{
+    let command = try { cli.parse<Command>(args)? } catch { usage => return cli.report(usage) }
+    hv.raise_file_limit()
+    let verdict = match command {
+        .Check => check()
+        .Boot { kernel, initrd, cpus, memory, first_memory, disk, image, socket, service, network, share, graphics, append } => {
+            let disks = image.map { path => vmm.Disk { path: path.clone(), read_only: true } }
+            for path in disk { disks.push(vmm.Disk { path: path.clone(), read_only: false }) }
+            let services: Vec<virtio.Service> = (parse_ports(service) ?? return badly_used("--service", "3128=/usr/local/bin/fetch")).map { p =>
+                virtio.Service.Program { port: p.0, words: [p.1.clone()] }
+            }
+            if network is .Some(port) { services.push(.Network { port }) }
+            boot(vmm.Config {
+                kernel
+                initrd
+                // After a mistake in the kernel, Linux would go on without the program that ran into it, but with its
+                // locks. Then everything hangs, or wrong memory gets to the disk. So the machine ends, and we say so.
+                command_line: "console=ttyAMA0 oops=panic panic=-1 ${hv.KERNEL_WORDS} $append"
+                cpus
+                memory: hv.whole_pieces(memory.to_u64() * 1048576)
+                first_memory: (first_memory ?? memory).to_u64() * 1048576
+                disks
+                sockets: (parse_ports(socket) ?? return badly_used("--socket", "1024=/tmp/echo.sock")).map { p =>
+                    vmm.Socket { port: p.0, path: p.1.clone() }
+                }
+                share
+                services
+                graphics: graphics.map { move folder => graphics_in(folder) }
+            })
+        }
+    }
+    match verdict {
+        .Ready { message } => {
+            std.sys.Stdio.write_out("$message\n")?
+            0
+        }
+        .Broken { message } => {
+            std.sys.Stdio.eprintln("viald: $message")
+            1
+        }
+    }
+}
+
+priv fn badly_used(option: str, example: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("viald: $option takes a port and a path, such as $example")
+    2
+}
+
+/// Reads `PORT=PATH` arguments. `.None` when one is malformed.
+pub fn parse_ports(args: [str]) -> Option<Vec<(u32, str)>> {
+    let out: Vec<(u32, str)> = []
+    for arg in args {
+        let at = arg.find("=") ?? return .None
+        let port = std.num.parse_u32(arg[0..at]) ?? return .None
+        let path = arg[at + 1..arg.len()].clone()
+        if path.is_empty() { return .None }
+        out.push((port, path))
+    }
+    .Some(out)
+}
+
+pub enum Verdict { Ready { message: str }, Broken { message: str } }
+
+/// Runs a tiny guest to find out whether Vial can work on this Mac.
+pub fn check() -> Verdict needs { hv.Prober } {
+    try {
+        let p = hv.Prober.probe()?
+        if p.answer == 42 {
+            Verdict.Ready { message: "ok: virtual machines work (up to ${p.max_vcpus} CPUs, ${p.ipa_bits}-bit guest addresses)" }
+        } else {
+            Verdict.Broken { message: "the test guest returned ${p.answer} instead of 42" }
+        }
+    } catch {
+        e => Verdict.Broken { message: hv.Error.explain(e) }
+    }
+}
+
+priv fn boot(config: vmm.Config) -> Verdict
+    needs {
+        hv.Sys, sharefs.Mac, sharefs.Events, std.sys.Fs, std.sys.Net, std.sys.Unix, bus.Watch, std.sys.Process
+        std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+    }
+{
+    try {
+        match vmm.run(config)? {
+            .PoweredOff => Verdict.Ready { message: "ok: the machine powered off" }
+            .Restarted => Verdict.Broken { message: "the machine restarted, which Linux does after a crash" }
+            .Crashed { why } => Verdict.Broken { message: "the machine crashed: $why" }
+        }
+    } catch {
+        e => Verdict.Broken { message: vmm.Error.explain(e) }
+    }
+}

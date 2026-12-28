@@ -1,0 +1,10 @@
+Package {
+    name: "viald"
+    entry: "viald.main"
+    deps: [
+        Dep { name: "hv", allow_ffi: true }
+        Dep { name: "sharefs", allow_ffi: true }
+        Dep { name: "virtio", allow_ffi: true }
+        Dep { name: "vmm", allow_ffi: true }
+    ]
+}

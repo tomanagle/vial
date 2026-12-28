@@ -1,0 +1,11 @@
+Package {
+    name: "vmm"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bus" }
+        Dep { name: "hv", allow_ffi: true }
+        Dep { name: "virtio" }
+        Dep { name: "gpu" }
+        Dep { name: "sharefs", allow_ffi: true }
+    ]
+}

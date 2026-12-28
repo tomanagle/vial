@@ -1,0 +1,22 @@
+namespace vmm
+
+/// What the header of an arm64 Linux `Image` says about loading it.
+@derive(Copy, Eq)
+pub struct Image {
+    /// How far above a 2 MB boundary the image goes.
+    pub offset: u64
+    /// Memory the kernel needs from there, which is more than the file holds.
+    pub size: u64
+}
+
+pub const IMAGE_HEADER: u64 = 64
+/// `ARM\x64`
+const IMAGE_MAGIC: u32 = 0x644d5241
+
+/// Reads the header, or `.None` when this isn't an arm64 kernel.
+pub fn Image.parse(header: [u8]) -> Option<Image> {
+    if header.len() < IMAGE_HEADER || std.bytes.load_u32_le(header, 56) != IMAGE_MAGIC { return .None }
+    let image = Image { offset: std.bytes.load_u64_le(header, 8), size: std.bytes.load_u64_le(header, 16) }
+    if image.offset >= BIG_PAGE || image.size == 0 { return .None }
+    .Some(image)
+}

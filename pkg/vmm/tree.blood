@@ -1,0 +1,108 @@
+namespace vmm
+
+/// Writes a flattened device tree, the format Linux reads to learn what hardware it has.
+/// Open nodes with `begin` and close them with `end`, properties first.
+pub struct Tree {
+    priv nodes: std.bytes.Bytes
+    priv names: std.bytes.Bytes
+    priv known: std.Map<str, u32>
+}
+
+const TREE_MAGIC: u32 = 0xd00dfeed
+const TREE_VERSION: u32 = 17
+const OLDEST_READER: u32 = 16
+const HEADER_SIZE: u64 = 40
+/// The list of reserved memory is always empty, which takes one all-zero entry.
+const RESERVED_SIZE: u64 = 16
+
+const NODE_BEGIN: u32 = 1
+const NODE_END: u32 = 2
+const PROPERTY: u32 = 3
+const TREE_END: u32 = 9
+
+pub fn Tree.new() -> Tree {
+    Tree { nodes: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), known: std.Map.new<str, u32>() }
+}
+
+pub fn Tree.begin(mut t: Tree, name: str) {
+    t.nodes.push_u32_be(NODE_BEGIN)
+    push_text(mut t.nodes, name)
+    pad(mut t.nodes)
+}
+
+pub fn Tree.end(mut t: Tree) { t.nodes.push_u32_be(NODE_END) }
+
+/// A property that says something by being there.
+pub fn Tree.flag(mut t: Tree, name: str) { t.header(name, 0) }
+
+pub fn Tree.cells(mut t: Tree, name: str, values: [u32]) {
+    t.header(name, values.len() * 4)
+    for v in values { t.nodes.push_u32_be(v) }
+}
+
+/// 64-bit values, which take two cells each.
+pub fn Tree.wide(mut t: Tree, name: str, values: [u64]) {
+    t.header(name, values.len() * 8)
+    for v in values { t.nodes.push_u64_be(v) }
+}
+
+pub fn Tree.text(mut t: Tree, name: str, value: str) {
+    t.header(name, value.len() + 1)
+    push_text(mut t.nodes, value)
+    pad(mut t.nodes)
+}
+
+pub fn Tree.texts(mut t: Tree, name: str, values: [str]) {
+    let size: u64 = 0
+    for v in values { size += v.len() + 1 }
+    t.header(name, size)
+    for v in values { push_text(mut t.nodes, v) }
+    pad(mut t.nodes)
+}
+
+pub fn Tree.bytes(mut t: Tree, name: str, value: [u8]) {
+    t.header(name, value.len())
+    t.nodes.push_bytes(value)
+    pad(mut t.nodes)
+}
+
+pub fn Tree.finish(move t: Tree) -> std.bytes.Bytes {
+    t.nodes.push_u32_be(TREE_END)
+    let nodes_at = HEADER_SIZE + RESERVED_SIZE
+    let names_at = nodes_at + t.nodes.len()
+    let total = names_at + t.names.len()
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(TREE_MAGIC)
+    out.push_u32_be(total.to_u32())
+    out.push_u32_be(nodes_at.to_u32())
+    out.push_u32_be(names_at.to_u32())
+    out.push_u32_be(HEADER_SIZE.to_u32())
+    out.push_u32_be(TREE_VERSION)
+    out.push_u32_be(OLDEST_READER)
+    out.push_u32_be(0)
+    out.push_u32_be(t.names.len().to_u32())
+    out.push_u32_be(t.nodes.len().to_u32())
+    out.resize(nodes_at, 0)
+    out.push_bytes(t.nodes.view_of())
+    out.push_bytes(t.names.view_of())
+    out
+}
+
+priv fn Tree.header(mut t: Tree, name: str, size: u64) {
+    let at = t.known.get(name) ?? t.names.len().to_u32()
+    if at.to_u64() == t.names.len() {
+        push_text(mut t.names, name)
+        t.known.insert(name.clone(), at)
+    }
+    t.nodes.push_u32_be(PROPERTY)
+    t.nodes.push_u32_be(size.to_u32())
+    t.nodes.push_u32_be(at)
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn pad(mut out: std.bytes.Bytes) { out.resize(align_up(out.len(), 4), 0) }

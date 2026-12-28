@@ -1,0 +1,718 @@
+namespace vmm
+
+/// A virtual machine to run.
+pub struct Config {
+    /// Path of an uncompressed arm64 kernel image.
+    pub kernel: str
+    /// Path of the archive the kernel unpacks as its first root filesystem. Without one, the command
+    /// line must name a disk to use instead.
+    pub initrd: Option<str>
+    pub command_line: str
+    pub cpus: u32
+    /// Bytes of memory. macOS hands it over only as the guest uses it.
+    pub memory: u64
+    /// How much of that Linux manages from the start. It takes the rest when it needs it, which only our own
+    /// kernel can do.
+    pub first_memory: u64
+    /// Linux names them `/dev/vda`, `/dev/vdb` and so on, in this order.
+    pub disks: Vec<Disk>
+    /// Host sockets that lead to servers in the guest.
+    pub sockets: Vec<Socket>
+    /// Whether the guest can use the Mac's files, with the rights of whoever runs us. It mounts them as
+    /// the virtio file system `mac`.
+    pub share: bool
+    /// Host programs that the guest can start by connecting to a vsock port of the host.
+    pub services: Vec<virtio.Service>
+    /// What does the work of a graphics card. Without it, the guest has none.
+    pub graphics: Option<Graphics>
+}
+
+/// Programs that have the Mac's graphics driver.
+pub struct Graphics {
+    /// How to start `virgl_render_server`.
+    pub program: Vec<str>
+    /// Path of a file with what Mesa, in the guest, wants to know about it.
+    pub abilities: str
+}
+
+/// A Unix socket at `path`, made for the machine's lifetime, that reaches vsock `port` in the guest.
+pub struct Socket {
+    pub path: str
+    pub port: u32
+}
+
+/// A file the guest sees as a disk.
+pub struct Disk {
+    pub path: str
+    pub read_only: bool
+}
+
+/// How a machine stopped.
+pub enum Ending { PoweredOff, Restarted, Crashed { why: str } }
+
+/// Why a machine could not start.
+pub enum Error {
+    Refused { step: str, error: hv.Error }
+    Unreadable { path: str, error: std.sys.IoError }
+    InUse { path: str }
+    NotAKernel { path: str }
+    TooSmall { need: u64 }
+    CpuCount { most: u64 }
+    DiskCount { most: u64 }
+    Socket { path: str, error: std.sys.IoError }
+    Events { code: i32 }
+    Entropy
+    Share { code: i32 }
+}
+
+pub fn Error.explain(e: Error) -> str {
+    match e {
+        .Refused { step, error } => "could not $step: ${hv.Error.explain(error)}"
+        .Unreadable { path, error } => "could not read $path: ${error.kind.message()}"
+        .InUse { path } => "another virtual machine is using $path"
+        .NotAKernel { path } => "$path is not an uncompressed arm64 Linux kernel"
+        .TooSmall { need } => "the kernel and its files need at least ${need / 1048576 + 1} MB of memory"
+        .CpuCount { most } => "this Mac can give a virtual machine 1 to $most CPUs"
+        .DiskCount { most } => "a virtual machine can have at most $most disks"
+        .Socket { path, error } => "could not listen on $path: ${error.kind.message()}"
+        .Events { code } => "could not wait for events: error $code"
+        .Entropy => "macOS gave no random bytes"
+        .Share { code } => "could not share the Mac's files: error $code"
+    }
+}
+
+/// One virtual CPU, as the others see it.
+struct Slot {
+    /// The framework's name for it, once it exists.
+    id: std.sync.Atomic<u64>
+    state: std.sync.Atomic<u32>
+    /// Where to start, and what to tell the code there.
+    entry: std.sync.Atomic<u64>
+    context: std.sync.Atomic<u64>
+    /// Rung to start the CPU, or to have it notice that the machine is stopping.
+    bell: std.sync.Semaphore
+}
+
+/// Asks the CPU to start at `entry`. Fails with the state it's in when it isn't off.
+priv fn Slot.start(s: Slot, entry: u64, context: u64) -> Result<(), u32> {
+    let claim = s.state.compare_exchange(CPU_OFF, CPU_STARTING, .AcqRel, .Acquire)
+    if !claim.1 { return .Err(claim.0) }
+    s.entry.store(entry, .Release)
+    s.context.store(context, .Release)
+    s.bell.release(1)
+    .Ok(())
+}
+
+priv fn Slot.created_as(s: Slot, id: u64) { s.id.store(id, .Release) }
+
+/// Sleeps until the CPU is turned on, or until `interrupt`.
+priv fn Slot.wait_for_start(s: Slot) -> Start {
+    s.bell.acquire(1)
+    s.state.store(CPU_ON, .Release)
+    Start { entry: s.entry.load(.Acquire), context: s.context.load(.Acquire) }
+}
+
+priv fn Slot.is_on(s: Slot) -> bool { s.state.load(.Relaxed) == CPU_ON }
+
+priv fn Slot.turned_off(s: Slot) { s.state.store(CPU_OFF, .Release) }
+
+/// On, off or starting, in the numbers PSCI uses.
+priv fn Slot.power_state(s: Slot) -> u64 { s.state.load(.Acquire).to_u64() }
+
+/// Wakes the CPU, or kicks it out of the guest, so that it looks at `Machine.stopping`.
+priv fn Slot.interrupt(s: Slot) needs { hv.Sys } {
+    s.bell.release(1)
+    let id = s.id.load(.Acquire)
+    if id != NO_CPU { hv.stop_cpu(id) }
+}
+
+const CPU_ON: u32 = 0
+const CPU_OFF: u32 = 1
+const CPU_STARTING: u32 = 2
+const NO_CPU: u64 = 0xffffffffffffffff
+
+/// What the CPU threads share.
+linear struct Machine {
+    slots: Vec<Slot>
+    /// Every CPU must exist before any may run.
+    created: std.sync.Barrier
+    stopping: std.sync.Atomic<bool>
+    ending: std.sync.Mutex<Option<Ending>>
+    uart: std.sync.Mutex<Uart>
+    sockets: virtio.Vsock
+    disks: Vec<virtio.Block>
+    /// The Mac's files, unless the guest can't have them.
+    shares: Vec<sharefs.Share>
+    balloon: virtio.Balloon
+    /// The graphics card, if there is one.
+    cards: Vec<gpu.Card>
+    /// How many bytes of memory the guest has.
+    memory: u64
+}
+
+/// The guest's address on its vsock.
+const GUEST_ADDRESS: u64 = 3
+/// The socket device comes before the disks.
+const FIRST_DISK: u64 = 1
+
+/// How many threads a disk has, and one that never changes. Most of them sleep unless many requests have to wait
+/// for the SSD.
+const DISK_THREADS: u64 = 8
+const IMAGE_THREADS: u64 = 1
+
+fn disk_threads(read_only: bool) -> u64 { if read_only { IMAGE_THREADS } else { DISK_THREADS } }
+
+/// How many threads do what takes long with the Mac's files. They sleep most of the time.
+const SHARE_THREADS: u64 = 4
+
+/// Device workers need this many of the threads that Blood gives a program. CPUs keep theirs for as
+/// long as the machine runs, so they can't have these.
+const WORKER_THREADS: u64 = 2
+
+/// Boots a machine and returns once it has stopped. The guest's console goes to standard output.
+/// Only one can exist in a process at a time.
+pub fn run(config: Config) -> Ending
+    needs {
+        hv.Sys, sharefs.Mac, sharefs.Events, std.sys.Fs, std.sys.Net, std.sys.Unix, bus.Watch, std.sys.Process
+        std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+    }
+    fails { Error }
+{
+    // A program that closes its socket while we write to it must not end this one.
+    std.sys.Process.ignore_sigpipe()
+    let most = std.tasks.Tasks.width() - WORKER_THREADS
+    if config.cpus == 0 || config.cpus > most { fail .CpuCount { most } }
+    // The shared files, the balloon and the graphics card come after the disks.
+    let most_disks = VIRTIO_MAX - FIRST_DISK - 3
+    if config.disks.len() > most_disks { fail .DiskCount { most: most_disks } }
+    let disks = open_disks(config.disks)?
+    defer close_disks(move disks)
+    let sockets = events(try virtio.Vsock.new(FIRST_LINE + VIRTIO_LINE, GUEST_ADDRESS))?
+    errdefer sockets.free()
+    let shares = open_share(config, FIRST_DISK + disks.len())?
+    errdefer free_shares(move shares)
+
+    let window = graphics_window(config)?
+    let cards = open_cards(config, window)?
+    errdefer free_cards(move cards)
+
+    refused("create a virtual machine", try hv.create_vm(if window.len > 0 { window.at + window.len } else { RAM + config.memory }))?
+    defer hv.destroy_vm()
+    refused("add an interrupt controller", try hv.create_gic(GIC_DISTRIBUTOR, GIC_REDISTRIBUTORS))?
+    let memory = refused("set up guest memory", try hv.Memory.reserve(RAM, config.memory))?
+    defer memory.free()
+
+    provide { hv.Mapped(memory), hv.Gic, hv.Renderers(window) } {
+        let start = load(config)?
+        let listeners = open_sockets(config.sockets)?
+        defer listeners.drain_with { move l => l.close() }
+        run_machine(config, start, disks, move sockets, listeners, move shares, move cards)
+    }
+}
+
+priv fn refused<T>(step: str, move got: Result<T, hv.Error>) -> T fails { Error } {
+    match got {
+        .Ok(v) => v
+        .Err(error) => fail .Refused { step: step.clone(), error }
+    }
+}
+
+/// Where a CPU starts, and what it finds in its first register. For the first CPU that's the
+/// address of the device tree.
+@derive(Copy)
+struct Start { entry: u64, context: u64 }
+
+/// Puts the kernel, then the device tree, then the initrd in guest memory.
+priv fn load(config: Config) -> Start needs { bus.Ram, std.sys.Fs, std.sys.Random } fails { Error } {
+    let header = std.bytes.Bytes.new()
+    let image = {
+        read_header(config.kernel, mut header)?
+        match Image.parse(header.view_of()) {
+            .Some(image) => image
+            .None => fail .NotAKernel { path: config.kernel.clone() }
+        }
+    }
+    let end = RAM + first_memory(config)
+    let entry = RAM + image.offset
+    let tree_at = align_up(entry + image.size, BIG_PAGE)
+    let initrd_at = tree_at + BIG_PAGE
+    let _ = load_file(config.kernel, entry, end)?
+    let initrd: Option<bus.Span> = match config.initrd {
+        .Some(path) => .Some(bus.Span { at: initrd_at, len: load_file(path, initrd_at, end)? })
+        .None => .None
+    }
+
+    let seed = try { std.sys.Random.bytes(72)? } catch { std.os.Errno { .. } => fail .Entropy }
+    let tree = describe(Hardware {
+        cpus: config.cpus
+        memory: first_memory(config)
+        command_line: "${config.command_line}${more_memory(config)}"
+        initrd
+        devices: card_index(config).to_u32() + if config.graphics is .Some(_) { 1 } else { 0 }
+        seed: std.bytes.Bytes.from_vec(move seed)
+    })
+    try { bus.Ram.copy_in(tree_at, tree.view_of())? } catch { _ => fail .TooSmall { need: initrd_at - RAM } }
+    Start { entry, context: tree_at }
+}
+
+/// Linux takes more memory in blocks of this size.
+const MEMORY_BLOCK: u64 = 0x8000000
+
+fn first_memory(config: Config) -> u64 {
+    let first = align_up(config.first_memory, MEMORY_BLOCK)
+    if first < config.memory { first } else { config.memory }
+}
+
+/// What to add to the kernel's command line about the memory that it can take later.
+fn more_memory(config: Config) -> str {
+    let first = first_memory(config)
+    let more = if first < config.memory { (config.memory - first) / MEMORY_BLOCK * MEMORY_BLOCK } else { 0 }
+    // What Linux keeps about a block goes into the block itself.
+    if more == 0 { "" } else { " memory_hotplug.memmap_on_memory=1 more_memory=$more@0x${hex(RAM + first)}" }
+}
+
+priv fn read_header(path: str, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, IMAGE_HEADER, mut into)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail .Unreadable { path: path.clone(), error: std.sys.io(kind, "") }
+    }
+}
+
+/// Reads all of a file into guest memory below `end`, and returns its size.
+priv fn load_file(path: str, at: u64, end: u64) -> u64 needs { bus.Ram, std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.stat_fd(fd)?.len
+        if at >= end || size > end - at { fail bus.Error.OutOfRange }
+        let done: u64 = 0
+        while done < size {
+            let n = bus.Ram.file_read(fd.borrow().raw_fd(), done, [bus.Span { at: at + done, len: size - done }])?
+            if n == 0 { fail std.sys.io(.UnexpectedEof, "") }
+            done += n
+        }
+        size
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail .Unreadable { path: path.clone(), error: std.sys.io(kind, "") }
+        bus.Error.Refused { code } => fail .Unreadable { path: path.clone(), error: std.sys.io(.Other { code }, "") }
+        bus.Error.OutOfRange => fail .TooSmall { need: at - RAM + file_size(path) }
+        bus.Error.WouldBlock => fail .Unreadable { path: path.clone(), error: std.sys.io(.WouldBlock, "") }
+    }
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }
+
+/// A disk's file, open for as long as the machine runs.
+linear struct OpenDisk {
+    fd: std.os.Fd
+    size: u64
+    read_only: bool
+}
+
+priv fn open_disks(disks: Vec<Disk>) -> Vec<OpenDisk> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let open = Vec.new_linear<OpenDisk>()
+    errdefer close_disks(move open)
+    for d in disks {
+        try {
+            let fd = std.sys.Fs.open(d.path, if d.read_only { .Read } else { .ReadWrite })?
+            errdefer std.sys.Fs.close_quiet(move fd)
+            // Two machines that write to one disk would ruin it.
+            if !lock(fd, d.read_only) { fail .InUse { path: d.path.clone() } }
+            let size = std.sys.Fs.stat_fd(fd)?.len
+            open.push_linear(OpenDisk { fd: move fd, size, read_only: d.read_only })
+        } catch {
+            std.sys.IoError { kind, path: _ } => fail .Unreadable { path: d.path.clone(), error: std.sys.io(kind, "") }
+            _ => ?
+        }
+    }
+    open
+}
+
+/// `vial` also locks a disk for a moment, to find out whether a machine has it. That's worth waiting for.
+priv fn lock(fd: std.os.Fd, shared: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..20 {
+        if (try std.sys.Fs.lock(fd, if shared { .SharedNonBlocking } else { .ExclusiveNonBlocking })) is .Ok(_) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn close_disks(move disks: Vec<OpenDisk>) needs { std.sys.Fs } {
+    disks.drain_with { move d =>
+        let OpenDisk { fd, .. } = move d
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn events<T: ?Discard>(move got: Result<T, bus.Error>) -> T fails { Error } {
+    match move got {
+        .Ok(v) => v
+        .Err(error) => fail .Events { code: error.code() }
+    }
+}
+
+priv fn open_sockets(sockets: Vec<Socket>) -> Vec<virtio.Listener>
+    needs { bus.Sockets, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { Error }
+{
+    let open = Vec.new_linear<virtio.Listener>()
+    errdefer open.drain_with { move l => l.close() }
+    for s in sockets {
+        let got = try virtio.Listener.open(s.path, s.port)
+        match move got {
+            .Ok(l) => open.push_linear(move l)
+            .Err(error) => fail .Socket { path: s.path.clone(), error }
+        }
+    }
+    open
+}
+
+/// Runs the CPUs and the devices, each on a thread of its own, until the machine stops.
+priv fn run_machine(
+    config: Config
+    start: Start
+    disks: Vec<OpenDisk>
+    move sockets: virtio.Vsock
+    listeners: Vec<virtio.Listener>
+    move shares: Vec<sharefs.Share>
+    move cards: Vec<gpu.Card>
+) -> Ending
+    needs {
+        hv.Sys, bus.Ram, bus.Irq, bus.Sockets, sharefs.Mac, sharefs.Events, std.sys.Fs, bus.Watch, bus.Graphics
+        std.sys.Stdio, std.sys.Clock, std.tasks.Tasks
+    }
+{
+    let cpus = config.cpus
+    let slots: Vec<Slot> = []
+    for i in 0..cpus {
+        slots.push(Slot {
+            id: std.sync.Atomic.new(NO_CPU)
+            state: std.sync.Atomic.new(if i == 0 { CPU_STARTING } else { CPU_OFF })
+            entry: std.sync.Atomic.new(start.entry)
+            context: std.sync.Atomic.new(start.context)
+            bell: std.sync.Semaphore.new(if i == 0 { 1 } else { 0 })
+        })
+    }
+    let blocks = Vec.new_linear<virtio.Block>()
+    for i in 0..disks.len() {
+        blocks.push_linear(virtio.Block.new(FIRST_LINE + VIRTIO_LINE + (FIRST_DISK + i).to_u32(), disks[i].size, disks[i].read_only))
+    }
+    let m = Machine {
+        memory: config.memory
+        balloon: virtio.Balloon.new(FIRST_LINE + VIRTIO_LINE + balloon_index(config).to_u32())
+        slots: move slots
+        created: std.sync.Barrier.new(cpus.to_u64())
+        stopping: std.sync.Atomic.new(false)
+        ending: std.sync.Mutex.new(Option<Ending>.None)
+        uart: std.sync.Mutex.new(Uart.new())
+        sockets: move sockets
+        disks: move blocks
+        shares: move shares
+        cards: move cards
+    }
+
+    let first_disk = cpus.to_u64() + 1
+    // Which disk each of the next threads works for.
+    let workers: Vec<u64> = []
+    for i in 0..disks.len() {
+        for _ in 0..disk_threads(disks[i].read_only) { workers.push(i) }
+    }
+    let first_helper = first_disk + workers.len()
+    let first_card = first_helper + if config.share { SHARE_THREADS + 1 } else { 0 }
+    std.tasks.parallel_for(first_card + if config.graphics is .Some(_) { 1 } else { 0 }) { i =>
+        if i < cpus.to_u64() {
+            m.cpu_thread(i.to_u32())
+        } else if i < first_disk {
+            m.serve_sockets(listeners, config.services)
+        } else if i == first_card {
+            m.serve_card()
+        } else if i == first_helper {
+            m.shares[0].watch()
+        } else if i > first_helper {
+            m.shares[0].serve(i == first_helper + 1)
+        } else {
+            let n = i - first_disk
+            m.disks[workers[n]].serve(n == 0 || workers[n - 1] != workers[n], disks[workers[n]].fd)
+        }
+    }
+
+    let Machine { ending, uart, sockets: served, disks: blocks, shares: files, balloon, cards: done, .. } = move m
+    balloon.free()
+    free_shares(move files)
+    free_cards(move done)
+    served.free()
+    blocks.drain_with { move b => b.free() }
+    let rest = std.sync.Mutex.into_inner(move uart)
+    print(rest.take_all())
+    std.sync.Mutex.into_inner(move ending) ?? Ending.PoweredOff
+}
+
+/// Which device the graphics card is: the last one.
+priv fn card_index(config: Config) -> u64 { balloon_index(config) + 1 }
+
+/// Where the guest finds memory that it shares with the graphics card: as many addresses as the Mac has memory, or as
+/// there are.
+priv fn graphics_window(config: Config) -> bus.Span needs { hv.Sys } fails { Error } {
+    if config.graphics is .None { return bus.Span { at: 0, len: 0 } }
+    let at = align_up(RAM + config.memory, GIB)
+    let end = refused("find out how many addresses there are", try hv.last_address())?
+    bus.Span { at, len: std.num.min(align_up(hv.mac_memory(), GIB), end.saturating_sub(at)) }
+}
+
+const GIB: u64 = 0x40000000
+
+priv fn open_cards(config: Config, window: bus.Span) -> Vec<gpu.Card> needs { bus.Watch, std.sys.Fs } fails { Error } {
+    let open = Vec.new_linear<gpu.Card>()
+    errdefer free_cards(move open)
+    if config.graphics is .Some(g) {
+        let abilities = try std.sys.Fs.read(g.abilities)
+        match abilities {
+            .Ok(a) => open.push_linear(events(try gpu.Card.new(FIRST_LINE + VIRTIO_LINE + card_index(config).to_u32(), window, g.program, std.bytes.Bytes.from_vec(a)))?)
+            .Err(error) => fail .Unreadable { path: g.abilities.clone(), error }
+        }
+    }
+    open
+}
+
+priv fn free_cards(move cards: Vec<gpu.Card>) needs { bus.Watch } { cards.drain_with { move c => c.free() } }
+
+priv fn Machine.serve_card(m: Machine) needs { hv.Sys, bus.Ram, bus.Irq, bus.Graphics, sharefs.Events, bus.Watch } {
+    let served = try m.cards[0].serve()
+    if served is .Err(e) { m.stop(.Crashed { why: "its graphics card failed: error ${e.code()}" }) }
+}
+
+/// Which device the balloon is.
+priv fn balloon_index(config: Config) -> u64 { FIRST_DISK + config.disks.len() + if config.share { 1 } else { 0 } }
+
+/// The Mac's files as device number `index`, if the guest may have them.
+priv fn open_share(config: Config, index: u64) -> Vec<sharefs.Share> needs { sharefs.Mac, sharefs.Events } fails { Error } {
+    let open = Vec.new_linear<sharefs.Share>()
+    if !config.share { return open }
+    let got = try sharefs.Share.new(FIRST_LINE + VIRTIO_LINE + index.to_u32(), "mac", config.cpus.to_u64())
+    match move got {
+        .Ok(s) => open.push_linear(move s)
+        .Err(e) => {
+            free_shares(move open)
+            fail .Share { code: e.code }
+        }
+    }
+    open
+}
+
+priv fn free_shares(move shares: Vec<sharefs.Share>) needs { sharefs.Mac, sharefs.Events } { shares.drain_with { move s => s.free() } }
+
+priv fn Machine.serve_sockets(m: Machine, listeners: Vec<virtio.Listener>, services: Vec<virtio.Service>)
+    needs { hv.Sys, bus.Ram, bus.Irq, bus.Sockets, sharefs.Events, bus.Watch }
+{
+    let served = try m.sockets.serve(listeners, services)
+    if served is .Err(e) { m.stop(.Crashed { why: "its sockets failed: error ${e.code()}" }) }
+}
+
+priv fn print(text: std.bytes.Bytes) needs { std.sys.Stdio } {
+    // A closed terminal must not stop the machine.
+    let _ = (try std.sys.Stdio.write_out(text.view_of())).ok()
+}
+
+/// Stops every CPU. The first reason given is the one reported.
+priv fn Machine.stop(m: Machine, ending: Ending) needs { bus.Watch, hv.Sys, sharefs.Events } {
+    m.ending.with { mut e => if e is .None { e = .Some(ending.clone()) } }
+    m.stopping.store(true, .SeqCst)
+    for i in 0..m.slots.len() { m.slots[i].interrupt() }
+    for i in 0..m.disks.len() { m.disks[i].close(DISK_THREADS) }
+    m.sockets.close()
+    for i in 0..m.shares.len() { m.shares[i].close(SHARE_THREADS) }
+    for i in 0..m.cards.len() { m.cards[i].close() }
+}
+
+priv fn Machine.cpu_thread(m: Machine, index: u32)
+    needs { bus.Watch, hv.Sys, bus.Ram, bus.Irq, sharefs.Mac, sharefs.Events, std.sys.Stdio, std.sys.Clock }
+{
+    try {
+        let made = try create_cpu(index)
+        if made is .Ok(cpu) { m.slots[index.to_u64()].created_as(cpu.id) }
+        let _ = m.created.wait()
+        let cpu = made?
+        defer cpu.destroy()
+        m.run_cpu(cpu, index)?
+    } catch {
+        e => m.stop(.Crashed { why: "CPU $index: ${hv.Error.explain(e)}" })
+    }
+}
+
+priv fn create_cpu(index: u32) -> hv.Cpu needs { hv.Sys } fails { hv.Error } {
+    let cpu = hv.Cpu.create()?
+    // Bit 31 always reads as one.
+    cpu.set_sys_reg(hv.SYS_MPIDR_EL1, 0x80000000 | affinity(index).to_u64())?
+    cpu.offer_quick_clock()?
+    cpu
+}
+
+/// Runs a CPU each time the guest turns it on, until the machine stops.
+priv fn Machine.run_cpu(m: Machine, cpu: hv.Cpu, index: u32)
+    needs { bus.Watch, hv.Sys, bus.Ram, bus.Irq, sharefs.Mac, sharefs.Events, std.sys.Stdio, std.sys.Clock } fails { hv.Error }
+{
+    let control = cpu.sys_reg(hv.SYS_SCTLR_EL1)?
+    let files = sharefs.Call.new()
+    loop {
+        let start = m.slots[index.to_u64()].wait_for_start()
+        if m.stopping.load(.SeqCst) { return }
+        cpu.set_sys_reg(hv.SYS_SCTLR_EL1, control)?
+        cpu.set_reg(hv.REG_CPSR, hv.CPSR_BOOT)?
+        cpu.set_reg(hv.REG_PC, start.entry)?
+        cpu.set_reg(0, start.context)?
+        while !m.stopping.load(.SeqCst) && m.slots[index.to_u64()].is_on() {
+            match cpu.run()? {
+                .Trap { syndrome, guest } => m.handle(cpu, index, mut files, syndrome, guest)?
+                .Stopped => {}
+                .Timer => {}
+                .Unknown { reason } => m.stop(.Crashed { why: "CPU $index stopped for unknown reason $reason" })
+            }
+        }
+    }
+}
+
+/// `hvc 1`: Linux has a request for the Mac's files. This is the only call that isn't in the registers, because
+/// reading those takes a moment.
+const FILE_CALL: u64 = 0x5a000001
+/// Before that, each CPU says once with a normal call which page it's going to use.
+const FILE_PAGE: u64 = 0xc6000100
+
+priv fn Machine.handle(m: Machine, cpu: hv.Cpu, index: u32, mut files: sharefs.Call, syndrome: u64, guest: u64)
+    needs { bus.Watch, hv.Sys, bus.Ram, bus.Irq, sharefs.Mac, sharefs.Events, std.sys.Stdio, std.sys.Clock } fails { hv.Error }
+{
+    if syndrome == FILE_CALL {
+        if !m.shares.is_empty() { m.shares[0].call(mut files) }
+        return
+    }
+    if is_fault(syndrome) && bus.inside(RAM, m.memory, guest, 1) {
+        // It tries again afterwards.
+        return bus.Ram.supply(guest)
+    }
+    match Trap.parse(syndrome) {
+        .Load { size, reg, signed, wide } => {
+            let value = extend(m.device_read(guest, size), size, signed, wide)
+            if reg != ZERO_REG { cpu.set_reg(reg, value)? }
+            skip(cpu)?
+        }
+        .Store { size, reg } => {
+            let value = if reg == ZERO_REG { 0 } else { cpu.reg(reg)? }
+            m.device_write(guest, extend(value, size, false, false))
+            skip(cpu)?
+        }
+        .Hypercall => {
+            if cpu.reg(0)? == FILE_PAGE && !m.shares.is_empty() {
+                files.use_page(cpu.reg(1)?)
+                return cpu.set_reg(0, DONE)?
+            }
+            m.power_call(cpu, index)?
+        }
+        .SecureCall => {
+            m.power_call(cpu, index)?
+            skip(cpu)?
+        }
+        // Debug and performance registers the framework leaves to us. None of them exist here.
+        .SysRead { reg } => {
+            if reg != ZERO_REG { cpu.set_reg(reg, 0)? }
+            skip(cpu)?
+        }
+        .SysWrite => skip(cpu)?
+        .Wait => skip(cpu)?
+        .Other { class } => {
+            let pc = cpu.reg(hv.REG_PC)?
+            m.stop(.Crashed {
+                why: "CPU $index did something unsupported at 0x${hex(pc)} (class 0x${hex(class.to_u64())}, address 0x${hex(guest)})"
+            })
+        }
+    }
+}
+
+/// Moves past the instruction that trapped.
+priv fn skip(cpu: hv.Cpu) needs { hv.Sys } fails { hv.Error } { cpu.set_reg(hv.REG_PC, cpu.reg(hv.REG_PC)? + 4)? }
+
+/// Reads a device register. Addresses where there's no device give 0.
+priv fn Machine.device_read(m: Machine, at: u64, size: u32) -> u64 needs { std.sys.Clock } {
+    if bus.inside(UART, DEVICE_SIZE, at, 1) { return m.uart.with { mut u => u.read(at - UART) }.to_u64() }
+    if bus.inside(RTC, DEVICE_SIZE, at, 1) { return read_rtc(at - RTC, (std.sys.Clock.wall().ns / 1000000000).to_u32()).to_u64() }
+    if at < VIRTIO { return 0 }
+    let device = (at - VIRTIO) / DEVICE_SIZE
+    if device == 0 {
+        m.sockets.read(at % DEVICE_SIZE, size)
+    } else if device - FIRST_DISK < m.disks.len() {
+        m.disks[device - FIRST_DISK].read(at % DEVICE_SIZE, size)
+    } else if device - FIRST_DISK - m.disks.len() < m.shares.len() {
+        m.shares[0].read(at % DEVICE_SIZE, size)
+    } else if device == FIRST_DISK + m.disks.len() + m.shares.len() {
+        m.balloon.read(at % DEVICE_SIZE, size)
+    } else if device == FIRST_DISK + m.disks.len() + m.shares.len() + 1 && !m.cards.is_empty() {
+        m.cards[0].read(at % DEVICE_SIZE, size)
+    } else {
+        0
+    }
+}
+
+priv fn Machine.device_write(m: Machine, at: u64, value: u64) needs { bus.Watch, bus.Ram, bus.Irq, sharefs.Mac, std.sys.Stdio } {
+    if bus.inside(UART, DEVICE_SIZE, at, 1) {
+        m.uart.with { mut u =>
+            u.write(at - UART, value.to_u32())
+            bus.Irq.set(FIRST_LINE + UART_LINE, u.interrupting())
+            if u.take_lines() is .Some(text) { print(text) }
+        }
+        return
+    }
+    if at < VIRTIO { return }
+    let device = (at - VIRTIO) / DEVICE_SIZE
+    if device == 0 {
+        m.sockets.write(at % DEVICE_SIZE, value.to_u32())
+    } else if device - FIRST_DISK < m.disks.len() {
+        m.disks[device - FIRST_DISK].write(at % DEVICE_SIZE, value.to_u32())
+    } else if device - FIRST_DISK - m.disks.len() < m.shares.len() {
+        m.shares[0].write(at % DEVICE_SIZE, value.to_u32())
+    } else if device == FIRST_DISK + m.disks.len() + m.shares.len() {
+        m.balloon.write(at % DEVICE_SIZE, value.to_u32())
+    } else if device == FIRST_DISK + m.disks.len() + m.shares.len() + 1 && !m.cards.is_empty() {
+        m.cards[0].write(at % DEVICE_SIZE, value.to_u32())
+    }
+}
+
+priv fn Machine.power_call(m: Machine, cpu: hv.Cpu, index: u32) needs { bus.Watch, hv.Sys, sharefs.Events } fails { hv.Error } {
+    let call = PowerCall.parse(cpu.reg(0)?, cpu.reg(1)?, cpu.reg(2)?, cpu.reg(3)?)
+    let answer = match call {
+        .Version => PSCI_VERSION
+        .ConventionVersion => CONVENTION_VERSION
+        .MigrateType => NOTHING_TO_MIGRATE
+        .Supports { call } => if PowerCall.parse(call.to_u64(), 0, 0, 0) is .Unknown { NOT_SUPPORTED } else { DONE }
+        .CpuOn { affinity, entry, context } => m.turn_on(affinity, entry, context)
+        .CpuOff => {
+            m.slots[index.to_u64()].turned_off()
+            DONE
+        }
+        .CpuState { affinity } => match cpu_at(affinity, m.slots.len().to_u32()) {
+            .Some(i) => m.slots[i.to_u64()].power_state()
+            .None => INVALID
+        }
+        .PowerOff => {
+            m.stop(.PoweredOff)
+            DONE
+        }
+        .Restart => {
+            m.stop(.Restarted)
+            DONE
+        }
+        .Unknown => NOT_SUPPORTED
+    }
+    cpu.set_reg(0, answer)?
+}
+
+priv fn Machine.turn_on(m: Machine, affinity: u64, entry: u64, context: u64) -> u64 {
+    let i = match cpu_at(affinity, m.slots.len().to_u32()) {
+        .Some(i) => i.to_u64()
+        .None => return INVALID
+    }
+    match m.slots[i].start(entry, context) {
+        .Ok(_) => DONE
+        .Err(CPU_ON) => ALREADY_ON
+        .Err(_) => ON_PENDING
+    }
+}

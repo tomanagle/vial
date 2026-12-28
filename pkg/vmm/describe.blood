@@ -1,0 +1,123 @@
+namespace vmm
+
+/// What the device tree has to say about one particular machine.
+pub struct Hardware {
+    pub cpus: u32
+    pub memory: u64
+    pub command_line: str
+    pub initrd: Option<bus.Span>
+    /// How many virtio devices there are.
+    pub devices: u32
+    /// Random bytes that let Linux trust its random numbers from the start.
+    pub seed: std.bytes.Bytes
+}
+
+const GIC_HANDLE: u32 = 1
+const CLOCK_HANDLE: u32 = 2
+const DEVICE_INTERRUPT: u32 = 0
+const CPU_INTERRUPT: u32 = 1
+const LEVEL_HIGH: u32 = 4
+/// The rate Linux assumes for its serial port. Nothing here depends on it.
+const PERIPHERAL_HZ: u32 = 24000000
+
+/// The device tree for `hw`.
+pub fn describe(hw: Hardware) -> std.bytes.Bytes {
+    let t = Tree.new()
+    t.begin("")
+    t.text("compatible", "linux,dummy-virt")
+    t.cells("#address-cells", [2])
+    t.cells("#size-cells", [2])
+    t.cells("interrupt-parent", [GIC_HANDLE])
+
+    t.begin("chosen")
+    t.text("bootargs", hw.command_line)
+    t.text("stdout-path", "/serial@9000000")
+    // Without the first one, Linux puts its kernel at the same address every time.
+    t.bytes("kaslr-seed", hw.seed.view_range(0, 8))
+    t.bytes("rng-seed", hw.seed.view_range(8, hw.seed.len()))
+    if hw.initrd is .Some(at) {
+        t.wide("linux,initrd-start", [at.at])
+        t.wide("linux,initrd-end", [at.at + at.len])
+    }
+    t.end()
+
+    t.begin("memory@40000000")
+    t.text("device_type", "memory")
+    t.wide("reg", [RAM, hw.memory])
+    t.end()
+
+    describe_cpus(mut t, hw.cpus)
+    describe_gic(mut t)
+
+    t.begin("clock")
+    t.text("compatible", "fixed-clock")
+    t.cells("#clock-cells", [0])
+    t.cells("clock-frequency", [PERIPHERAL_HZ])
+    t.cells("phandle", [CLOCK_HANDLE])
+    t.end()
+
+    describe_arm_device(mut t, "serial@9000000", "arm,pl011", UART, UART_LINE)
+    describe_arm_device(mut t, "rtc@9010000", "arm,pl031", RTC, RTC_LINE)
+    for i in 0..hw.devices {
+        let at = VIRTIO + i.to_u64() * DEVICE_SIZE
+        t.begin("virtio@${hex(at)}")
+        t.text("compatible", "virtio,mmio")
+        t.wide("reg", [at, DEVICE_SIZE])
+        t.cells("interrupts", [DEVICE_INTERRUPT, VIRTIO_LINE + i, LEVEL_HIGH])
+        t.flag("dma-coherent")
+        t.end()
+    }
+    t.end()
+    t.finish()
+}
+
+priv fn describe_cpus(mut t: Tree, cpus: u32) {
+    t.begin("cpus")
+    t.cells("#address-cells", [1])
+    t.cells("#size-cells", [0])
+    for i in 0..cpus {
+        let id = affinity(i)
+        t.begin("cpu@${hex(id.to_u64())}")
+        t.text("device_type", "cpu")
+        t.text("compatible", "arm,armv8")
+        t.text("enable-method", "psci")
+        t.cells("reg", [id])
+        t.end()
+    }
+    t.end()
+
+    t.begin("psci")
+    t.texts("compatible", ["arm,psci-1.0", "arm,psci-0.2"])
+    t.text("method", "hvc")
+    t.end()
+
+    // Secure, non-secure, virtual and hypervisor timers. Linux in a VM uses the virtual one.
+    t.begin("timer")
+    t.text("compatible", "arm,armv8-timer")
+    t.cells("interrupts", [
+        CPU_INTERRUPT, 13, LEVEL_HIGH, CPU_INTERRUPT, 14, LEVEL_HIGH
+        CPU_INTERRUPT, 11, LEVEL_HIGH, CPU_INTERRUPT, 10, LEVEL_HIGH
+    ])
+    t.flag("always-on")
+    t.end()
+}
+
+priv fn describe_gic(mut t: Tree) {
+    t.begin("interrupt-controller@8000000")
+    t.text("compatible", "arm,gic-v3")
+    t.cells("#interrupt-cells", [3])
+    t.flag("interrupt-controller")
+    t.wide("reg", [GIC_DISTRIBUTOR, GIC_DISTRIBUTOR_SIZE, GIC_REDISTRIBUTORS, GIC_REDISTRIBUTORS_SIZE])
+    t.cells("phandle", [GIC_HANDLE])
+    t.end()
+}
+
+priv fn describe_arm_device(mut t: Tree, name: str, driver: str, at: u64, line: u32) {
+    t.begin(name)
+    t.texts("compatible", [driver.clone(), "arm,primecell"])
+    t.wide("reg", [at, DEVICE_SIZE])
+    t.cells("interrupts", [DEVICE_INTERRUPT, line, LEVEL_HIGH])
+    t.cells("clocks", [CLOCK_HANDLE, CLOCK_HANDLE])
+    t.texts("clock-names", ["uartclk", "apb_pclk"])
+    t.end()
+}

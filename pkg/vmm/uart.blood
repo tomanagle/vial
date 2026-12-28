@@ -1,0 +1,96 @@
+namespace vmm
+
+/// The transmit half of a PL011 serial port, enough for the kernel's console.
+/// It never fills up: whatever the guest writes is taken at once.
+pub struct Uart {
+    priv out: std.bytes.Bytes
+    /// Interrupts the guest wants.
+    priv mask: u32
+    /// Interrupts that would fire if it did.
+    priv raw: u32
+    priv control: u32
+    priv line: u32
+}
+
+const UART_DATA: u64 = 0x00
+const UART_FLAGS: u64 = 0x18
+const UART_LINE_CONTROL: u64 = 0x2c
+const UART_CONTROL: u64 = 0x30
+const UART_MASK: u64 = 0x38
+const UART_RAW: u64 = 0x3c
+const UART_FIRED: u64 = 0x40
+const UART_CLEAR: u64 = 0x44
+/// Receive buffer empty, transmit buffer empty.
+const UART_IDLE: u32 = 0x90
+const UART_SENT: u32 = 1 << 5
+/// A line longer than this comes out in pieces.
+const UART_BUFFER: u64 = 4096
+
+pub fn Uart.new() -> Uart { Uart { out: std.bytes.Bytes.new(), mask: 0, raw: 0, control: 0x300, line: 0 } }
+
+pub fn Uart.read(u: Uart, offset: u64) -> u32 {
+    match offset {
+        UART_FLAGS => UART_IDLE
+        UART_LINE_CONTROL => u.line
+        UART_CONTROL => u.control
+        UART_MASK => u.mask
+        UART_RAW => u.raw
+        UART_FIRED => u.raw & u.mask
+        _ => identity(offset, [0x11, 0x10, 0x14, 0x00])
+    }
+}
+
+pub fn Uart.write(mut u: Uart, offset: u64, value: u32) {
+    match offset {
+        UART_DATA => {
+            u.out.push_byte(value.to_u8())
+            u.raw = u.raw | UART_SENT
+        }
+        UART_LINE_CONTROL => { u.line = value }
+        UART_CONTROL => { u.control = value }
+        UART_MASK => { u.mask = value }
+        UART_CLEAR => { u.raw = u.raw & ~value }
+        _ => {}
+    }
+}
+
+/// Whether the port is asking for an interrupt.
+pub fn Uart.interrupting(u: Uart) -> bool { u.raw & u.mask != 0 }
+
+/// Takes what the guest wrote once it amounts to a line, so that output stays in one piece.
+pub fn Uart.take_lines(mut u: Uart) -> Option<std.bytes.Bytes> {
+    let n = u.out.len()
+    if n == 0 || (u.out.byte(n - 1) != 10 && n < UART_BUFFER) { return .None }
+    .Some(u.take_all())
+}
+
+pub fn Uart.take_all(mut u: Uart) -> std.bytes.Bytes {
+    std.mem.replace(mut u.out, std.bytes.Bytes.new())
+}
+
+/// Arm's peripherals name themselves at the end of their registers. Linux picks drivers by this.
+priv fn identity(offset: u64, part: [u32]) -> u32 {
+    match offset {
+        0xfe0 => part[0]
+        0xfe4 => part[1]
+        0xfe8 => part[2]
+        0xfec => part[3]
+        0xff0 => 0x0d
+        0xff4 => 0xf0
+        0xff8 => 0x05
+        0xffc => 0xb1
+        _ => 0
+    }
+}
+
+const RTC_DATA: u64 = 0x00
+const RTC_CONTROL: u64 = 0x0c
+
+/// Reads a PL031 clock, which Linux uses once to learn the date. Writes to it are ignored.
+pub fn read_rtc(offset: u64, unix_seconds: u32) -> u32 {
+    match offset {
+        RTC_DATA => unix_seconds
+        RTC_CONTROL => 1
+        _ => identity(offset, [0x31, 0x10, 0x04, 0x00])
+    }
+}

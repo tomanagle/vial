@@ -1,0 +1,120 @@
+namespace vmm
+
+priv fn be32(bytes: std.bytes.Bytes, at: u64) -> u32 {
+    bytes.byte(at).to_u32() << 24 | bytes.byte(at + 1).to_u32() << 16 | bytes.byte(at + 2).to_u32() << 8 | bytes.byte(at + 3).to_u32()
+}
+
+test "a device tree has the layout Linux expects" {
+    let t = Tree.new()
+    t.begin("")
+    t.text("compatible", "abc")
+    t.begin("cpu@0")
+    t.cells("reg", [7])
+    t.end()
+    t.end()
+    let b = t.finish()
+
+    assert be32(b, 0) == 0xd00dfeed
+    assert be32(b, 4).to_u64() == b.len()
+    // The first node starts right after the header and an empty list of reserved memory.
+    assert be32(b, 8) == 56
+    assert be32(b, 56) == NODE_BEGIN && be32(b, 60) == 0
+    // A property: its size, where its name is, then the value padded to four bytes.
+    assert be32(b, 64) == PROPERTY && be32(b, 68) == 4 && be32(b, 72) == 0
+    assert b.view_range(76, 80) == b"abc\0"
+    assert be32(b, 80) == NODE_BEGIN
+    assert b.view_range(84, 92) == b"cpu@0\0\0\0"
+}
+
+test "a device tree stores each property name once" {
+    let t = Tree.new()
+    t.begin("")
+    t.flag("same")
+    t.flag("same")
+    t.end()
+    let b = t.finish()
+    assert be32(b, 32) == 5
+}
+
+test "a kernel image is recognized by its header" {
+    let header = std.bytes.Bytes.zeroed(IMAGE_HEADER)
+    assert Image.parse(header.view_of()) is .None
+    header.put_u32_le(56, 0x644d5241)
+    header.put_u64_le(16, 0xc00000)
+    assert Image.parse(header.view_of()) == Option.Some(Image { offset: 0, size: 0xc00000 })
+    assert Image.parse(header.view_range(0, 60)) is .None
+}
+
+test "CPU numbers survive the trip through an affinity" {
+    for i in 0..64u32 { assert cpu_at(affinity(i).to_u64(), 64) == Option.Some(i) }
+    assert affinity(15) == 15 && affinity(16) == 0x100
+    assert cpu_at(4, 4) is .None
+    assert cpu_at(0x10, 64) is .None
+    assert cpu_at(0x10000, 64) is .None
+}
+
+test "a guest access to a device is decoded" {
+    // str w2, [x1]: a fault with a valid description, four bytes, register 2.
+    assert Trap.parse(0x93820046) == Trap.Store { size: 4, reg: 2 }
+    // ldrsb x3, [x1]
+    assert Trap.parse(0x93238006) == Trap.Load { size: 1, reg: 3, signed: true, wide: true }
+    // The same fault without a description, as from ldp.
+    assert Trap.parse(0x92000046) == Trap.Other { class: 0x24 }
+    assert Trap.parse(0x5a000000) == Trap.Hypercall
+}
+
+test "loads are extended the way the instruction asked" {
+    assert extend(0x1234567890, 4, false, false) == 0x34567890
+    assert extend(0x80, 1, true, false) == 0xffffff80
+    assert extend(0x80, 1, true, true) == 0xffffffffffffff80
+    assert extend(0x7f, 1, true, true) == 0x7f
+    assert extend(std.u64.MAX, 8, false, true) == std.u64.MAX
+}
+
+test "power calls are understood in both widths" {
+    assert PowerCall.parse(0xc4000003, 1, 0x40000000, 9) == PowerCall.CpuOn { affinity: 1, entry: 0x40000000, context: 9 }
+    assert PowerCall.parse(0x84000008, 0, 0, 0) == PowerCall.PowerOff
+    assert PowerCall.parse(0x12345678, 0, 0, 0) == PowerCall.Unknown
+}
+
+test "the serial port hands over whole lines" {
+    let u = Uart.new()
+    u.write(UART_DATA, 104)
+    assert u.take_lines() is .None
+    u.write(UART_DATA, 10)
+    let line = u.take_lines()
+    assert line is .Some(text) && text.view_of() == b"h\n"
+    assert u.take_all().is_empty()
+}
+
+test "the serial port interrupts only when asked to" {
+    let u = Uart.new()
+    u.write(UART_DATA, 104)
+    assert !u.interrupting()
+    u.write(UART_MASK, UART_SENT)
+    assert u.interrupting() && u.read(UART_FIRED) == UART_SENT
+    u.write(UART_CLEAR, UART_SENT)
+    assert !u.interrupting()
+}
+
+test "hexadecimal has no leading zeros" {
+    assert hex(0) == "0" && hex(0x40a0) == "40a0" && hex(std.u64.MAX) == "ffffffffffffffff"
+}
+
+fn with_memory(memory: u64, first_memory: u64) -> Config {
+    Config {
+        kernel: "", initrd: .None, command_line: "", cpus: 1, memory, first_memory, disks: [], sockets: [], share: false, services: [], graphics: .None
+    }
+}
+
+test "memory that Linux takes later" {
+    let mb: u64 = 1048576
+    let c = with_memory(8192 * mb, 1024 * mb)
+    assert first_memory(c) == 1024 * mb && more_memory(c) == " memory_hotplug.memmap_on_memory=1 more_memory=7516192768@0x80000000"
+    // What isn't a whole block at the end stays unused.
+    let odd = with_memory(1500 * mb, 1000 * mb)
+    assert first_memory(odd) == 1024 * mb && more_memory(odd).ends_with("more_memory=402653184@0x80000000")
+    for all in [with_memory(512 * mb, 1024 * mb), with_memory(1000 * mb, 990 * mb), with_memory(1024 * mb, 1024 * mb)] {
+        assert first_memory(all) == all.memory && more_memory(all) == ""
+    }
+}

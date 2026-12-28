@@ -1,0 +1,46 @@
+namespace vmm
+
+/// A request to the machine's firmware, in the Arm PSCI and SMCCC conventions.
+@derive(Copy, Eq)
+pub enum PowerCall {
+    Version
+    CpuOn { affinity: u64, entry: u64, context: u64 }
+    CpuOff
+    CpuState { affinity: u64 }
+    Supports { call: u32 }
+    MigrateType
+    PowerOff
+    Restart
+    ConventionVersion
+    Unknown
+}
+
+pub fn PowerCall.parse(x0: u64, x1: u64, x2: u64, x3: u64) -> PowerCall {
+    match x0.to_u32() {
+        0x80000000 => .ConventionVersion
+        0x84000000 => .Version
+        0x84000002 => .CpuOff
+        0x84000003 => .CpuOn { affinity: x1 & 0xffffffff, entry: x2 & 0xffffffff, context: x3 & 0xffffffff }
+        0xc4000003 => .CpuOn { affinity: x1, entry: x2, context: x3 }
+        0x84000004 => .CpuState { affinity: x1 & 0xffffffff }
+        0xc4000004 => .CpuState { affinity: x1 }
+        0x84000006 => .MigrateType
+        0x84000008 => .PowerOff
+        0x84000009 => .Restart
+        0x8400000a => .Supports { call: x1.to_u32() }
+        _ => .Unknown
+    }
+}
+
+/// PSCI 1.1
+const PSCI_VERSION: u64 = 0x10001
+/// SMCCC 1.1
+const CONVENTION_VERSION: u64 = 0x10001
+/// The guest has no trusted firmware to migrate.
+const NOTHING_TO_MIGRATE: u64 = 2
+
+const DONE: u64 = 0
+const NOT_SUPPORTED: u64 = 0xffffffffffffffff
+const INVALID: u64 = 0xfffffffffffffffe
+const ALREADY_ON: u64 = 0xfffffffffffffffc
+const ON_PENDING: u64 = 0xfffffffffffffffb
