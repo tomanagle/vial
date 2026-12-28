@@ -30,6 +30,22 @@ fn dialed(fd: i32) needs { Sys } fails { bus.Error } {
 }
 
 fn listen_at(wire: bus.Wire, at: std.sys.SocketAddr) -> bus.Listening needs { Sys } fails { bus.Error } {
+    // On macOS SO_REUSEADDR lets a wildcard listener coexist with a
+    // localhost listener. Local clients would reach the other program.
+    if wire == .Tcp {
+        let local: Option<std.sys.SocketAddr> = match at {
+            .V4 { ip, port } if port != 0 && ip == std.sys.Ipv4Addr.UNSPECIFIED => .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port))
+            .V6 { ip, port, .. } if port != 0 && ip == std.sys.Ipv6Addr.UNSPECIFIED => .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, port))
+            _ => .None
+        }
+        if local is .Some(address) {
+            match (try bind_to(wire, address)) {
+                .Ok(fd) => discard(Sys.close(fd))
+                .Err(.Refused { code: EACCES }) => {}
+                .Err(e) => fail e
+            }
+        }
+    }
     let got = try bind_to(wire, at)
     match got {
         .Ok(fd) => bus.Listening { fd, port: port_of(fd) }
