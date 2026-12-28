@@ -894,7 +894,7 @@ then looks at the file again, and tells the programs that watch it with inotify.
  	kfree(vfs);
  }
  
-@@ -528,31 +535,185 @@
+@@ -528,31 +535,187 @@
  	return 0;
  }
  
@@ -1032,6 +1032,8 @@ then looks at the file again, and tells the programs that watch it with inotify.
 +	if (inode && what & FS_DELETE_SELF)
 +		fsnotify_inoderemove(inode);
 +	if (old) {
++		/* As in fsnotify_move(), tell watches on the old file too. */
++		fsnotify_link_count(old);
 +		/* It may only have another name now. */
 +		fuse_invalidate_attr(old);
 +		if (fuse_update_attributes(old, NULL, STATX_BASIC_STATS) == -ESTALE)

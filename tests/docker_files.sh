@@ -209,6 +209,7 @@ d/a file"
 }
 
 # Programs that wait for changes, such as development servers, hear of what the Mac does.
+editor_event() { d logs t-editor | awk -v event="$1" '$1 == event { print $1; exit }'; }
 events() {
   local at; at=$(own_folder events) || return
   d run -d --name t-hears -v "$at:/w" $image inotifyd - /w:nmydwe >/dev/null
@@ -222,4 +223,21 @@ y old
 d old
 n folder
 t-hears"
+
+  # Editors save by renaming a new file over the old one. A watch on the
+  # original inode must hear that it lost a link, including when another remains.
+  local n
+  for n in 1 2; do
+    echo old >"$at/code"
+    if [ "$n" = 2 ]; then ln "$at/code" "$at/other"; fi
+    d run -d --name t-editor -v "$at:/w:ro" $image inotifyd - /w/code:ec >/dev/null
+    sleep 0.5
+    echo saved >"$at/next" && mv "$at/next" "$at/code"
+    is "atomic save with $n link(s)" "$(until_is e editor_event e)" e
+    if [ "$n" = 2 ]; then
+      echo more >>"$at/other"
+      is "the original watch still follows the hard link" "$(until_is c editor_event c)" c
+    fi
+    d rm -f t-editor >/dev/null
+  done
 }

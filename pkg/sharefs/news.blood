@@ -63,8 +63,8 @@ fn what_happened(e: Event, now: Option<Seen>, seen: Option<Seen>, elsewhere: boo
     // no other event about that.
     let written = if e.flags & EVENT_MODIFIED != 0 { content } else { 0 }
     if new.is_before(there.born) { return NEWS_CREATED | if there.size > 0 { content } else { written } }
-    // Another name for an old file.
-    if e.flags & EVENT_CREATED != 0 && e.flags & EVENT_LINK != 0 { return NEWS_CREATED }
+    // macOS may report the first write and the new hard link together.
+    if e.flags & EVENT_CREATED != 0 && e.flags & EVENT_LINK != 0 { return NEWS_CREATED | written }
     if written != 0 { written } else { NEWS_ATTRIBUTES }
 }
 
