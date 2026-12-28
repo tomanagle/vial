@@ -123,5 +123,6 @@ The push refers to repository [HERE/me/two]"
 tag does not exist: HERE/me/two:3"
   d rm -fv p-registry >/dev/null
   has "a registry that isn't there" "$(sent "$to/me/two:2")" "could not reach HERE"
-  d rmi "$to/me/one:1" "$to/me/two:2" registry:2 >/dev/null 2>&1
+  # The build and multi-platform suites may still be using registry:2.
+  d rmi "$to/me/one:1" "$to/me/two:2" >/dev/null
 }
