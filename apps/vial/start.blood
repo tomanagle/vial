@@ -2,8 +2,16 @@ namespace vial
 
 const GIB: u64 = 1073741824
 
-fn start(home: client.Home, cpus: Option<u32>, memory: Option<u32>) needs { std.sys.Host, apple.Sys, std.os.Libc } fails { client.Problem } {
+fn start(home: client.Home, cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) needs { std.sys.Host, apple.Sys, std.os.Libc } fails { client.Problem } {
     let began = std.sys.Clock.now()
+    if cpus == .Some(0) { fail problem("--cpus must be at least 1") }
+    if memory is .Some(mb) && mb < 1024 { fail problem("--memory must be at least 1024 MB") }
+    if disk is .Some(gb) {
+        if !(gb is 8 | 32 | 128 | 512 | 1024) { fail problem("--disk takes 8, 32, 128, 512 or 1024 GiB") }
+        if (try std.sys.Fs.stat(home.disk())) is .Ok(current) && current.len != gb.to_u64() * GIB {
+            fail problem("The disk at ${home.disk()} is ${current.len / GIB} GiB. Omit --disk to keep using it, or set VIAL_HOME to a new folder for a different disk.")
+        }
+    }
     if home.is_running() {
         if client.ask(home.docker_socket(), "/_ping") is .None { fail problem("Vial is running, but it doesn't answer. Its log is ${home.log()}") }
         say("Vial is already running.")
@@ -12,7 +20,10 @@ fn start(home: client.Home, cpus: Option<u32>, memory: Option<u32>) needs { std.
     }
     let bundle = client.Bundle.find()?
     std.sys.Fs.make_dir_all(home.run()) ?? fail problem("could not make ${home.run()}")
-    if !(std.sys.Fs.exists(home.disk()) ?? false) { make_disk(home, bundle)? }
+    if !(std.sys.Fs.exists(home.disk()) ?? false) {
+        let gb = disk ?? 1024
+        make_disk(home, if gb == 1024 { bundle.disk.clone() } else { "${bundle.disk}.$gb" })?
+    }
 
     let (mac_cpus, mac_memory) = resources()
     // Our VM needs two of the Mac's CPUs for itself.
@@ -94,11 +105,11 @@ priv fn service_environment() -> Vec<str> needs { std.sys.Env } {
 
 /// Makes the disk for images and containers. It can grow to 1 TB, and takes only as much of the Mac's
 /// disk as there is on it.
-priv fn make_disk(home: client.Home, bundle: client.Bundle) needs { std.sys.Process, std.sys.Fs } fails { client.Problem } {
+priv fn make_disk(home: client.Home, template: str) needs { std.sys.Process, std.sys.Fs } fails { client.Problem } {
     let next = "${home.disk()}.new"
     let _ = (try std.sys.Fs.remove(next)).ok()
     // `-c` shares the contents until one of them changes, instead of copying 1 TB of nothing.
-    run(["/bin/cp", "-c", bundle.disk.clone(), next.clone()]) ?? fail problem("could not make ${home.disk()}. Vial's folder and the program have to be on the same disk")
+    run(["/bin/cp", "-c", template.clone(), next.clone()]) ?? fail problem("could not make ${home.disk()}. Check free space, write access, and that Vial and its folder are on the same APFS volume")
     let _ = run(["/bin/chmod", "600", next.clone()])
     std.sys.Fs.rename(next, home.disk()) ?? fail problem("could not make ${home.disk()}")
 }

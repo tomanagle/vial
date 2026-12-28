@@ -75,7 +75,8 @@ build/fetch build/resolve build/domains build/vial build/desktop build/menubar: 
 
 # Vial as it's installed: programs people type in `bin`, and what those need in the other folders.
 APP := build/app
-APP_PARTS := $(APP)/libexec/viald $(APP)/libexec/fetch $(APP)/libexec/resolve $(APP)/libexec/domains $(APP)/share/vial/kernel $(APP)/share/vial/root.erofs $(APP)/share/vial/data.ext4 $(APP)/share/vial/fex-licences.txt \
+DISK_TEMPLATES := $(addprefix $(APP)/share/vial/data.ext4.,8 32 128 512)
+APP_PARTS := $(DISK_TEMPLATES) $(APP)/libexec/viald $(APP)/libexec/fetch $(APP)/libexec/resolve $(APP)/libexec/domains $(APP)/share/vial/kernel $(APP)/share/vial/root.erofs $(APP)/share/vial/data.ext4 $(APP)/share/vial/fex-licences.txt \
   $(APP)/libexec/graphics/virgl_render_server $(APP)/libexec/graphics/libMoltenVK.dylib $(APP)/libexec/graphics/abilities $(APP)/share/vial/graphics-licences.txt \
   $(APP)/libexec/VialMenu.app $(APP)/Vial.app
 
@@ -87,6 +88,7 @@ $(APP)/libexec/domains: build/domains
 $(APP)/share/vial/kernel: build/kernel/Image
 $(APP)/share/vial/root.erofs: build/root.erofs
 $(APP)/share/vial/data.ext4: build/data.ext4
+$(DISK_TEMPLATES): $(APP)/share/vial/data.ext4.%: build/data.ext4.%
 $(APP)/share/vial/fex-licences.txt: build/fex/fex-licences.txt
 $(addprefix $(APP)/libexec/graphics/,virgl_render_server libMoltenVK.dylib abilities): $(APP)/libexec/graphics/%: build/graphics/%
 $(APP)/share/vial/graphics-licences.txt: build/graphics/graphics-licences.txt
@@ -134,11 +136,13 @@ build/root.erofs: $(LINUX_PROGRAMS:%=build/%) build/fex/fex guest/image/Dockerfi
 
 # What a new VM starts with for images and containers. It looks like 1 TB to Linux and takes a few MB
 # on the Mac, because macOS only stores what was written.
-build/data.ext4: guest/image/Dockerfile
+build/data.ext4: GIB := 1024
+build/data.ext4.%: GIB = $(patsubst data.ext4.%,%,$(@F))
+build/data.ext4 build/data.ext4.8 build/data.ext4.32 build/data.ext4.128 build/data.ext4.512: guest/image/Dockerfile
 	docker build --quiet --platform linux/arm64 --tag vial-image guest/image
 	docker run --rm -v "$(CURDIR)/build:/build" vial-image sh -c \
-	  'cd /build && rm -f data.ext4 && truncate -s 1024G data.ext4 && \
-	   mke2fs -q -t ext4 -m 0 -E assume_storage_prezeroed=1,lazy_journal_init=1,root_owner=0:0 data.ext4'
+	  'cd /build && rm -f $(@F) && truncate -s $(GIB)G $(@F) && \
+	   mke2fs -q -t ext4 -m 0 -E assume_storage_prezeroed=1,lazy_journal_init=1,root_owner=0:0 $(@F)'
 
 # An empty disk for tests. It's 1 GB to the guest and about 1 MB on the Mac.
 build/empty.ext4: tests/disk/Dockerfile

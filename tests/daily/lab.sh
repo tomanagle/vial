@@ -27,7 +27,7 @@ for name in docker-compose docker-buildx; do
   if [ -x "$plugins/$name" ]; then ln -s "$plugins/$name" "$lab/.docker/cli-plugins/$name"; fi
 done
 start_lab() {
-  "$vial" start --cpus "${LAB_CPUS:-4}" --memory "${LAB_MB:-4096}"
+  "$vial" start ${LAB_DISK:+--disk "$LAB_DISK"} --cpus "${LAB_CPUS:-4}" --memory "${LAB_MB:-4096}"
   test "$(d context inspect vial --format '{{.Endpoints.docker.Host}}')" = "unix://$lab/.vial/run/docker.sock"
 }
 start_lab

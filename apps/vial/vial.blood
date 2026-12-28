@@ -10,6 +10,8 @@ pub enum Command {
         cpus: Option<u32>
         @cli.Command(value_name: "MB", help: "Memory for containers. Without it, a quarter of the Mac's")
         memory: Option<u32>
+        @cli.Command(value_name: "GiB", help: "Size of a new disk in GiB (8, 32, 128, 512 or 1024). Existing disks keep their size")
+        disk: Option<u32>
     }
     @cli.Command(help: "Stop every container, and then Vial")
     Stop
@@ -76,7 +78,7 @@ pub fn main() -> u8 {
         let got = try {
             let home = client.Home.find()?
             match command {
-                .Start { cpus, memory } => start(home, cpus, memory)?
+                .Start { cpus, memory, disk } => start(home, cpus, memory, disk)?
                 .Stop => stop(home)?
                 .Status => return status(home)
                 .Ui => return show_ui(home)?
@@ -126,6 +128,7 @@ priv fn status(home: client.Home) -> u8 needs { std.sys.Host, std.os.Libc } {
     if !asleep.is_empty() { say("  Asleep      ${std.text.join(asleep, ", ")}") }
     say("  Images      ${facts.images}")
     say("  Resources   ${facts.cpus} CPUs, up to ${facts.memory / 1048576} MB of memory")
+    if (try std.sys.Fs.stat(home.disk())) is .Ok(disk) { say("  Disk        ${disk.len / GIB} GiB capacity") }
     say("  Docker      unix://${home.docker_socket()}")
     0
 }

@@ -129,7 +129,7 @@ priv fn Engine.publish(mut e: Engine, c: u64, i: u64, w: Wanted) needs { std.sys
     let parts = why.split_once(" ") ?? fail problem(500, "could not publish the port")
     let place = if parts.before.contains(":") { "[${parts.before}]:$port" } else { "${parts.before}:$port" }
     match parts.after {
-        "in-use" => fail problem(500, "Bind for $place failed: port is already allocated")
+        "in-use" => fail problem(500, "Bind for $place failed: port is already allocated. Choose another host port, or omit it with -p 127.0.0.1::${w.inside}/${w.kind}")
         "not-here" => fail problem(500, "failed to bind host port $place/${w.kind}: cannot assign requested address")
         "denied" => fail problem(500, "failed to bind host port $place/${w.kind}: permission denied")
         _ => fail problem(500, "failed to bind host port $place/${w.kind}: the Mac can't listen there")
