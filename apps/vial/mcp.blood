@@ -1,0 +1,266 @@
+namespace vial
+
+// `vial mcp`: lets an agent, such as Claude Code or Codex, use Vial. The agent starts it, and they talk over its input and
+// output. `pkg/mcp` knows the protocol, `mcp_tools` says what an agent can do, `mcp_look` looks and `mcp_change` changes
+// things.
+//
+// An agent can look at everything, but it only changes what agents made in the same folder, unless the person allows more.
+// That prevents accidents. It can't keep an agent from anything that has a shell as well.
+
+/// What several threads can use at once. `std.sys.Host` has more.
+layer Threadable = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Poll.Live, std.sys.SystemStdio }
+
+/// Who uses the tools, and what they may do.
+struct Agent {
+    home: client.Home
+    person: Person
+    /// The project that the agent works in. Whatever `vial mcp` made there is its own, even if that was last week.
+    folder: str
+    /// It may change everything.
+    everything: bool
+    /// The names of projects, containers, machines and volumes of others that it may change.
+    allowed: Vec<str>
+}
+
+/// One call of a tool while it's being worked on.
+struct Errand {
+    agent: Agent
+    /// What the agent calls itself. It only gets shown.
+    client: str
+    /// There's something to read here once nobody waits for the call any more.
+    stop: i32
+}
+
+priv struct Open { key: str, stop: i32, cancelled: bool }
+
+struct Download { image: str, over: bool, trouble: str }
+
+/// What the threads share.
+linear struct Desk {
+    calls: std.sync.Channel<mcp.Call>
+    /// Images to download. That goes on when the call that wanted one has run out of time.
+    wanted: std.sync.Channel<str>
+    open: std.sync.Mutex<Vec<Open>>
+    downloads: std.sync.Mutex<Vec<Download>>
+    /// Whoever writes an answer has this.
+    output: std.sync.Mutex<bool>
+    /// How many calls have no answer yet.
+    left: std.sync.Atomic<u64>
+}
+
+/// So many calls can wait for something at the same time.
+const WORKERS: u64 = 8
+/// These are apart from the workers, who may all be waiting for an image.
+const DOWNLOADERS: u64 = 3
+/// How long calls have to end after the agent has hung up, in milliseconds.
+const LAST_WORDS_WITHIN: u64 = 5000
+/// A message that's longer than this is a mistake.
+const LONGEST_MESSAGE: u64 = 16777216
+
+fn serve_agent(home: client.Home, everything: bool, allowed: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { client.Problem } {
+    if std.sys.Stdio.is_tty(0) {
+        let program = std.sys.Process.self_path() ?? "vial"
+        say("This is for agents, which start it themselves. To add it to one of them:")
+        say("  Claude Code   claude mcp add --scope user vial -- $program mcp")
+        say("  Codex         codex mcp add vial -- $program mcp")
+        say("It can look at everything, and change what it made itself. For more, add --allow NAME, or --allow-all.")
+        return 2
+    }
+    let person = Person.find()?
+    let agent = Agent { home: home.clone(), person, folder: working_folder(person), everything, allowed: allowed.clone() }
+    let server = mcp.Server { name: "vial", title: "Vial", version: "0.1", instructions: instructions(agent), tools: tools() }
+    let desk = Desk { calls: std.sync.Channel.unbounded(), wanted: std.sync.Channel.unbounded(), open: std.sync.Mutex.new([]), downloads: std.sync.Mutex.new([]), output: std.sync.Mutex.new(true), left: std.sync.Atomic.new(0) }
+    std.tasks.parallel_for(1 + WORKERS + DOWNLOADERS) { i => if i == 0 { desk.listen(server) } else if i <= WORKERS { desk.keep_working(server, agent) } else { desk.keep_downloading(agent.home) } }
+    // Everything is over, and so is this program.
+    let Desk { calls, wanted, open, downloads, output, .. } = move desk
+    calls.release()
+    wanted.release()
+    let _ = (std.sync.Mutex.into_inner(move open), std.sync.Mutex.into_inner(move downloads), std.sync.Mutex.into_inner(move output))
+    0
+}
+
+/// The folder that the agent was started in, or the repository around it, so that it doesn't matter in which of its folders
+/// that was.
+priv fn working_folder(person: Person) -> str needs { std.sys.Fs } {
+    let here = std.sys.Fs.resolve(".") ?? "/"
+    let at = here.clone()
+    while at != "/" && at != person.folder {
+        if std.sys.Fs.exists("$at/.git") ?? false { return at }
+        at = std.path.parent(at) ?? "/"
+    }
+    here
+}
+
+/// Reads what the agent sends, until it hangs up.
+priv fn Desk.listen(d: Desk, server: mcp.Server) needs { std.os.Libc, std.sys.Clock } {
+    let session = mcp.Session.new()
+    let held = std.bytes.Bytes.new()
+    let part: [u8; 65536] = [0; 65536]
+    let looked: u64 = 0
+    loop {
+        let got = try std.os.Libc.read(0, mut part)
+        if got is .Err(e) && e.code == std.os.EINTR { continue }
+        let size = got.ok() ?? 0
+        if size <= 0 || held.len() > LONGEST_MESSAGE { break }
+        held.push_bytes(part[0..size.cast_unsigned()])
+        loop {
+            let end = std.bytes.find_byte(held.view_of(), looked, held.len(), '\n')
+            if end >= held.len() { break }
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(held.view_range(0, end))
+            held.consume(end + 1)
+            looked = 0
+            if std.text.from_utf8_lossy(line.view_of()).trim().is_empty() { continue }
+            match server.hear(mut session, line.view_of()) {
+                .Reply { line } => d.write(line)
+                .Use { call } => {
+                    let _ = d.left.fetch_add(1, .AcqRel)
+                    let _ = d.calls.send(call.clone())
+                }
+                .Cancel { key } => d.stop_working(.Some(key))
+                .Nothing => {}
+            }
+        }
+        looked = held.len()
+    }
+    // Whoever still waits for something says what's known so far, in case someone still reads that.
+    d.calls.close()
+    d.wanted.close()
+    d.stop_working(.None)
+    for _ in 0..LAST_WORDS_WITHIN / 10 {
+        if d.left.load(.Acquire) == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    // A download may still be going on, and nobody is there to want it.
+    std.os.exit(0)
+}
+
+/// Has a call end early. One that was cancelled doesn't get an answer.
+priv fn Desk.stop_working(d: Desk, which: Option<str>) needs { std.os.Libc } {
+    d.open.with { mut all =>
+        for n in 0..all.len() {
+            if which is .Some(key) {
+                if all[n].key != key { continue }
+                all[n].cancelled = true
+            }
+            let _ = (try std.os.Libc.write(all[n].stop, b"!")).ok()
+        }
+    }
+}
+
+priv fn Desk.keep_working(d: Desk, server: mcp.Server, agent: Agent) needs { Threadable, std.os.Libc } {
+    loop {
+        let call = d.calls.recv() ?? return
+        d.use_tool(server, agent, call)
+    }
+}
+
+priv fn Desk.keep_downloading(d: Desk, home: client.Home) needs { Threadable, std.os.Libc } {
+    loop {
+        let image = d.wanted.recv() ?? return
+        d.download(home, image)
+    }
+}
+
+/// Two ends of a connection: what's written to the first can be read from the second.
+priv fn new_bell() -> (i32, i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let (ring, hear) = std.os.unix_pair_nonblocking()?
+    (std.os.into_raw(move ring), std.os.into_raw(move hear))
+}
+
+priv fn Desk.use_tool(d: Desk, server: mcp.Server, agent: Agent, call: mcp.Call) needs { Threadable, std.os.Libc } {
+    let (bell, stop) = new_bell() ?? {
+        d.write(call.reply(server, mcp.Outcome { text: "macOS has no room for another connection", data: "", failed: true }))
+        let _ = d.left.fetch_sub(1, .AcqRel)
+        return
+    }
+    let key = call.key()
+    d.open.with { mut all => all.push(Open { key: key.clone(), stop: bell, cancelled: false }) }
+    if d.calls.is_closed() { let _ = (try std.os.Libc.write(bell, b"!")).ok() }
+    let wrong = server.complaint(call)
+    let got = try {
+        if !wrong.is_empty() { fail problem(wrong) }
+        d.run_tool(Errand { agent: agent.clone(), client: call.client.clone(), stop }, call.tool, call.arguments)?
+    }
+    let outcome = match got {
+        .Ok(o) => o
+        .Err(p) => mcp.Outcome { text: p.why.clone(), data: "", failed: true }
+    }
+    let cancelled = d.open.with { mut all =>
+        let mine = false
+        let rest: Vec<Open> = []
+        for o in all { if o.stop == bell { mine = o.cancelled } else { rest.push(o.clone()) } }
+        all = rest
+        mine
+    }
+    std.sys.Fs.close_quiet(std.os.from_raw(bell))
+    std.sys.Fs.close_quiet(std.os.from_raw(stop))
+    if !cancelled { d.write(call.reply(server, outcome)) }
+    let _ = d.left.fetch_sub(1, .AcqRel)
+}
+
+/// Sends one line, unless the agent is gone.
+priv fn Desk.write(d: Desk, line: str) needs { std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(line)
+    bytes.push_byte('\n')
+    d.output.with { mut works => works = works && write_all(1, bytes.view_of()) }
+}
+
+@derive(Copy, Eq)
+enum Woken { Ready, Late, Stopped }
+
+/// Waits until there's something to read at `fd`, or only for the time if that's -1.
+fn Errand.wait_for(e: Errand, fd: i32, ns: u64) -> Woken needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() ?? return .Stopped
+    let _ = (try std.sys.Poll.register(mut poll, e.stop, std.sys.Token { raw: 0 }, .of(.Readable))).ok()
+    if fd >= 0 { let _ = (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 1 }, .of(.Readable))).ok() }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = (try std.sys.Poll.wait(mut poll, mut events, .Some(ns))).ok()
+    let _ = (try std.sys.Poll.close(mut poll)).ok()
+    let out = Woken.Late
+    for i in events { if i.token.raw == 0 { return .Stopped } else { out = .Ready } }
+    out
+}
+
+// Images that aren't here yet
+
+/// Waits until an image is here. It may take longer than the call can wait, and goes on after that.
+fn Desk.get_image(d: Desk, e: Errand, image: str, until: u64) needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let known = client.send(e.agent.home.docker_socket(), "GET", "/images/${escaped(image)}/json", "", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${e.agent.home.log()}")
+    if known.0 != 404 { return }
+    let new = d.downloads.with { mut all =>
+        let busy = false
+        for x in all { busy = busy || x.image == image && !x.over }
+        if !busy {
+            all.retain { x => x.image != image }
+            all.push(Download { image: image.clone(), over: false, trouble: "" })
+        }
+        !busy
+    }
+    if new { let _ = d.wanted.send(image.clone()) }
+    loop {
+        let (over, trouble) = d.downloads.with { mut all =>
+            let found = (true, "")
+            for x in all { if x.image == image { found = (x.over, x.trouble.clone()) } }
+            found
+        }
+        if !trouble.is_empty() { fail problem(trouble) }
+        if over { return }
+        if std.sys.Clock.now() > until || e.wait_for(-1, client.SECOND / 5) == .Stopped { fail problem("$image is still being downloaded, and that goes on. Do the same again to wait for it.") }
+    }
+}
+
+priv fn Desk.download(d: Desk, home: client.Home, image: str) needs { Threadable, std.os.Libc } {
+    let trouble = ""
+    let got = try {
+        let s = converse(home, "POST", "/images/create?fromImage=${escaped(image)}", "", false)?
+        while s.next_line() is .Some(line) {
+            let news: PullNews = oci.read_json<PullNews>(line) ?? continue
+            if !news.error.is_empty() { trouble = news.error }
+        }
+        s.close()
+    }
+    if got is .Err(p) { trouble = p.why.clone() }
+    d.downloads.with { mut all => for x in mut all { if x.image == image { x.over = true; x.trouble = trouble.clone() } } }
+}

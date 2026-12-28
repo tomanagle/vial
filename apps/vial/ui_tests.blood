@@ -1,0 +1,240 @@
+namespace vial
+
+priv fn container(id: str, service: str, state: str, worked: u64) -> client.ContainerView {
+    let c: client.ContainerView = std.Default.default()
+    c.id = id.clone()
+    c.name = if service.is_empty() { id.clone() } else { "shop-$service-1" }
+    c.service = service.clone()
+    c.state = state.clone()
+    c.image = "alpine:3.22"
+    c.image_id = "sha256:0123456789abcdef"
+    c.worked = worked
+    c.memory = 30 * 1048576
+    c
+}
+
+priv fn project(key: str, state: str, move containers: Vec<client.ContainerView>) -> client.ProjectView {
+    client.ProjectView { key: key.clone(), composed: key == "shop", facts: client.ProjectFacts { name: if key == "shop" { "shop" } else { containers[0].name.clone() }, state: state.clone(), sleeps_after: 0, idle: 0, needed: "" }, containers }
+}
+
+/// A project with two containers, and one container on its own. A second passes with each call.
+priv fn overview(second: u64) -> client.Overview {
+    client.Overview {
+        time: (second + 1) * client.SECOND, cpus: 8
+        projects: [
+            project("alone", "stopped", [container("alone", "", "exited", 0)])
+            project("shop", "running", [container("a1", "db", "running", second * client.SECOND / 4), container("b2", "web", "running", second * client.SECOND * 2)])
+        ]
+    }
+}
+
+priv fn board() -> client.Board {
+    let b = client.Board.new()
+    b.see(overview(0), apple.Cost { memory: 100 * 1048576, worked: 1 })
+    b.see(overview(1), apple.Cost { memory: 100 * 1048576, worked: 1 + client.SECOND / 100 })
+    b
+}
+
+priv fn screen(mut b: client.Board, columns: u16, rows: u16) -> str {
+    let app: tui.TestApp<client.News> = tui.TestApp.new_mono(columns, rows)
+    let _ = app.draw({ mut v => draw(mut b, mut v) })
+    app.text()
+}
+
+priv fn key(mut b: client.Board, code: u32) -> tui.Action { press(mut b, .Key { code, mods: 0, kind: terminal.KEY_PRESS }, []) }
+
+test "projects come first, with their containers and what they use" {
+    let b = board()
+    let text = screen(mut b, 120, 24)
+    let shop = text.find("shop ") ?? return assert false
+    let web = text.find("└ web") ?? return assert false
+    let alone = text.find("alone") ?? return assert false
+    assert shop < web && web < alone && text.contains("├ db")
+    // A quarter of a processor and two whole ones.
+    assert text.contains("25%") && text.contains("200%") && text.contains("225%") && text.contains("60 MB")
+    assert text.contains("CPU 1.0%") && text.contains("memory 100 MB") && text.contains("s sleep shop")
+}
+
+test "nothing to show" {
+    let b = client.Board.new()
+    let nothing: client.Overview = std.Default.default()
+    nothing.time = 1
+    b.see(nothing, std.Default.default())
+    assert screen(mut b, 100, 20).contains("No containers yet.")
+    let _ = b.hear(.Trouble { why: client.NOT_RUNNING }, 0)
+    assert screen(mut b, 100, 20).contains(client.NOT_RUNNING)
+}
+
+test "small windows" {
+    let b = board()
+    for (columns, rows) in [(1u16, 1u16), (2, 5), (20, 3), (40, 8), (89, 10), (300, 100)] {
+        let lines = screen(mut b, columns, rows).split("\n")
+        assert lines.len() <= rows.to_u64() + 1
+        for l in lines { assert l.str_width() <= columns.to_u64() }
+    }
+}
+
+test "only the log that can be seen is read" {
+    let b = board()
+    // The project itself has none.
+    assert b.chosen == "shop" && b.wishes.is_empty()
+    let _ = key(mut b, KEY_DOWN)
+    assert b.wishes.len() == 1 && b.wishes[0] is .Follow { id: "a1", run: 1, framed: true }
+    let _ = key(mut b, KEY_RIGHT)
+    assert b.wishes.len() == 2 && b.wishes[1] is .Unfollow
+    let _ = key(mut b, KEY_LEFT)
+    let _ = key(mut b, 'j')
+    assert b.wishes.len() == 4 && b.wishes[2] is .Follow { id: "a1", run: 2, .. } && b.wishes[3] is .Follow { id: "b2", run: 3, .. }
+    // What still comes from the one before doesn't count.
+    assert !b.hear(.Logged { run: 2, bytes: [1, 0, 0, 0, 0, 0, 0, 3, 'n', 'o', '\n'] }, 0) && b.log.lines.is_empty()
+    assert b.hear(.Logged { run: 3, bytes: [1, 0, 0, 0, 0, 0, 0, 4, 'y', 'e', 's', '\n'] }, 0) && b.log.lines[0].text == "yes"
+    let _ = key(mut b, '2')
+    assert b.wishes[4] is .Images && b.wishes[5] is .Unfollow
+}
+
+test "a long log keeps its last lines, and what someone looks at stays" {
+    let log: client.Log = std.Default.default()
+    for n in 0..client.LOG_LINES + 1000 { log.add(std.bytes.of_str("line $n\n").view_of(), false, 0) }
+    assert log.lines.len() >= client.LOG_LINES && log.lines.len() < client.LOG_LINES + 1000
+    assert log.lines[log.lines.len() - 1].text == "line ${client.LOG_LINES + 999}"
+    log.back = 10
+    let seen = tail(log.lines, log.back, 80, 1)[0].text.clone()
+    log.add(b"more\nand more\n", false, 0)
+    assert log.back == 12 && tail(log.lines, log.back, 80, 1)[0].text == seen
+}
+
+test "long lines go on in the next one" {
+    let lines: Vec<client.Line> = [client.Line { time: "1", text: "abcdefgh" }, client.Line { time: "2", text: "日本語" }]
+    let got = tail(lines, 0, 4, 10)
+    assert got.len() == 4
+    assert got[0].time == "1" && got[0].text == "abcd" && got[1].time == "" && got[1].text == "efgh"
+    assert got[2].text == "日本" && got[3].text == "語"
+    assert tail(lines, 0, 4, 3)[0].text == "efgh" && tail(lines, 1, 4, 10).len() == 2 && tail(lines, 9, 4, 10).is_empty()
+}
+
+test "starting, stopping and sleeping" {
+    let b = board()
+    assert press(mut b, .Key { code: 's', mods: 0, kind: terminal.KEY_PRESS }, []) is .Redraw
+    assert b.wishes[0] is .Change { path: "/vial/projects/shop/sleep", what: "shop", .. }
+    // Not again before the first one is done.
+    let _ = key(mut b, 's')
+    assert b.wishes.len() == 1
+    let _ = b.hear(.Changed { what: "shop", said: "shop is asleep.", failed: false }, 5)
+    assert b.waiting.is_empty() && screen(mut b, 100, 20).contains("shop is asleep.")
+    b.choose(3)
+    let _ = key(mut b, 'x')
+    assert b.wishes[b.wishes.len() - 1] is .Change { path: "/containers/alone/start", .. }
+    assert key(mut b, 'q') is .Quit
+}
+
+test "typing in a shell" {
+    let b = board()
+    b.choose(1)
+    b.show(.Shell)
+    let _ = screen(mut b, 100, 24)
+    let _ = key(mut b, KEY_ENTER)
+    assert b.shell.typing && b.wishes[b.wishes.len() - 1] is .Open { id: "a1", rows: 19, columns: 49, .. }
+    b.wishes = []
+    // Now `q` is a letter like any other.
+    assert key(mut b, 'q') is .None && key(mut b, KEY_ENTER) is .None && key(mut b, KEY_UP) is .None
+    let _ = press(mut b, .Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+    let typed = std.bytes.Bytes.new()
+    for w in b.wishes { if w is .Type { bytes } { typed.push_bytes(bytes.view_of()) } }
+    assert typed.view_of() == b"q\r\x1b[A\x03"
+    let _ = b.hear(.Wrote { run: b.shell.run, bytes: std.bytes.of_str("/ # hello") }, 0)
+    assert screen(mut b, 100, 24).contains("/ # hello")
+    // A program asks where the cursor is.
+    b.wishes = []
+    let _ = b.hear(.Wrote { run: b.shell.run, bytes: std.bytes.of_str("\u{1b}[6n") }, 0)
+    assert b.wishes.len() == 1 && b.wishes[0] is .Type { bytes } && bytes.view_of() == b"\x1b[1;10R"
+    // A window of another size.
+    b.wishes = []
+    let _ = screen(mut b, 120, 30)
+    assert b.wishes.len() == 1 && b.wishes[0] is .Resize { rows: 25, columns: 69 }
+    let _ = press(mut b, .Key { code: ']', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+    assert !b.shell.typing && !(key(mut b, 'j') is .None)
+}
+
+/// What's before, under and after the cursor, with bars between them.
+priv fn around(text: str, cursor: Option<u64>) -> str {
+    let term = vt.Terminal.new(1, 20)
+    term.feed_str(text)
+    let seen = vt.Snapshot.empty()
+    term.snapshot_into(mut seen)
+    std.text.join([if look.reverse { "[$part]" } else { part.clone() } for (part, look) in pieces(seen.rows[0], cursor)], "")
+}
+
+test "a shell says why it ended" {
+    // In one, nearly all lines are empty. In the other, there's none left for this.
+    for lines in [2u64, 40] {
+        let b = board()
+        let _ = screen(mut b, 100, 24)
+        for k in [KEY_DOWN, KEY_RIGHT, KEY_RIGHT, KEY_ENTER] { let _ = key(mut b, k) }
+        for n in 0..lines { let _ = b.hear(.Wrote { run: b.shell.run, bytes: std.bytes.of_str("line $n\r\n") }, 0) }
+        let _ = b.hear(.Wrote { run: b.shell.run, bytes: std.bytes.of_str("exit 3") }, 0)
+        let _ = b.hear(.Left { run: b.shell.run, why: "The shell ended with exit code 3." }, 0)
+        let text = screen(mut b, 100, 24)
+        assert text.contains("line ${lines - 1} ") && text.contains("exit 3 ") && text.contains("exit code 3.") && text.contains("Press Enter to open another.")
+    }
+}
+
+test "where typing goes in a shell" {
+    assert around("abc", .None) == "abc" && around("abc", .Some(0)) == "[a]bc" && around("abc", .Some(1)) == "a[b]c" && around("abc", .Some(2)) == "ab[c]"
+    assert around("abc", .Some(3)) == "abc[ ]" && around("abc", .Some(5)) == "abc  [ ]" && around("", .Some(0)) == "[ ]"
+    // Wide characters, and one with an accent of its own.
+    assert around("日本", .Some(2)) == "日[本]" && around("e\u{301}x", .Some(0)) == "[e\u{301}]x" && around("e\u{301}x", .Some(1)) == "e\u{301}[x]"
+    // A program can jump over cells, and colour some of them.
+    assert around("a\u{1b}[5Gb", .Some(2)) == "a [ ] b" && around("a\u{1b}[31mbc\u{1b}[0md", .Some(2)) == "ab[c]d"
+}
+
+test "the numbers for keys are those of the terminal" {
+    assert KEY_TAB == terminal.KEY_TAB && KEY_ENTER == terminal.KEY_ENTER && KEY_ESCAPE == terminal.KEY_ESCAPE && KEY_BACKSPACE == terminal.KEY_BACKSPACE
+    assert KEY_INSERT == terminal.KEY_INSERT && KEY_DELETE == terminal.KEY_DELETE && KEY_LEFT == terminal.KEY_LEFT && KEY_RIGHT == terminal.KEY_RIGHT
+    assert KEY_UP == terminal.KEY_UP && KEY_DOWN == terminal.KEY_DOWN && KEY_PAGE_UP == terminal.KEY_PAGE_UP && KEY_PAGE_DOWN == terminal.KEY_PAGE_DOWN
+    assert KEY_HOME == terminal.KEY_HOME && KEY_END == terminal.KEY_END
+    assert MOUSE_SCROLL_UP == terminal.MOUSE_SCROLL_UP && MOUSE_SCROLL_DOWN == terminal.MOUSE_SCROLL_DOWN
+}
+
+test "images and volumes" {
+    let images = client.read_images(b"[{\"Id\":\"sha256:0123456789abcdef\",\"RepoTags\":[\"b:1\",\"b:2\"],\"Size\":1500000},{\"Id\":\"sha256:fedcba9876543210\",\"RepoTags\":[],\"Size\":5},{\"Id\":\"sha256:1\",\"RepoTags\":[\"a:1\"],\"Size\":7}]")
+    assert images.len() == 3 && images[0].name == "a:1" && images[1].name == "b:1, b:2" && images[2].name == "(no name) fedcba987654"
+    let volumes = client.read_volumes(b"{\"VolumeUsage\":{\"ActiveCount\":0,\"Items\":[{\"Name\":\"data\",\"Driver\":\"local\",\"UsageData\":{\"Size\":42,\"RefCount\":1}},{\"Name\":\"a\"}]}}")
+    assert volumes.len() == 2 && volumes[0].name == "a" && volumes[0].size == -1 && volumes[1].size == 42
+    assert client.read_images(b"nonsense").is_empty() && client.read_volumes(b"{}").is_empty()
+    let b = board()
+    b.turn_to(.Images)
+    let _ = b.hear(.Images { all: images }, 0)
+    let text = screen(mut b, 120, 20)
+    assert text.contains("b:1, b:2") && text.contains("shop / db, shop / web") && text.contains("1 MB")
+}
+
+test "machines" {
+    let b = board()
+    let _ = key(mut b, '4')
+    assert b.wishes[0] is .Machines && b.wishes[1] is .Names
+    assert screen(mut b, 120, 20).contains("4 Machines")
+    let all = client.read_machines(b"[{\"Id\":\"m2\",\"Names\":[\"/dev\"],\"Image\":\"ubuntu:26.04\",\"State\":\"running\",\"Labels\":{},\"Ports\":[]},{\"Id\":\"m1\",\"Names\":[\"/build\"],\"Image\":\"debian\",\"State\":\"exited\",\"Labels\":{},\"Ports\":[]}]") ?? []
+    let _ = b.hear(.Machines { all }, 0)
+    let _ = b.hear(.Names { view: client.DomainsView { ports: [80, 443], missing: [], names: [client.NameView { name: "dev.vial.local", container: "dev", port: 3000, why: "", web: true }] } }, 0)
+    let text = screen(mut b, 120, 20)
+    assert text.contains("Ubuntu 26.04") && text.contains("http://dev.vial.local") && text.contains("Debian") && text.contains("x start build")
+    let _ = key(mut b, KEY_DOWN)
+    let _ = key(mut b, 'x')
+    assert b.wishes[b.wishes.len() - 1] is .Change { path: "/vial/machines/containers/m2/stop", .. }
+    // Nothing on this page sleeps.
+    b.wishes = []
+    let _ = key(mut b, 's')
+    assert b.wishes.is_empty()
+    // It's asked again each second, and when something changed.
+    b.see(overview(2), std.Default.default())
+    let _ = b.hear(.Changed { what: "m2", said: "dev has stopped.", failed: false }, 0)
+    assert b.wishes.len() == 2 && b.wishes[0] is .Machines && b.wishes[1] is .Machines
+    b.see(overview(9), std.Default.default())
+    assert b.wishes[b.wishes.len() - 1] is .Names
+}
+
+test "what launchd gets to know" {
+    let file = agent_file("/a & b/VialMenu", .None)
+    assert file.contains("<key>ProgramArguments</key><array><string>/a &amp; b/VialMenu</string></array>") && file.contains("<string>$ITEM</string>") && !file.contains("VIAL_HOME")
+    assert agent_file("/x", .Some("/tmp/<v>")).contains("<key>VIAL_HOME</key><string>/tmp/&lt;v&gt;</string>")
+}

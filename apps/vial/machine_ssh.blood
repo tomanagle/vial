@@ -1,0 +1,129 @@
+namespace vial
+
+// `ssh` into machines, for what builds on it: VS Code, `rsync`, `scp` and Git. Nothing listens on a port for this. `ssh`
+// runs `vial machine connect`, which starts an `sshd` in the machine for this one connection.
+
+/// Where the settings and the key for `ssh` are. Only you can look inside.
+fn ssh_folder(h: client.Home) -> str { "${h.path}/ssh" }
+
+/// What we add to `~/.ssh/config`. The first line says to people what the second is for.
+const ADDED: str = "# Vial's Linux machines. To remove this, run: vial machine ssh --undo"
+
+fn ssh_include(h: client.Home) -> str { "Include \"${ssh_folder(h)}/config\"" }
+
+/// Lets `ssh` find the machines.
+fn add_to_ssh(home: client.Home) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    let folder = ssh_folder(home)
+    if !(std.sys.Fs.exists("$folder/config") ?? false) {
+        if !(std.sys.Fs.exists(folder) ?? false) { std.sys.Fs.create_dir_mode(folder, 0o700) ?? fail problem("could not make $folder") }
+        if !(std.sys.Fs.exists("$folder/key") ?? false) {
+            run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "Vial", "-f", "$folder/key"]) ?? fail problem("could not make a key in $folder")
+        }
+    }
+    let machines = home.machines()?
+    write_ssh_settings(home, Person.find()?, machines)?
+    let include = ssh_include(home)
+    let (path, text) = read_ssh_config()?
+    if !std.text.lines(text).contains(include) {
+        // It has to be the first one: what comes after a `Host` only counts for that.
+        write_kept(path, "$ADDED\n$include\n${if text.is_empty() { "" } else { "\n" }}$text", 0o600)?
+    }
+    let name = if machines.is_empty() { "NAME" } else { machines[0].name() }
+    say("ssh, rsync and VS Code reach your machines now. Try: ssh $name.vial.local")
+}
+
+fn remove_from_ssh(home: client.Home) needs { std.sys.Host } fails { client.Problem } {
+    let include = ssh_include(home)
+    let (path, text) = read_ssh_config()?
+    let start = "$ADDED\n$include\n"
+    // Someone may have moved it, or changed what's around it.
+    let rest = if text.starts_with("$start\n") { text[start.len() + 1..text.len()].clone() } else { std.text.replace(std.text.replace(text, start, ""), "$include\n", "") }
+    if rest != text { write_kept(path, rest, 0o600)? }
+    for name in ["config", "key", "key.pub"] { let _ = (try std.sys.Fs.remove("${ssh_folder(home)}/$name")).ok() }
+    say("ssh doesn't know your machines any more.")
+}
+
+/// Keeps the list of machines up to date, if `ssh` knows about them. VS Code shows it.
+fn update_ssh(home: client.Home, person: Person) needs { Threadable, std.os.Libc } fails { client.Problem } {
+    if std.sys.Fs.exists("${ssh_folder(home)}/config") ?? false { write_ssh_settings(home, person, home.machines()?)? }
+}
+
+priv fn write_ssh_settings(home: client.Home, person: Person, machines: Vec<client.Machine>) needs { Threadable, std.os.Libc } fails { client.Problem } {
+    // Not what the link leads to: a package manager puts each version somewhere else.
+    let program = std.sys.Process.self_path() ?? fail problem("could not find out where Vial is installed")
+    write_kept("${ssh_folder(home)}/config", ssh_settings(home, program, person.name, [m.name() for m in machines]), 0o600)?
+}
+
+/// The settings that `ssh` reads.
+fn ssh_settings(home: client.Home, program: str, person: str, names: Vec<str>) -> str {
+    let hosts = ""
+    let sorted = names.clone()
+    sorted.sort_by { a, b => a.cmp(b) }
+    for n in sorted { hosts.push("$n.vial.local ") }
+    // `ssh` replaces what comes after a `%`, and then a shell reads the line.
+    let connect = "/usr/bin/env ${quoted("VIAL_HOME=${home.path}")} ${quoted(program)}".replace("%", "%%")
+    let out = "# Vial writes this file. To change something, put it into ~/.ssh/config above the line that includes this one.\n"
+    out.push("Host $hosts*.vial.local\n")
+    out.push("    User \"$person\"\n")
+    out.push("    ProxyCommand $connect machine connect '%n'\n")
+    out.push("    IdentityFile \"${ssh_folder(home).replace("%", "%%")}/key\"\n")
+    out.push(FOR_ALL)
+    out
+}
+
+const FOR_ALL: str = r#"    IdentitiesOnly yes
+    # The connection goes straight into the machine and never over a network, so nobody else can answer. And a new
+    # machine may have the name of an old one.
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+    # A machine only has the languages that you install there. This one always works.
+    SetEnv LANG=C.UTF-8
+"#
+
+/// In quotes, so that a shell takes it as it is.
+fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// Your settings for `ssh`, and where they really are: some people keep them elsewhere, with a link to them.
+priv fn read_ssh_config() -> (str, str) needs { std.sys.Host } fails { client.Problem } {
+    let folder = "${std.sys.home_dir() ?? fail problem("could not find your home folder")}/.ssh"
+    if !(std.sys.Fs.exists(folder) ?? false) { std.sys.Fs.create_dir_mode(folder, 0o700) ?? fail problem("could not make $folder") }
+    let path = "$folder/config"
+    if (try std.sys.Fs.lstat(path)) is .Err(_) { return (path, "") }
+    let real = std.sys.Fs.resolve(path) ?? fail problem("could not read $path")
+    (real, std.sys.Fs.read_text(real) ?? fail problem("could not read $path"))
+}
+
+/// Writes a file so that it's either the old one or the new one, whatever happens meanwhile. If there was one, its
+/// permissions stay.
+priv fn write_kept(path: str, text: str, mode: u32) needs { std.sys.Fs, std.sys.Process } fails { client.Problem } {
+    let trouble = "could not write $path"
+    let next = "$path.vial"
+    let before = (try std.sys.Fs.stat(path)).ok()
+    let rights = if before is .Some(s) { s.mode.to_u32() & 0o777 } else { mode }
+    std.sys.Fs.write_atomic(next, std.bytes.of_str(text)) ?? fail problem(trouble)
+    let digits = std.bytes.Bytes.new()
+    for shift in [6u32, 3u32, 0u32] { digits.push_byte('0' + (rights >> shift & 7).to_u8()) }
+    run(["/bin/chmod", std.text.from_utf8_lossy(digits.view_of()), next.clone()]) ?? fail problem(trouble)
+    std.sys.Fs.rename(next, path) ?? fail problem(trouble)
+}
+
+/// Starts an `sshd` for one connection, which is its input and output. Its argument is who may come in. Such a line in a
+/// file of the machine would be wrong as soon as there's a new key, so `sshd` gets it from a command.
+const LET_IN: str = r#"
+sshd=$(PATH=$PATH:/usr/sbin:/usr/local/sbin command -v sshd) || { echo "there's no sshd in this machine any more; install openssh-server" >&2; exit 1; }
+logins() { [ -S /run/dbus/system_bus_socket ] && [ ! -e /run/nologin ]; }
+booted logins
+[ -d /run/sshd ] || mkdir -m 755 /run/sshd
+[ -e /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >&2
+echo=$(command -v /bin/echo || command -v /usr/bin/echo)
+exec "$sshd" -i -o PubkeyAuthentication=yes -o AuthorizedKeysCommandUser=root -o "AuthorizedKeysCommand=$echo $1"
+"#
+
+/// Connects this program's input and output to `sshd` in a machine. `host` is what someone gave `ssh`.
+fn connect_ssh(home: client.Home, host: str) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { client.Problem } {
+    let name = if host.ends_with(".vial.local") { host[0..host.len() - ".vial.local".len()] } else { host }
+    let m = pick_machine(home, name)?
+    let key = (std.sys.Fs.read_text("${ssh_folder(home)}/key.pub") ?? fail problem("there's no key for ssh; run: vial machine ssh")).trim()
+    run_in(home, m, MachineShell { user: "0", cmd: ["/bin/sh", "-c", "$BOOTED$LET_IN", "vial", key], env: [], attach_stdin: true, attach_stdout: true, attach_stderr: true, tty: false })?
+}

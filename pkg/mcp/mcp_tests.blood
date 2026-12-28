@@ -1,0 +1,97 @@
+namespace mcp
+
+fn sample() -> Server {
+    Server { name: "vial", title: "Vial", version: "1.2", instructions: "Say \"hi\"\nfirst.", tools: "[{\"name\":\"look\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"run\",\"inputSchema\":{\"type\":\"object\"}}]" }
+}
+
+/// What gets sent for a line, or what happens instead.
+fn said(s: Server, mut session: Session, sent: str) -> str {
+    match s.hear(mut session, std.bytes.of_str(sent)) {
+        .Reply { line } => line
+        .Use { call } => "use ${call.tool} ${call.arguments} for ${call.client}, ${call.key()}"
+        .Cancel { key } => "cancel $key"
+        .Nothing => ""
+    }
+}
+
+fn has(text: str, part: str) -> bool { (try std.text.find(text, part)) is .Ok(_) }
+
+const META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"codex","version":"2"},"io.modelcontextprotocol/clientCapabilities":{}}"#
+
+test "a client that says hello first" {
+    let (s, session) = (sample(), Session.new())
+    let hello = said(s, mut session, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}}}"#)
+    assert hello == r#"{"jsonrpc":"2.0","result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"vial","title":"Vial","version":"1.2"},"instructions":"Say \"hi\"\nfirst."},"id":0}"#
+    assert said(s, mut session, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == ""
+    assert said(s, mut session, r#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#) == r#"{"jsonrpc":"2.0","result":{},"id":"a"}"#
+    assert said(s, mut session, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#) == "{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":${s.tools}},\"id\":1}"
+    assert said(s, mut session, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"image":"a\nb"}}}"#) == r#"use run {"image":"a\nb"} for claude-code, 2"#
+    assert said(s, mut session, r#"{"jsonrpc":"2.0","id":"2","method":"tools/call","params":{"name":"look"}}"#) == r#"use look {} for claude-code, "2""#
+    assert said(s, mut session, r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"2","reason":"x"}}"#) == r#"cancel "2""#
+    // The newest version's questions mean nothing in the older ones.
+    assert has(said(s, mut session, r#"{"jsonrpc":"2.0","id":3,"method":"server/discover"}"#), "-32601")
+}
+
+test "a version that nobody knows" {
+    let (s, session) = (sample(), Session.new())
+    assert has(said(s, mut session, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2031-01-01"}}"#), r#""protocolVersion":"2025-11-25""#)
+    let odd = r#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2031-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    assert said(s, mut session, odd) == r#"{"jsonrpc":"2.0","error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28"],"requested":"2031-01-01"}},"id":4}"#
+}
+
+test "a client whose requests say everything" {
+    let (s, session) = (sample(), Session.new())
+    let found = said(s, mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{$META}}")
+    assert has(found, r#""result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}"#) && has(found, r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"vial""#)
+    let tools = said(s, mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{$META}}")
+    assert has(tools, r#""resultType":"complete","tools":[{"name":"look""#) && has(tools, r#""ttlMs":3600000,"cacheScope":"public""#)
+    assert said(s, mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",$META}}") == "use look {} for codex, 3"
+    // The next request says nothing about its version, and what came before doesn't count.
+    assert has(said(s, mut session, r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#), "-32602")
+    let without = r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#
+    assert has(said(s, mut session, without), "-32602")
+}
+
+test "what a tool said" {
+    let (s, session) = (sample(), Session.new())
+    let step = s.hear(mut session, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",$META}}"))
+    assert step is .Use { .. }
+    if step is .Use { call } {
+        assert call.reply(s, Outcome { text: "one\ntwo \"x\"", data: "", failed: true }) == r#"{"jsonrpc":"2.0","result":{"resultType":"complete","content":[{"type":"text","text":"one\ntwo \"x\""}],"isError":true,"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"vial","title":"Vial","version":"1.2"}}},"id":7}"#
+        let line = call.reply(s, Outcome { text: "{}", data: "{\"a\":1}", failed: false })
+        assert has(line, r#""structuredContent":{"a":1},"isError":false"#) && !has(line, "\n")
+    }
+}
+
+test "messages that make no sense" {
+    let (s, session) = (sample(), Session.new())
+    let broken = said(s, mut session, "{")
+    assert has(broken, r#""error":{"code":-32700"#) && has(broken, r#""id":null"#)
+    assert has(said(s, mut session, "[]"), "-32600") && has(said(s, mut session, r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#), "-32600")
+    assert has(said(s, mut session, r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#), "-32600")
+    assert has(said(s, mut session, r#"{"id":1,"method":"ping"}"#), "-32600")
+    let _ = said(s, mut session, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#)
+    for (params, code) in [(r#"{"name":"nothing"}"#, "-32602"), ("{}", "-32602"), (r#"{"name":"look","arguments":[1]}"#, "-32602"), (r#"{"name":5}"#, "-32602")] {
+        assert has(said(s, mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":$params}"), code)
+    }
+    assert has(said(s, mut session, r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#), "-32601")
+    assert said(s, mut session, r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#) == ""
+    // A name that would be trouble where it's shown.
+    assert has(said(s, mut session, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"a\u001b[31m\nb"}}}"#), "result")
+    assert said(s, mut session, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look"}}"#) == "use look {} for a[31mb, 1"
+}
+
+test "arguments that a tool doesn't have" {
+    let s = Server { name: "x", title: "X", version: "1", instructions: "", tools: r#"[{"name":"look","inputSchema":{"type":"object"}},{"name":"run","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"name":{}},"required":["image"]}}]"# }
+    let session = Session.new()
+    let _ = said(s, mut session, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#)
+    for (params, wanted) in [
+        (r#"{"name":"run","arguments":{"image":"a","name":"b"}}"#, ""), (r#"{"name":"look"}"#, "")
+        (r#"{"name":"run","arguments":{"name":"b"}}"#, "the argument image is missing")
+        (r#"{"name":"run","arguments":{"image":"a","nmae":"b"}}"#, "run has no argument called nmae. It has: image, name")
+    ] {
+        let step = s.hear(mut session, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":$params}"))
+        assert step is .Use { .. }
+        if step is .Use { call } { assert s.complaint(call) == wanted }
+    }
+}

@@ -1,0 +1,606 @@
+namespace vial
+
+// What an agent sees: the overview, logs, and whether something is ready. Nothing here changes anything or wakes a
+// project that sleeps.
+
+/// A container or a Linux machine, as the tools need it.
+struct Target {
+    id: str
+    name: str
+    machine: bool
+    /// The Compose project, or an empty text.
+    project: str
+    service: str
+    image: str
+    state: str
+    health: str
+    exit_code: i64
+    /// When it started or ended, in nanoseconds since 1970, or 0.
+    since: i64
+    memory: u64
+    ports: Vec<str>
+    terminal: bool
+    /// Who made it through `vial mcp`, and where they or Compose worked.
+    agent: str
+    folder: str
+}
+
+fn Target.path(t: Target) -> str { if t.machine { "${client.MACHINES}/${t.id}" } else { "/containers/${t.id}" } }
+
+/// Its ports on the Mac, such as `localhost:8080 -> 80`.
+fn Target.addresses(t: Target) -> Vec<str> { ["localhost:${p.replace(":", " -> ")}" for p in t.ports] }
+
+/// Made by an agent in this folder.
+fn Agent.owns(a: Agent, t: Target) -> bool { !t.agent.is_empty() && t.folder == a.folder }
+
+fn Agent.may_change(a: Agent, t: Target) -> bool { a.everything || a.owns(t) || a.allowed.contains(t.name) || !t.project.is_empty() && a.allowed.contains(t.project) }
+
+fn Errand.started_by(e: Errand, t: Target) -> str {
+    if e.agent.owns(t) { return if t.agent == e.client || t.agent == UNNAMED { "you" } else { "you, or rather ${t.agent} in the same folder" } }
+    if !t.agent.is_empty() { return "${t.agent} in ${t.folder}" }
+    if t.machine { return "vial machine create" }
+    if !t.folder.is_empty() { return "Compose in ${t.folder}" }
+    "docker, or a program that uses its API"
+}
+
+/// An agent that doesn't say who it is.
+const UNNAMED: str = "agent"
+const AGENT_LABEL: str = "vial.agent"
+const AGENT_FOLDER_LABEL: str = "vial.agent.folder"
+
+/// Asks the engine something that it answers with JSON.
+fn Agent.ask<T: std.Json>(a: Agent, path: str) -> T needs { Threadable, std.os.Libc } fails { client.Problem } {
+    oci.read_json<T>(a.home.demand("GET", path, "", client.PATIENCE)?) ?? fail problem("Vial's answer makes no sense. Its log is ${a.home.log()}")
+}
+
+/// Everything there is.
+fn Agent.things(a: Agent) -> Vec<Target> needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let out: Vec<Target> = []
+    let all = a.ask<client.Overview>("/vial/overview")?
+    for p in all.projects {
+        for c in p.containers {
+            let state = if p.facts.state == "asleep" && c.state == "running" { "asleep" } else { c.state.clone() }
+            out.push(Target {
+                id: c.id.clone(), name: c.name.clone(), machine: false, project: if p.composed { p.key.clone() } else { "" }, service: c.service.clone(), image: c.image.clone(), state, health: c.health.clone()
+                exit_code: c.exit_code, since: c.since, memory: c.memory, ports: c.ports.clone(), terminal: c.terminal, agent: c.agent.clone(), folder: c.folder.clone()
+            })
+        }
+    }
+    for m in a.home.machines()? {
+        let ports: Vec<str> = []
+        for p in m.ports { if !ports.contains("${p.private_port}:${p.private_port}") { ports.push("${p.private_port}:${p.private_port}") } }
+        out.push(Target {
+            id: m.id.clone(), name: m.name(), machine: true, project: "", service: "", image: m.image.clone(), state: m.state.clone(), health: "", exit_code: 0, since: 0, memory: 0, ports, terminal: true
+            agent: m.labels.get(AGENT_LABEL) ?? "", folder: m.labels.get(AGENT_FOLDER_LABEL) ?? ""
+        })
+    }
+    out
+}
+
+/// The one that an agent means. A container can also be meant by its service, if there's only one of those.
+fn Agent.find(a: Agent, container: Option<str>, machine: Option<str>) -> Target needs { Threadable, std.os.Libc } fails { client.Problem } {
+    if container is .Some(_) && machine is .Some(_) { fail problem("say either container or machine, not both") }
+    let is_machine = machine is .Some(_)
+    let said: str = machine ?? container ?? fail problem("say which container or machine")
+    let name = said.strip_prefix("/") ?? said.clone()
+    let all = [t.clone() for t in a.things()? if t.machine == is_machine]
+    for t in all { if t.name == name || t.id == name { return t.clone() } }
+    let close = [t.clone() for t in all if name.len() >= 6 && t.id.starts_with(name) || !name.is_empty() && t.service == name]
+    if close.len() == 1 { return close[0].clone() }
+    if close.len() > 1 { fail problem("$name could be ${std.text.join([t.name.clone() for t in close], " or ")}") }
+    fail problem("There's no ${if is_machine { "machine" } else { "container" }} called $name. There ${if all.len() == 1 { "is" } else { "are" }} ${if all.is_empty() { "none" } else { std.text.join([t.name.clone() for t in all], ", ") }}.")
+}
+
+// Who uses something
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Uses { time: u64, containers: Vec<UseView> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct UseView { id: str, ports: Vec<OpenPort>, visitors: Vec<Visitor>, programs: u64, attached: u64, worked: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct OpenPort { port: u16, kind: str, local: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Visitor { name: str, port: u16, count: u64 }
+
+/// Who uses something right now, in words. `own` are names that don't count.
+fn UseView.words(u: UseView, own: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in u.visitors {
+        if !v.name.is_empty() && own.contains(v.name) { continue }
+        out.push("${if v.name.is_empty() { "this Mac" } else { v.name }} has ${v.count} connection${if v.count == 1 { "" } else { "s" }} to port ${v.port}")
+    }
+    if u.programs > 0 { out.push("someone runs ${if u.programs == 1 { "a program" } else { "${u.programs} programs" }} in it") }
+    if u.attached > 0 { out.push("someone is attached to it, such as docker run without -d") }
+    out
+}
+
+// The overview
+
+@derive(std.Json)
+struct OverviewReport {
+    projects: Vec<ProjectReport>
+    @std.Json(omit_empty: true)
+    machines: Vec<TargetReport>
+    @std.Json(omit_empty: true)
+    left_out: str
+}
+
+@derive(std.Json)
+struct ProjectReport { project: str, containers: Vec<TargetReport> }
+
+@derive(std.Json)
+struct TargetReport {
+    name: str
+    @std.Json(omit_empty: true)
+    service: str
+    image: str
+    state: str
+    @std.Json(omit_empty: true)
+    health: str
+    /// How long it has been like this.
+    @std.Json(omit_empty: true, rename: "for")
+    lasts: str
+    @std.Json(omit_empty: true)
+    ports: Vec<str>
+    @std.Json(omit_empty: true)
+    address: str
+    /// Ports where a program waits, as others in its networks see them.
+    @std.Json(omit_empty: true)
+    listens: Vec<str>
+    @std.Json(omit_empty: true)
+    memory_mb: Option<u64>
+    started_by: str
+    yours: bool
+    @std.Json(omit_empty: true)
+    used_by: Vec<str>
+    @std.Json(omit_empty: true)
+    problem: str
+    @std.Json(omit_empty: true)
+    recent_errors: Vec<str>
+}
+
+/// For how long a container that ended well is news.
+const NEWS_FOR: i64 = 86400
+/// How far back errors are recent, in seconds.
+const RECENT: i64 = 600
+const ERRORS_SHOWN: u64 = 3
+
+fn Errand.show_overview(e: Errand, w: OverviewWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let things = e.agent.things()?
+    let uses = e.agent.ask<Uses>("/vial/uses")?
+    let names = e.agent.ask<client.DomainsView>("/vial/domains")?
+    let now = std.sys.Clock.wall().ns
+    let out = OverviewReport { projects: [], machines: [], left_out: "" }
+    let old: u64 = 0
+    for t in things {
+        if w.project is .Some(p) && t.project != p { continue }
+        let ended_well = t.state == "exited" && t.exit_code == 0 && t.since > 0 && (now - t.since) / 1000000000 > NEWS_FOR
+        if ended_well && !(w.all ?? false) {
+            old += 1
+            continue
+        }
+        let report = e.report(t, uses, names, now)
+        if t.machine {
+            out.machines.push(report)
+            continue
+        }
+        let at = out.projects.len()
+        for n in 0..out.projects.len() { if out.projects[n].project == t.project { at = n } }
+        if at == out.projects.len() { out.projects.push(ProjectReport { project: t.project.clone(), containers: [] }) }
+        out.projects[at].containers.push(report)
+    }
+    if w.project is .Some(p) && out.projects.is_empty() && old == 0 { fail problem("There's no Compose project called $p") }
+    if old > 0 { out.left_out = "$old containers that ended well more than a day ago. Set all to see them" }
+    data(std.json.encode(out))
+}
+
+/// The same as text, for those that don't read data.
+fn data(json: str) -> mcp.Outcome { mcp.Outcome { text: json.clone(), data: json.clone(), failed: false } }
+
+priv fn Errand.report(e: Errand, t: Target, uses: Uses, names: client.DomainsView, now: i64) -> TargetReport needs { Threadable, std.os.Libc } {
+    let out = TargetReport {
+        name: t.name.clone(), service: t.service.clone(), image: t.image.clone(), state: t.state.clone(), health: t.health.clone(), lasts: "", ports: [], address: names.address(t.name), listens: [], memory_mb: if t.memory > 0 { .Some(t.memory / 1048576) } else { .None }
+        started_by: e.started_by(t), yours: e.agent.owns(t), used_by: [], problem: "", recent_errors: []
+    }
+    if t.since > 0 && now > t.since { out.lasts = long_words(((now - t.since) / 1000000000).cast_unsigned()) }
+    out.ports = t.addresses()
+    for u in uses.containers {
+        if u.id != t.id { continue }
+        out.used_by = u.words([])
+        for p in u.ports { out.listens.push("${p.port}${if p.kind == "tcp" { "" } else { "/${p.kind}" }}${if p.local { " (only inside)" } else { "" }}") }
+    }
+    let failed = !t.machine && t.state is "exited" | "restarting" | "dead" && t.exit_code != 0
+    if failed || t.health == "unhealthy" {
+        let i: Option<Inspection> = (try e.agent.ask<Inspection>("${t.path()}/json")).ok()
+        if i is .Some(facts) { out.problem = if failed { exit_words(t.exit_code, facts.state.out_of_memory) } else { "its health check fails: ${facts.check_said()}" } }
+    }
+    if !t.machine && t.state != "created" {
+        let found = e.read_log(t, if failed { "tail=2000" } else { "tail=2000&since=${now / 1000000000 - RECENT}" }, Filter { errors: true, contains: "", inside: false }, ERRORS_SHOWN) ?? Reading.new()
+        // One that failed without an error in its log still said something at the end.
+        if failed && found.lines.is_empty() { found = e.read_log(t, "tail=$ERRORS_SHOWN", Filter.all(), ERRORS_SHOWN) ?? Reading.new() }
+        for l in found.lines { out.recent_errors.push(cut(l.text, 300)) }
+    }
+    out
+}
+
+// Logs
+
+struct LogLine { time: str, text: str }
+
+/// What came out of a log.
+struct Reading {
+    /// The last ones that fit.
+    lines: Vec<LogLine>
+    /// How many there were.
+    count: u64
+    /// The time of the last line, whether it's one of them or not, and how many lines have that time.
+    last: str
+    same: u64
+    /// Every line that was read has the time of the last one, so there may be more of those before them.
+    at_once: bool
+}
+
+fn Reading.new() -> Reading { Reading { lines: [], count: 0, last: "", same: 0, at_once: true } }
+
+/// Which lines somebody wants.
+struct Filter { errors: bool, contains: str, inside: bool }
+
+fn Filter.all() -> Filter { Filter { errors: false, contains: "", inside: false } }
+
+fn Filter.takes(mut f: Filter, line: str) -> bool {
+    if f.errors {
+        // A stack trace belongs to the error before it.
+        f.inside = is_error(line) || f.inside && goes_on(line)
+        if !f.inside { return false }
+    }
+    f.contains.is_empty() || line.contains(f.contains)
+}
+
+/// Reads a part of a log, and keeps the last `most` lines that `filter` takes. `query` says which part, and `skip` leaves
+/// out lines that were seen already: so many with exactly this time.
+fn Errand.read_log(e: Errand, t: Target, query: str, move filter: Filter, most: u64) -> Reading needs { Threadable, std.os.Libc } fails { client.Problem } {
+    e.read_log_after(t, query, filter, most, ("", 0))?
+}
+
+fn Errand.read_log_after(e: Errand, t: Target, query: str, move filter: Filter, most: u64, skip: (str, u64)) -> Reading needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let s = converse(e.agent.home, "GET", "${t.path()}/logs?stdout=1&stderr=1&timestamps=1&$query", "", false)?
+    let out = Reading.new()
+    let held = std.bytes.Bytes.new()
+    while s.next() is .Some(part) {
+        held.push_bytes(part.view_of())
+        loop {
+            let line = next_record(mut held, t.terminal) ?? break
+            let at = std.text.find(line, " ") ?? continue
+            let time = line[0..at].clone()
+            if time == out.last { out.same += 1 } else {
+                out.at_once = out.last.is_empty()
+                out.last = time.clone()
+                out.same = 1
+            }
+            if time == skip.0 && out.same <= skip.1 { continue }
+            let text = plain(line[at + 1..line.len()].clone())
+            if !filter.takes(text) { continue }
+            out.count += 1
+            out.lines.push(LogLine { time, text })
+            if out.lines.len() >= 2 * most + 100 { out.lines = [l.clone() for l in out.lines[out.lines.len() - most..]] }
+        }
+        // Nobody wants to know any more.
+        if e.wait_for(-1, 0) == .Stopped { break }
+    }
+    s.close()
+    if out.lines.len() > most { out.lines = [l.clone() for l in out.lines[out.lines.len() - most..]] }
+    out
+}
+
+/// Takes the next line from what the engine sent. Without a terminal, there's how long each piece is in front of it.
+fn next_record(mut held: std.bytes.Bytes, terminal: bool) -> Option<str> {
+    let front: u64 = if terminal { 0 } else { 8 }
+    let size: u64 = 0
+    if terminal {
+        let end = std.bytes.find_byte(held.view_of(), 0, held.len(), '\n')
+        if end >= held.len() { return .None }
+        size = end + 1
+    } else {
+        if held.len() < 8 { return .None }
+        size = std.bytes.load_u32_be(held.view_of(), 4).to_u64()
+        if held.len() < 8 + size { return .None }
+    }
+    let line = std.text.from_utf8_lossy(held.view_range(front, front + size))
+    held.consume(front + size)
+    .Some(line.strip_suffix("\n") ?? line)
+}
+
+const USUAL_LINES: u64 = 100
+const MOST_LINES: u64 = 1000
+/// How many lines to look through for some, if nobody says where to start.
+const LOOKED_THROUGH: u64 = 20000
+/// Lines have the time at which the engine read them. It reads up to 64 KB at once, and each line takes at least a byte.
+const MOST_AT_ONCE: u64 = 65537
+const LINE_SHOWN: u64 = 2000
+const LOG_SHOWN: u64 = 40000
+
+fn Errand.show_log(e: Errand, w: LogWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let t = e.agent.find(w.container, w.machine)?
+    let most = std.num.clamp(w.lines ?? USUAL_LINES, 1, MOST_LINES)
+    let filter = Filter { errors: w.errors ?? false, contains: words_in(w.contains), inside: false }
+    let picky = filter.errors || !filter.contains.is_empty()
+    let after = read_place(words_in(w.after)) ?? fail problem("after isn't a place that an earlier answer ended with")
+    let query = if !after.0.is_empty() { since(after.0) } else if w.after is .Some(_) { "" } else if picky { "tail=$LOOKED_THROUGH" } else { "tail=${most + 1}" }
+    let got = e.read_log_after(t, query, filter.clone(), most, after)?
+    // The place has to say how many lines came at that time, or some would look new next time.
+    if got.at_once && query.starts_with("tail=") { got = e.read_log_after(t, "tail=$MOST_AT_ONCE", filter.clone(), most, after)? }
+    let place = if got.last.is_empty() { w.after ?? START } else { "${got.last}+${got.same}" }
+    let shown = got.lines.len()
+    let what = "line${if shown == 1 { "" } else { "s" }}${if filter.errors { " about errors" } else { "" }}"
+    let out = "${t.name}: "
+    if got.count == 0 { out.push("no ${if w.after is .Some(_) { "new " } else { "" }}$what") } else {
+        out.push("$shown ${if w.after is .Some(_) { "new " } else { "" }}$what")
+        // Without a filter, we only asked for one more than we show.
+        if got.count > shown { out.push(if picky || w.after is .Some(_) { ", the last of ${got.count}" } else { ", and there are earlier ones" }) }
+        let first = got.lines[0].time.clone()
+        let when = first[0..std.num.min(first.len(), 19)].clone()
+        out.push(", since ${when.replace("T", " ")} UTC")
+    }
+    out.push(". ${t.state_words()} For what comes next: after=\"$place\"\n")
+    let body = ""
+    for l in got.lines {
+        body.push(if l.time.len() >= 19 { "\n${l.time[11..19]} " } else { "\n" })
+        body.push(cut(l.text, LINE_SHOWN))
+    }
+    if body.len() > LOG_SHOWN {
+        // The newest matter most.
+        let bytes = std.bytes.of_str(body)
+        let from = bytes.len() - LOG_SHOWN
+        while from < bytes.len() && bytes[from] != '\n' { from += 1 }
+        body = "\n[... $from bytes left out; ask for fewer lines or only for errors ...]${std.text.from_utf8_lossy(bytes[from..])}"
+    }
+    out.push(body)
+    mcp.Outcome { text: out, data: "", failed: false }
+}
+
+/// The place before the first line.
+const START: str = "start"
+
+/// Asks the engine for what a log has from a time on. It wants that in seconds.
+fn since(time: str) -> str {
+    let ns = match (try std.time.parse_rfc3339(time)) {
+        .Ok(at) => at.ns
+        .Err(_) => return ""
+    }
+    let fraction = "${ns % 1000000000}"
+    while fraction.len() < 9 { fraction = "0$fraction" }
+    "since=${ns / 1000000000}.$fraction"
+}
+
+/// A place in a log: the time of the last line that was seen, and how many with that time were seen.
+fn read_place(text: str) -> Option<(str, u64)> {
+    if text is "" | "start" { return .Some(("", 0)) }
+    let at = std.text.rfind(text, "+") ?? return .None
+    let time = text[0..at].clone()
+    if (try std.time.parse_rfc3339(time)) is .Err(_) { return .None }
+    .Some((time, std.num.parse_u64(text[at + 1..text.len()].clone()) ?? return .None))
+}
+
+fn Target.state_words(t: Target) -> str {
+    if t.state == "exited" && !t.machine { "It has ended (exit code ${t.exit_code})." } else if t.state == "exited" { "It's off." } else { "It's ${t.state}${if t.health.is_empty() { "" } else { " and ${t.health}" }}." }
+}
+
+// Whether something is ready
+
+/// The parts of `docker inspect` that say how it's going.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Inspection { state: StateView, restart_count: i64, config: ConfigView, host_config: TermsView }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct StateView {
+    status: str
+    @std.Json(rename: "OOMKilled")
+    out_of_memory: bool
+    exit_code: i64
+    error: str
+    started_at: str
+    health: Option<HealthView>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct HealthView { status: str, log: Option<Vec<CheckView>> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct CheckView { exit_code: i64, output: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ConfigView { exposed_ports: Option<Map<str, Nothing>> }
+
+@derive(std.Json)
+struct Nothing {}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct TermsView { port_bindings: Option<Map<str, Option<Vec<Binding>>>> }
+
+@derive(std.Json)
+struct Binding {
+    @std.Json(rename: "HostIp", default: true)
+    host_ip: str
+    @std.Json(rename: "HostPort", default: true)
+    host_port: str
+}
+
+/// What the last health check said.
+fn Inspection.check_said(i: Inspection) -> str {
+    let h = i.state.health ?? return "nothing"
+    let all = h.log ?? return "nothing yet"
+    if all.is_empty() { return "nothing yet" }
+    let last = all[all.len() - 1]
+    let said = last.output.trim()
+    if said.is_empty() { "exit code ${last.exit_code}, without a word" } else { "${cut(said, 500)} (exit code ${last.exit_code})" }
+}
+
+/// The TCP ports that the container is meant to have.
+fn Inspection.wanted_ports(i: Inspection) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let names: Vec<str> = []
+    if i.config.exposed_ports is .Some(m) { for k in m.keys() { names.push(k.clone()) } }
+    if i.host_config.port_bindings is .Some(m) { for k in m.keys() { names.push(k.clone()) } }
+    for name in names {
+        let port = std.num.parse_u16((name.strip_suffix("/tcp") ?? name).clone()) ?? continue
+        if !out.contains(port) { out.push(port) }
+    }
+    std.slice.sort(mut out)
+    out
+}
+
+@derive(std.Json)
+struct Verdict {
+    name: str
+    /// `ready`, `ended`, `failed` or `still waiting`.
+    result: str
+    why: str
+    @std.Json(omit_empty: true)
+    last_lines: Vec<str>
+}
+
+/// How long something without ports or a health check has to run to count as ready.
+const SETTLED_AFTER: i64 = 3
+const LAST_LINES: u64 = 20
+
+fn Errand.wait_as_told(e: Errand, w: WaitWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let until = deadline(w.seconds)
+    let goal = check_goal(if w.until is .Some(u) { u } else { "ready" }, false)?
+    if w.project is .Some(p) {
+        if w.container is .Some(_) || w.machine is .Some(_) { fail problem("say either project, container or machine") }
+        return e.wait_for_project(p, goal, words_in(w.log), until)?
+    }
+    let t = e.agent.find(w.container, w.machine)?
+    data(std.json.encode(e.wait_until(t, goal, words_in(w.log), until)?))
+}
+
+/// What an agent can wait for.
+fn check_goal(word: str, started: bool) -> str fails { client.Problem } {
+    if word is "ready" | "ended" || started && word == "started" { return word.clone() }
+    fail problem("until can be ready${if started { ", started" } else { "" }} or ended")
+}
+
+@derive(std.Json)
+struct ProjectVerdict { project: str, result: str, containers: Vec<Verdict> }
+
+priv fn Errand.wait_for_project(e: Errand, project: str, goal: str, log: str, latest: u64) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let until = latest
+    let crew = [t.clone() for t in e.agent.things()? if t.project == project && !project.is_empty()]
+    if crew.is_empty() { fail problem("There's no Compose project called $project") }
+    let out = ProjectVerdict { project: project.clone(), result: goal.clone(), containers: [] }
+    let left: Vec<Target> = crew.clone()
+    // One that fails keeps the rest from getting anywhere, so that's worth to know at once.
+    while !left.is_empty() && out.result != "failed" {
+        let late = std.sys.Clock.now() >= until || e.wait_for(-1, 0) == .Stopped
+        let next: Vec<Target> = []
+        for t in left {
+            let v = e.judge(t, goal, log)?
+            if v.result == "still waiting" && !late {
+                next.push(t.clone())
+                continue
+            }
+            if v.result is "failed" | "still waiting" {
+                v.last_lines = e.last_lines(t)
+                if out.result != "failed" { out.result = v.result.clone() }
+            }
+            out.containers.push(v)
+        }
+        left = next
+        if !left.is_empty() && e.wait_for(-1, client.SECOND / 4) == .Stopped { until = 0 }
+    }
+    for t in left { out.containers.push(Verdict { name: t.name.clone(), result: "still waiting", why: "", last_lines: [] }) }
+    data(std.json.encode(out))
+}
+
+/// Waits for one container or machine, and says how it went.
+fn Errand.wait_until(e: Errand, t: Target, goal: str, log: str, until: u64) -> Verdict needs { Threadable, std.os.Libc } fails { client.Problem } {
+    loop {
+        let v = e.judge(t, goal, log)?
+        if v.result == "still waiting" && std.sys.Clock.now() < until && e.wait_for(-1, client.SECOND / 5) != .Stopped { continue }
+        if !(v.result is "ready" | "started") { v.last_lines = e.last_lines(t) }
+        return v
+    }
+}
+
+fn Errand.last_lines(e: Errand, t: Target) -> Vec<str> needs { Threadable, std.os.Libc } {
+    let got = e.read_log(t, "tail=$LAST_LINES", Filter.all(), LAST_LINES) ?? Reading.new()
+    [cut(l.text, 500) for l in got.lines]
+}
+
+/// How something is doing right now.
+priv fn Errand.judge(e: Errand, t: Target, goal: str, log: str) -> Verdict needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let i = e.agent.ask<Inspection>("${t.path()}/json")?
+    let (result, why) = if t.machine { e.judge_machine(t, i, goal)? } else { e.judge_container(t, i, goal, log)? }
+    Verdict { name: t.name.clone(), result, why, last_lines: [] }
+}
+
+/// A machine says in its log when it's set up.
+priv fn Errand.judge_machine(e: Errand, t: Target, i: Inspection, goal: str) -> (str, str) needs { Threadable, std.os.Libc } fails { client.Problem } {
+    if goal == "ended" { return if i.state.status == "exited" { ("ended", "it's off") } else { ("still waiting", "it's on") } }
+    let got = e.read_log(t, "", Filter { errors: false, contains: TOLD, inside: false }, 10)?
+    let step = "it hasn't said anything yet"
+    for l in got.lines {
+        if !l.text.starts_with(TOLD) { continue }
+        let said = l.text[TOLD.len()..l.text.len()].clone()
+        if said.starts_with("failed: ") { return ("failed", said) }
+        if said == "ready" { return if i.state.status == "running" { ("ready", "it's on") } else { ("failed", "it's off. Turn it on with start") } }
+        step = said
+    }
+    if i.state.status != "running" { return ("failed", "it ended before it was set up") }
+    ("still waiting", "it's being set up: $step")
+}
+
+priv fn Errand.judge_container(e: Errand, t: Target, i: Inspection, goal: str, log: str) -> (str, str) needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let s = i.state
+    if s.status is "exited" | "dead" {
+        let why = exit_words(s.exit_code, s.out_of_memory)
+        if !s.error.is_empty() { why = "$why. ${s.error}" }
+        return (if s.exit_code == 0 || goal == "ended" { "ended" } else { "failed" }, why)
+    }
+    if s.status == "created" { return if s.error.is_empty() { ("still waiting", "it was made, but nobody has started it yet") } else { ("failed", "it couldn't start: ${s.error}") } }
+    if s.status == "restarting" { return ("failed", "it ends again and again, and Vial starts it again each time (${i.restart_count} times so far): ${exit_words(s.exit_code, s.out_of_memory)}") }
+    if goal == "ended" { return ("still waiting", "it's still running") }
+    let lasts = match (try std.time.parse_rfc3339(s.started_at)) {
+        .Ok(at) => (std.sys.Clock.wall().ns - at.ns) / 1000000000
+        .Err(_) => 0
+    }
+    if i.restart_count > 2 && lasts < SETTLED_AFTER { return ("failed", "it ends again and again, and was started again ${i.restart_count} times") }
+    if !log.is_empty() {
+        let got = e.read_log(t, since(s.started_at), Filter { errors: false, contains: log.clone(), inside: false }, 1)?
+        return if got.count > 0 { ("ready", "its log says: ${cut(got.lines[0].text, 300)}") } else { ("still waiting", "its log doesn't have that text since it started") }
+    }
+    if s.health is .Some(h) {
+        return match h.status {
+            "healthy" => ("ready", "it's healthy")
+            "unhealthy" => ("failed", "it runs, but its health check fails: ${i.check_said()}")
+            _ => ("still waiting", "it runs, but its health check hasn't passed yet. The last one said: ${i.check_said()}")
+        }
+    }
+    let uses = e.agent.ask<Uses>("/vial/uses")?
+    let wanted = i.wanted_ports()
+    let (open, hidden): (Vec<u16>, Vec<u16>) = ([], [])
+    for u in uses.containers {
+        if u.id != t.id { continue }
+        for p in u.ports { if p.kind == "tcp" { if p.local { hidden.push(p.port) } else { open.push(p.port) } } }
+    }
+    for p in open { if wanted.is_empty() || wanted.contains(p) { return ("ready", "it has no health check, but a program listens on port $p") } }
+    if wanted.is_empty() {
+        return if lasts >= SETTLED_AFTER { ("ready", "it has run for ${long_words(lasts.cast_unsigned())}. It has neither a health check nor a port, so nobody can tell more") } else { ("still waiting", "it has only just started") }
+    }
+    for p in hidden { if wanted.contains(p) { return ("still waiting", "the program on port $p only listens on 127.0.0.1, so nobody outside of the container can reach it. Have it listen on 0.0.0.0") } }
+    let but = if open.is_empty() { "" } else { ", only on ${std.text.join(["$p" for p in open], ", ")}" }
+    ("still waiting", "nothing listens on ${std.text.join(["$p" for p in wanted], " or ")} yet$but")
+}

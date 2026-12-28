@@ -1,0 +1,26 @@
+namespace vial
+
+/// A Compose project, or a container that isn't part of one.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Project { name: str, state: str, containers: Vec<str> }
+
+/// The projects that sleep now.
+fn sleeping(home: client.Home) -> Vec<str> needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
+    let answer = client.ask(home.docker_socket(), "/vial/projects") ?? return []
+    [p.name.clone() for p in oci.read_json<Vec<Project>>(answer) ?? [] if p.state == "asleep"]
+}
+
+/// Has a project sleep, or wakes it.
+fn change_rest(home: client.Home, name: str, sleeps: bool) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    if !home.is_running() { fail problem("Vial isn't running. Start it with: vial start") }
+    if !client.is_name(name) { fail problem("No such project or container: $name") }
+    let path = "/vial/projects/$name/${if sleeps { "sleep" } else { "wake" }}"
+    let answer = client.request(home.docker_socket(), "POST", path, client.SLEEPS_WITHIN) ?? fail problem("Vial doesn't answer. Its log is ${home.log()}")
+    if answer.0 != 200 {
+        let why: client.Message = oci.read_json<client.Message>(answer.1) ?? fail problem("Vial's answer makes no sense")
+        fail problem(why.message)
+    }
+    let p = oci.read_json<Project>(answer.1) ?? fail problem("Vial's answer makes no sense")
+    say(if sleeps { "${p.name} is asleep. It wakes up when something needs it." } else { "${p.name} is awake." })
+}

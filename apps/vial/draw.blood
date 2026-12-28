@@ -1,0 +1,423 @@
+namespace vial
+
+// How `vial ui` looks: projects and containers at the left, and more about the chosen one at the right.
+
+/// Colours by state, as in the rest of the terminal: green, blue and grey.
+priv fn state_look(v: tui.View<client.News>, state: str) -> tui.Color {
+    let t = v.theme()
+    match state {
+        "running" => t.ok.foreground
+        "asleep" => t.link.foreground
+        "stopped" => t.faint.foreground
+        _ => t.warn.foreground
+    }
+}
+
+fn draw(mut b: client.Board, mut v: tui.View<client.News>) {
+    let left = list_width(v.width())
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        draw_top(b, mut v)
+        match b.page {
+            .Containers => {
+                v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+                    draw_list(b, mut v, left)
+                    draw_side(mut b, mut v)
+                }
+            }
+            .Images => draw_table(b, mut v, "Images", "image", b.images)
+            .Volumes => draw_table(b, mut v, "Volumes", "volume", b.volumes)
+            .Machines => draw_machines(b, mut v)
+        }
+        draw_bottom(b, mut v)
+    }
+}
+
+priv fn draw_top(b: client.Board, mut v: tui.View<client.News>) {
+    let t = v.theme()
+    let quiet = t.quiet.foreground
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2, padding: tui.Insets.x(1) }) { mut v =>
+        v.text("vial", tui.TextOptions { bold: true })
+        for (n, page, name) in [("1", client.Page.Containers, "Containers"), ("2", client.Page.Images, "Images"), ("3", client.Page.Volumes, "Volumes"), ("4", client.Page.Machines, "Machines")] {
+            let on = b.page == page
+            v.text("$n $name", tui.TextOptions { bold: on, underline: on, foreground: if on { t.text.foreground } else { quiet } })
+            v.on_click(client.News.Turn { page })
+        }
+        v.spacer(.Fill, .Fixed { cells: 1 })
+        if !b.trouble.is_empty() {
+            v.text(b.trouble, tui.TextOptions { foreground: t.danger.foreground })
+        } else {
+            v.text("CPU ${client.percent(b.cost_busy)}   memory ${client.memory_words(b.cost.memory)}", tui.TextOptions { foreground: quiet })
+        }
+    }
+}
+
+priv fn cell(mut v: tui.View<client.News>, text: str, width: tui.Sizing, right: bool, color: tui.Color, bold: bool) {
+    v.text_untrusted(text, tui.TextOptions { width, align: if right { .End } else { .Start }, foreground: color, bold })
+}
+
+priv fn draw_list(b: client.Board, mut v: tui.View<client.News>, width: u16) {
+    let t = v.theme()
+    let rows = b.rows()
+    v.col(tui.Box { width: .Fixed { cells: width }, height: .Fill, border: .Rounded, border_color: t.border, padding: tui.Insets.x(1), clip: true }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
+            cell(mut v, "name", .Fill, false, t.faint.foreground, false)
+            cell(mut v, "state", .Fixed { cells: 10 }, false, t.faint.foreground, false)
+            cell(mut v, "cpu", .Fixed { cells: 5 }, true, t.faint.foreground, false)
+            cell(mut v, "memory", .Fixed { cells: 7 }, true, t.faint.foreground, false)
+        }
+        if rows.is_empty() && b.trouble.is_empty() && b.seen.time > 0 {
+            v.text("No containers yet. Start one with docker run or docker compose up.", tui.TextOptions { wrap: true, width: .Fill, foreground: t.quiet.foreground })
+        }
+        // The frame, and the names of the columns.
+        let room = v.height().to_u64().saturating_sub(5)
+        for n in window(b.place(), rows.len(), room) { draw_row(b, mut v, n, rows[n]) }
+    }
+}
+
+/// The part of a list that fits, with the chosen line in it.
+fn window(chosen: u64, of: u64, room: u64) -> std.Range {
+    if of <= room { return 0..of }
+    let start = std.num.min(chosen.saturating_sub(room / 2), of - room)
+    start..start + room
+}
+
+priv fn draw_row(b: client.Board, mut v: tui.View<client.News>, n: u64, r: client.Row) {
+    let t = v.theme()
+    let p = b.seen.projects[r.project]
+    let key = b.key_of(r)
+    let on = key == b.chosen
+    let name = if r.container == client.WHOLE {
+        p.facts.name.clone()
+    } else if !p.composed {
+        p.containers[r.container].name.clone()
+    } else {
+        let c = p.containers[r.container]
+        "${if r.container + 1 == p.containers.len() { "└" } else { "├" }} ${if c.service.is_empty() { c.name.clone() } else { client.short_name(c, p.facts.name) }}"
+    }
+    let state = b.state_of(r)
+    let word = if b.waiting.contains(key) { "…" } else { state.clone() }
+    let look = tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1, background: if on { t.selected } else { tui.Color.default() } }
+    v.row(look) { mut v =>
+        cell(mut v, name, .Fill, false, t.text.foreground, r.container == client.WHOLE || on)
+        cell(mut v, word, .Fixed { cells: 10 }, false, state_look(v, state), false)
+        let runs = state == "running"
+        cell(mut v, if runs { client.percent(b.busy_of(r)) } else { "–" }, .Fixed { cells: 5 }, true, t.quiet.foreground, false)
+        let memory = b.memory_of(r)
+        cell(mut v, if memory > 0 { client.memory_words(memory) } else { "–" }, .Fixed { cells: 7 }, true, t.quiet.foreground, false)
+    }
+    v.on_click(client.News.Choose { row: n })
+}
+
+/// How wide the list of containers is.
+priv fn list_width(columns: u16) -> u16 { if columns >= 90 { 46 } else { columns / 2 } }
+
+/// How many columns and lines are left for a log or a shell.
+priv fn side_room(columns: u16, rows: u16) -> (u16, u16) {
+    let taken = list_width(columns) + 5
+    (if columns > taken { columns - taken } else { 0 }, if rows > 5 { rows - 5 } else { 0 })
+}
+
+priv fn draw_side(mut b: client.Board, mut v: tui.View<client.News>) {
+    let t = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, border_color: if b.shell.typing { t.border_focus } else { t.border }, padding: tui.Insets.x(1), clip: true }) { mut v =>
+        let (columns, rows) = side_room(v.width(), v.height())
+        b.fit(columns, rows)
+        let r = b.chosen_row() ?? return
+        let p = b.seen.projects[r.project]
+        if r.container == client.WHOLE {
+            v.text_untrusted(p.facts.name, tui.TextOptions { bold: true })
+            draw_project(b, mut v, r)
+            return
+        }
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
+            for (tab, name) in [(client.Tab.Logs, "Logs"), (client.Tab.Stats, "Stats"), (client.Tab.Shell, "Shell")] {
+                let on = b.tab == tab
+                v.text(name, tui.TextOptions { bold: on, underline: on, foreground: if on { t.text.foreground } else { t.faint.foreground } })
+                v.on_click(client.News.Show { tab })
+            }
+        }
+        match b.tab {
+            .Logs => draw_log(b, mut v, r, columns.to_u64(), rows.to_u64())
+            .Stats => draw_stats(b, mut v, r)
+            .Shell => draw_shell(b, mut v, r)
+        }
+    }
+}
+
+priv fn fact(mut v: tui.View<client.News>, name: str, value: str, color: tui.Color) {
+    v.row(tui.Box { width: .Fill, height: .Hug, gap: 1 }) { mut v =>
+        v.text(name, tui.TextOptions { width: .Fixed { cells: 9 }, foreground: v.theme().faint.foreground })
+        v.text_untrusted(value, tui.TextOptions { width: .Fill, wrap: true, foreground: color })
+    }
+}
+
+priv fn draw_project(b: client.Board, mut v: tui.View<client.News>, r: client.Row) {
+    let t = v.theme()
+    let p = b.seen.projects[r.project]
+    let state = b.state_of(r)
+    let count = p.containers.len()
+    v.spacer(.Fill, .Fixed { cells: 1 })
+    fact(mut v, "State", "${if count == 1 { "1 container" } else { "$count containers" }}, $state", state_look(v, state))
+    if state == "running" { fact(mut v, "CPU", client.percent(b.busy_of(r)), t.text.foreground) }
+    if b.memory_of(r) > 0 { fact(mut v, "Memory", client.memory_words(b.memory_of(r)), t.text.foreground) }
+    draw_sleep(mut v, p.facts)
+}
+
+priv fn draw_sleep(mut v: tui.View<client.News>, f: client.ProjectFacts) {
+    let t = v.theme()
+    if f.state == "asleep" {
+        fact(mut v, "Sleep", "Wakes on a connection", t.quiet.foreground)
+        return
+    }
+    if f.state != "running" { return }
+    fact(mut v, "Sleep", if f.sleeps_after == 0 { "never by itself" } else { "after ${client.time_words(f.sleeps_after)} idle" }, t.text.foreground)
+    if f.sleeps_after > 0 && !f.needed.is_empty() { fact(mut v, "", "Awake: ${f.needed}", t.quiet.foreground) }
+}
+
+priv fn draw_stats(b: client.Board, mut v: tui.View<client.News>, r: client.Row) {
+    let t = v.theme()
+    let plain = t.text.foreground
+    let p = b.seen.projects[r.project]
+    let c = p.containers[r.container]
+    let state = b.state_of(r)
+    v.spacer(.Fill, .Fixed { cells: 1 })
+    let more = if !c.health.is_empty() && state == "running" { ", ${c.health}" } else if c.state == "exited" { ", exit code ${c.exit_code}" } else { "" }
+    fact(mut v, "State", "$state$more", state_look(v, state))
+    if state == "running" { fact(mut v, "CPU", client.percent(b.busy_of(r)), plain) }
+    if c.memory > 0 { fact(mut v, "Memory", client.memory_words(c.memory), plain) }
+    fact(mut v, "Image", c.image, plain)
+    if !c.ports.is_empty() { fact(mut v, "Ports", client.port_words(c.ports), plain) }
+    if !c.networks.is_empty() { fact(mut v, "Networks", std.text.join(c.networks, ", "), plain) }
+    fact(mut v, "ID", std.text.get_view(c.id, 0, 12) ?? c.id, plain)
+    if !p.composed { draw_sleep(mut v, p.facts) }
+}
+
+priv fn draw_log(b: client.Board, mut v: tui.View<client.News>, r: client.Row, columns: u64, rows: u64) {
+    let t = v.theme()
+    let state = b.state_of(r)
+    let note = match state {
+        "asleep" => "Asleep. Wakes on a connection."
+        "stopped" => "Stopped."
+        _ => if b.log.lines.is_empty() && b.log.trouble.is_empty() { "Nothing in the log yet." } else { "" }
+    }
+    if !b.log.trouble.is_empty() { v.text_untrusted(b.log.trouble, tui.TextOptions { wrap: true, width: .Fill, foreground: t.danger.foreground }) }
+    let room = rows.saturating_sub(if note.is_empty() { 1 } else { 2 })
+    // A narrow window has no room for the times.
+    let times = columns >= 50
+    for line in tail(b.log.lines, b.log.back, if times { columns - 10 } else { columns }, room) {
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
+            if times { v.text(line.time, tui.TextOptions { width: .Fixed { cells: 8 }, foreground: t.faint.foreground }) }
+            v.text(line.text, tui.TextOptions { width: .Fill })
+        }
+    }
+    if !note.is_empty() { v.text(note, tui.TextOptions { foreground: if state == "asleep" { t.link.foreground } else { t.faint.foreground } }) }
+    if b.log.back > 0 { v.text("${b.log.back} newer lines below", tui.TextOptions { foreground: t.faint.foreground }) }
+}
+
+/// The last lines that fit, except for `back` of them. Long ones go on in the next line, which has no time.
+fn tail(lines: Vec<client.Line>, back: u64, columns: u64, rows: u64) -> Vec<client.Line> {
+    let out: Vec<client.Line> = []
+    if columns == 0 { return out }
+    let n = lines.len() - std.num.min(back, lines.len())
+    while n > 0 && out.len() < rows {
+        n -= 1
+        let parts = broken(lines[n].text, columns)
+        for i in 0..parts.len() {
+            let at = parts.len() - 1 - i
+            if out.len() < rows { out.push(client.Line { time: if at == 0 { lines[n].time.clone() } else { "" }, text: parts[at].clone() }) }
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// A line in pieces that aren't wider than this.
+priv fn broken(line: str, columns: u64) -> Vec<str> {
+    if line.len() <= columns || line.str_width() <= columns { return [line.clone()] }
+    let out: Vec<str> = []
+    let part = ""
+    let width: u64 = 0
+    for c in line.chars() {
+        let one = std.text.from_scalar(c)
+        let w = one.str_width()
+        if width + w > columns && width > 0 {
+            out.push(std.mem.take(mut part))
+            width = 0
+        }
+        part.push(one)
+        width += w
+    }
+    if !part.is_empty() { out.push(part) }
+    out
+}
+
+priv fn draw_shell(b: client.Board, mut v: tui.View<client.News>, r: client.Row) {
+    let quiet = v.theme().faint.foreground
+    let c = b.seen.projects[r.project].containers[r.container]
+    let state = b.state_of(r)
+    if b.shell.container != c.id {
+        let hint = match state {
+            "running" => "Press Enter to open a shell."
+            "asleep" => "Press Enter to open a shell. That wakes it."
+            _ => "Start the container to open a shell."
+        }
+        v.text(hint, tui.TextOptions { foreground: quiet })
+        return
+    }
+    let seen = vt.Snapshot.empty()
+    b.shell.term.snapshot_into(mut seen)
+    let over = !b.shell.over.is_empty()
+    let (first, end): (u64, u64) = if over { lines_in_use(seen) } else { (0, seen.rows.len()) }
+    for n in first..end {
+        let cursor: Option<u64> = match seen.cursor {
+            .Visible { row, col, .. } => if b.shell.typing && row == n { .Some(col) } else { .None }
+            _ => .None
+        }
+        v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+            for (text, look) in pieces(seen.rows[n], cursor) { v.span(text, look) }
+        }
+    }
+    if over {
+        v.text(b.shell.over, tui.TextOptions { foreground: quiet })
+        v.text("Press Enter to open another.", tui.TextOptions { foreground: quiet })
+    }
+}
+
+/// The lines of a shell to show when it's over: without the empty ones at the end, and with room for two more.
+fn lines_in_use(seen: vt.Snapshot) -> (u64, u64) {
+    let end = seen.rows.len()
+    while end > 0 {
+        let row = seen.rows[end - 1]
+        if row.runs.any({ r => !r.text.trim().is_empty() }) { break }
+        end -= 1
+    }
+    ((end + 2).saturating_sub(seen.rows.len()), end)
+}
+
+/// A line of the shell: text that looks the same, and the place where typing goes, with its colours swapped.
+fn pieces(row: vt.RowSnapshot, cursor: Option<u64>) -> Vec<(str, tui.Style)> {
+    let out: Vec<(str, tui.Style)> = []
+    let at: u64 = 0
+    for run in row.runs {
+        // Cells that nobody wrote in have no run.
+        if run.start_col > at { add_piece(mut out, std.text.repeat(" ", run.start_col - at), std.Default.default(), at, cursor) }
+        add_piece(mut out, run.text, look_of(run.style), run.start_col, cursor)
+        at = run.end_col
+    }
+    if cursor is .Some(c) && c >= at { add_piece(mut out, std.text.repeat(" ", c - at + 1), std.Default.default(), at, cursor) }
+    out
+}
+
+/// Adds text that starts in the column `at`. If the cursor is in it, that makes three pieces.
+priv fn add_piece(mut out: Vec<(str, tui.Style)>, text: str, look: tui.Style, at: u64, cursor: Option<u64>) {
+    let (before, under, after) = ("", "", "")
+    let place = at
+    for c in text.chars() {
+        let one = std.text.from_scalar(c)
+        // What has no width belongs to the character before it.
+        let width = one.str_width()
+        if place > (cursor ?? std.u64.MAX) && width > 0 || !after.is_empty() {
+            after.push(one)
+        } else if cursor is .Some(here) && place + width > here {
+            under.push(one)
+        } else if !under.is_empty() {
+            under.push(one)
+        } else {
+            before.push(one)
+        }
+        place += width
+    }
+    if !before.is_empty() { out.push((before, look)) }
+    if !under.is_empty() { out.push((under, tui.Style { reverse: true, ..look })) }
+    if !after.is_empty() { out.push((after, look)) }
+}
+
+/// What a program in the shell chose, in the terminal's own colours where it asked for those.
+priv fn look_of(s: vt.Style) -> tui.Style { tui.Style { foreground: color_of(s.fg()), background: color_of(s.bg()), attributes: s.attrs } }
+
+priv fn color_of(c: vt.Color) -> tui.Color {
+    match c {
+        .Default => tui.Color.default()
+        .Indexed(n) => tui.Color.palette(n)
+        .Rgb { r, g, b } => tui.Color.rgb(r, g, b)
+    }
+}
+
+/// Images and volumes.
+priv fn draw_table(b: client.Board, mut v: tui.View<client.News>, name: str, head: str, table: client.Table) {
+    let t = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, border_color: t.border, padding: tui.Insets.x(1), clip: true }) { mut v =>
+        draw_thing(mut v, [head.clone(), "used by", "size"], t.faint.foreground, t.faint.foreground, false)
+        if table.known && table.all.is_empty() { v.text("No ${std.text.lower(name)} yet.", tui.TextOptions { foreground: t.quiet.foreground }) }
+        for n in window(table.chosen, table.all.len(), v.height().to_u64().saturating_sub(5)) {
+            let thing = table.all[n]
+            let size = if thing.size < 0 { "–" } else { client.size_words(thing.size.cast_unsigned()) }
+            draw_thing(mut v, [thing.name.clone(), std.text.join(b.users_of(thing), ", "), size], t.text.foreground, t.quiet.foreground, n == table.chosen)
+            v.on_click(client.News.Choose { row: n })
+        }
+    }
+}
+
+priv fn draw_machines(b: client.Board, mut v: tui.View<client.News>) {
+    let t = v.theme()
+    let faint = t.faint.foreground
+    v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, border_color: t.border, padding: tui.Insets.x(1), clip: true }) { mut v =>
+        draw_machine(mut v, ["machine", "system", "state", "address"], faint, faint, faint, false)
+        if b.machines.known && b.machines.all.is_empty() { v.text("No machines yet. Make one with: vial machine create ubuntu", tui.TextOptions { wrap: true, width: .Fill, foreground: t.quiet.foreground }) }
+        for n in window(b.machines.chosen, b.machines.all.len(), v.height().to_u64().saturating_sub(5)) {
+            let m = b.machines.all[n]
+            let state = m.words()
+            let word = if b.waiting.contains(m.id) { "…" } else { state.clone() }
+            draw_machine(mut v, [m.name(), m.system(), word, b.names.address(m.name())], t.text.foreground, t.quiet.foreground, state_look(v, if state == "off" { "stopped" } else { state }), n == b.machines.chosen)
+            v.on_click(client.News.Choose { row: n })
+        }
+    }
+}
+
+priv fn draw_machine(mut v: tui.View<client.News>, words: [str; 4], first: tui.Color, rest: tui.Color, state: tui.Color, on: bool) {
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2, background: if on { v.theme().selected } else { tui.Color.default() } }) { mut v =>
+        cell(mut v, words[0], .FillWeight { weight: 2 }, false, first, on)
+        cell(mut v, words[1], .FillWeight { weight: 2 }, false, rest, false)
+        cell(mut v, words[2], .Fixed { cells: 14 }, false, state, false)
+        cell(mut v, words[3], .FillWeight { weight: 3 }, false, rest, false)
+    }
+}
+
+priv fn draw_thing(mut v: tui.View<client.News>, words: [str; 3], first: tui.Color, rest: tui.Color, on: bool) {
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2, background: if on { v.theme().selected } else { tui.Color.default() } }) { mut v =>
+        cell(mut v, words[0], .FillWeight { weight: 3 }, false, first, on)
+        cell(mut v, words[1], .FillWeight { weight: 2 }, false, rest, false)
+        cell(mut v, words[2], .Fixed { cells: 9 }, true, rest, false)
+    }
+}
+
+/// What the keys do right now, or how the last thing went that someone asked for.
+priv fn draw_bottom(b: client.Board, mut v: tui.View<client.News>) {
+    let t = v.theme()
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2, padding: tui.Insets.x(1), clip: true }) { mut v =>
+        if !b.said.is_empty() {
+            v.text_untrusted(b.said, tui.TextOptions { width: .Fill, foreground: if b.failed { t.danger.foreground } else { t.text.foreground } })
+            return
+        }
+        for (key, what) in keys(b) {
+            v.row(tui.Box { height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
+                v.text(key, tui.TextOptions { bold: true })
+                v.text_untrusted(what, tui.TextOptions { foreground: t.quiet.foreground })
+            }
+        }
+    }
+}
+
+/// The keys that do something now, and what.
+fn keys(b: client.Board) -> Vec<(str, str)> {
+    if b.shell.typing { return [("ctrl-]", "leave the shell")] }
+    let out: Vec<(str, str)> = [("1–4", "view"), ("↑↓", "select")]
+    if b.page == .Containers && b.chosen_container() is .Some(c) {
+        out.push(("←→", "logs, stats, shell"))
+        if b.tab == .Shell && c.state == "running" { out.push(("enter", "type in the shell")) }
+    }
+    if b.rest_action() is .Some((verb, name)) { out.push(("s", "${verb} $name")) }
+    if b.run_action() is .Some((verb, name)) { out.push(("x", "${verb} $name")) }
+    out.push(("q", "quit"))
+    out
+}

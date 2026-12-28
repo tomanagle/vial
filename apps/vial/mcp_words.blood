@@ -1,0 +1,181 @@
+namespace vial
+
+// What `vial mcp` makes of the words of others: which lines of a log are about errors, what an exit code means, and which
+// part of a long text an agent gets to see.
+
+/// Words that make a line one about an error.
+const BAD_WORDS: [str; 24] = [
+    "error", "errors", "err", "fatal", "panic", "panicked", "exception", "critical", "crit", "emerg", "traceback", "failed", "failure", "fail", "segfault", "denied", "refused", "unhandled", "uncaught", "cannot", "killed"
+    "aborted", "unable", "invalid"
+]
+/// A line that says how important it is isn't about an error if it's one of these.
+const CALM_WORDS: [str; 7] = ["info", "debug", "trace", "notice", "verbose", "warn", "warning"]
+const LOUD_WORDS: [str; 9] = ["error", "err", "fatal", "panic", "critical", "crit", "emerg", "alert", "severe"]
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+priv fn is_part(b: u8) -> bool { is_letter(b) || b >= '0' && b <= '9' || b == '_' }
+
+/// The words of a line, in small letters. `TypeError` is two words, and so is `ERR_FAILED`.
+fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let before: u8 = 0
+    for b in std.bytes.of_str(line) {
+        let turns = b >= 'A' && b <= 'Z' && before >= 'a' && before <= 'z'
+        if (turns || !is_letter(b) && !(b >= '0' && b <= '9')) && !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+        if is_part(b) && b != '_' { word.push(http1.lower(std.text.from_utf8_lossy([b]))) }
+        before = b
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// How important a line says it is: `level=info`, `"level":"error"`, `[WARN]`, `ERROR:`, or the numbers that pino uses.
+priv fn level_of(words: Vec<str>) -> str {
+    for n in 0..words.len() {
+        if words[n] is "level" | "lvl" | "severity" | "loglevel" && n + 1 < words.len() {
+            let next = words[n + 1].clone()
+            let number = std.num.parse_u64(next) ?? 0
+            if number is 10 | 20 | 30 | 40 { return "info" }
+            if number is 50 | 60 { return "error" }
+            return next
+        }
+    }
+    // Otherwise it's near the front, after the time.
+    for n in 0..std.num.min(words.len(), 12) {
+        for w in CALM_WORDS { if words[n] == w { return w.clone() } }
+        for w in LOUD_WORDS { if words[n] == w { return if is_nothing(words, n) { "" } else { "error" } } }
+        if words[n] == "log" { return "info" }
+        if !is_in_front(words[n]) { return "" }
+    }
+    ""
+}
+
+/// Whether a word can come before how important a line is: a part of the time, a number or a short name.
+priv fn is_in_front(word: str) -> bool {
+    if word.is_empty() || word.byte(0) >= '0' && word.byte(0) <= '9' { return true }
+    word.len() <= 3
+}
+
+/// Whether the words say that there's none, such as `0 errors`, `no error`, `errors=0` and `"error":null`.
+priv fn is_nothing(words: Vec<str>, n: u64) -> bool {
+    let before = if n > 0 { words[n - 1].clone() } else { "" }
+    let after = if n + 1 < words.len() { words[n + 1].clone() } else { "" }
+    before is "0" | "no" | "without" | "zero" || after is "0" | "null" | "none" | "false"
+}
+
+/// Whether a line is about an error. That's a guess, which errs on the side of showing more.
+fn is_error(line: str) -> bool {
+    let words = words_of(line)
+    let level = level_of(words)
+    for w in LOUD_WORDS { if level == w { return true } }
+    for w in CALM_WORDS { if level == w { return false } }
+    for n in 0..words.len() {
+        let bad = false
+        for w in BAD_WORDS { bad = bad || words[n] == w }
+        if !bad { continue }
+        if !is_nothing(words, n) { return true }
+    }
+    false
+}
+
+/// Whether a line goes on with the one before, as those of a stack trace do.
+fn goes_on(line: str) -> bool { line.starts_with(" ") || line.starts_with("\t") || line.starts_with("Caused by") || line.starts_with("}") }
+
+/// A line as a terminal would show it in the end: without colours, and without what was written over.
+fn plain(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        at += 1
+        if b == 0x1b {
+            let kind = if at < bytes.len() { bytes[at] } else { 0 }
+            at += 1
+            if kind == '[' {
+                while at < bytes.len() && !(bytes[at] >= 0x40 && bytes[at] <= 0x7e) { at += 1 }
+                at += 1
+            } else if kind == ']' {
+                while at < bytes.len() && bytes[at] != 7 && bytes[at] != 0x1b { at += 1 }
+                at += if at < bytes.len() && bytes[at] == 0x1b { 2 } else { 1 }
+            }
+            continue
+        }
+        if b == '\r' {
+            if at < bytes.len() { out.clear() }
+            continue
+        }
+        if b >= 0x20 && b != 0x7f || b == '\t' { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The front of a text, with a note when that isn't all of it.
+fn cut(text: str, most: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= most { return text.clone() }
+    let end = most
+    while end > 0 && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+    "${std.text.from_utf8_lossy(bytes[0..end])}… (${bytes.len() - end} more bytes)"
+}
+
+/// What an exit code says, for those who don't know them by heart. `starved` is what Linux says about its memory.
+fn exit_words(code: i64, starved: bool) -> str {
+    let meaning = if starved { "Linux ended it, because it needed more memory than there was" } else {
+        match code {
+            0 => "it ended without an error"
+            1 => "the program says that it failed"
+            2 => "the program says that it failed. For many, this means that they didn't understand their arguments"
+            125 => "Vial couldn't start it"
+            126 => "its command isn't a program that can run here"
+            127 => "its command doesn't exist in the image"
+            130 => "someone interrupted it (SIGINT)"
+            132 => "the program did something that this processor doesn't have (SIGILL)"
+            134 => "the program gave up by itself (SIGABRT)"
+            137 => "someone killed it (SIGKILL). It wasn't for lack of memory, as far as Linux says"
+            139 => "the program crashed (SIGSEGV)"
+            143 => "someone asked it to end (SIGTERM)"
+            _ => "the program says that it failed"
+        }
+    }
+    "exit code $code: $meaning"
+}
+
+/// The beginning and the end of something long, while it arrives.
+struct Excerpt { head: std.bytes.Bytes, tail: std.bytes.Bytes, total: u64 }
+
+const HEAD_SIZE: u64 = 4000
+const TAIL_SIZE: u64 = 16000
+
+fn Excerpt.new() -> Excerpt { Excerpt { head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new(), total: 0 } }
+
+fn Excerpt.add(mut e: Excerpt, bytes: [u8]) {
+    e.total += bytes.len
+    let first = std.num.min(HEAD_SIZE - e.head.len(), bytes.len)
+    e.head.push_bytes(bytes[0..first])
+    e.tail.push_bytes(bytes[first..])
+    if e.tail.len() > 2 * TAIL_SIZE { e.tail.consume(e.tail.len() - TAIL_SIZE) }
+}
+
+fn Excerpt.text(e: Excerpt) -> str {
+    let from = e.tail.len().saturating_sub(TAIL_SIZE)
+    let left_out = e.total - e.head.len() - (e.tail.len() - from)
+    if left_out == 0 {
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(e.head.view_of())
+        all.push_bytes(e.tail.view_of())
+        return std.text.from_utf8_lossy(all.view_of())
+    }
+    "${std.text.from_utf8_lossy(e.head.view_of())}\n[... $left_out bytes left out ...]\n${std.text.from_utf8_lossy(e.tail.view_range(from, e.tail.len()))}"
+}
+
+/// How long something takes or took, in the words that people use.
+fn long_words(seconds: u64) -> str {
+    let (n, what): (u64, str) = if seconds < 120 { (seconds, "second") } else if seconds < 7200 { (seconds / 60, "minute") } else if seconds < 172800 { (seconds / 3600, "hour") } else { (seconds / 86400, "day") }
+    "$n $what${if n == 1 { "" } else { "s" }}"
+}

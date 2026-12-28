@@ -1,0 +1,146 @@
+/// The command that people type.
+namespace vial
+
+@derive(cli.Command)
+@cli.Command(name: "vial")
+pub enum Command {
+    @cli.Command(help: "Start Vial, and set it up the first time")
+    Start {
+        @cli.Command(value_name: "N", help: "CPUs for containers. Without it, all but two of the Mac's")
+        cpus: Option<u32>
+        @cli.Command(value_name: "MB", help: "Memory for containers. Without it, a quarter of the Mac's")
+        memory: Option<u32>
+    }
+    @cli.Command(help: "Stop every container, and then Vial")
+    Stop
+    @cli.Command(help: "Show whether Vial is running, and what it's doing")
+    Status
+    @cli.Command(help: "Show containers, images, logs and a shell in this terminal, and control them")
+    Ui
+    @cli.Command(help: "Open Vial's window")
+    App
+    @cli.Command(help: "Show Vial in the menu bar, or not. It's off at first")
+    Menubar {
+        @cli.Command(positional: true, value_name: "on|off", help: "Without it, says which one it is")
+        word: Option<str>
+    }
+    @cli.Command(help: "Have a project sleep until something needs it. Its memory goes to the disk meanwhile")
+    Sleep {
+        @cli.Command(positional: true, help: "A Compose project, or a container")
+        name: str
+    }
+    @cli.Command(help: "Wake a project that sleeps")
+    Wake {
+        @cli.Command(positional: true, help: "A Compose project, or a container")
+        name: str
+    }
+    @cli.Command(help: "Make and use Linux machines, such as one with Ubuntu. See: vial machine --help")
+    Machine {
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "What to do")
+        words: Vec<str>
+    }
+    @cli.Command(help: "Let agents such as Claude Code and Codex use Vial. They start this themselves")
+    Mcp {
+        @cli.Command(value_name: "NAME", help: "Also let them change this project, container, machine or volume of someone else. You can say it more than once")
+        allow: Vec<str>
+        @cli.Command(help: "Let them change everything")
+        allow_all: bool
+    }
+    @cli.Command(help: "Show the names of containers, such as web.vial.local, and where they lead")
+    Domains
+    @cli.Command(help: "Have browsers trust the certificates of local domains, so that https:// works without a warning")
+    Trust {
+        @cli.Command(help: "Take it back")
+        undo: bool
+    }
+}
+
+fn problem(why: str) -> client.Problem { client.problem(why) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, apple.Sys, apple.Processes } {
+        let words = std.os.args()
+        // It has commands of its own.
+        if !words.is_empty() && words[0] == "machine" {
+            let _ = words.try_remove(0)
+            // Without a name, there's only a command.
+            if words.len() > 1 && words[0] == "shell" && words[1] == "--" { let _ = (try words.insert(1, "")).ok() }
+            let command = try { cli.parse<MachineCommand>(words)? } catch { usage => return cli.report(usage) }
+            let got = try { run_machines(client.Home.find()?, command)? }
+            return match got {
+                .Ok(code) => code
+                .Err(e) => complain(e)
+            }
+        }
+        let command = try { cli.parse<Command>(words)? } catch { usage => return cli.report(usage) }
+        let got = try {
+            let home = client.Home.find()?
+            match command {
+                .Start { cpus, memory } => start(home, cpus, memory)?
+                .Stop => stop(home)?
+                .Status => return status(home)
+                .Ui => return show_ui(home)?
+                .App => show_app(home)?
+                .Menubar { word } => change_item(home, word)?
+                .Sleep { name } => change_rest(home, name, true)?
+                .Wake { name } => change_rest(home, name, false)?
+                // They went their own way above.
+                .Machine { .. } => {}
+                .Mcp { allow, allow_all } => return serve_agent(home, allow_all, allow)?
+                .Domains => show_domains(home)?
+                .Trust { undo } => if undo { distrust(home)? } else { trust(home)? }
+            }
+        }
+        match got {
+            .Ok(_) => 0
+            .Err(e) => complain(e)
+        }
+    }
+}
+
+priv fn complain(p: client.Problem) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vial: ${p.why}")
+    1
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out("$line\n")).ok() }
+
+/// Shows how Vial is doing. Like other programs that report a state, it fails when there's nothing to
+/// report about.
+priv fn status(home: client.Home) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if !home.is_running() {
+        say("Vial isn't running. Start it with: vial start")
+        return 3
+    }
+    let answer = client.ask(home.docker_socket(), "/info") ?? {
+        say("Vial is running, but it doesn't answer. Its log is ${home.log()}")
+        return 4
+    }
+    let facts = oci.read_json<Facts>(answer) ?? {
+        say("Vial is running, but its answer makes no sense. Its log is ${home.log()}")
+        return 4
+    }
+    say("Vial is running.")
+    say("  Containers  ${facts.running} running, ${facts.stopped} stopped")
+    let asleep = sleeping(home)
+    if !asleep.is_empty() { say("  Asleep      ${std.text.join(asleep, ", ")}") }
+    say("  Images      ${facts.images}")
+    say("  Resources   ${facts.cpus} CPUs, up to ${facts.memory / 1048576} MB of memory")
+    say("  Docker      unix://${home.docker_socket()}")
+    0
+}
+
+/// The parts of Docker's answer about itself that we show.
+@derive(std.Json, Copy)
+priv struct Facts {
+    @std.Json(rename: "ContainersRunning")
+    running: u64
+    @std.Json(rename: "ContainersStopped")
+    stopped: u64
+    @std.Json(rename: "Images")
+    images: u64
+    @std.Json(rename: "NCPU")
+    cpus: u64
+    @std.Json(rename: "MemTotal")
+    memory: u64
+}

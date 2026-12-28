@@ -1,0 +1,152 @@
+namespace vial
+
+// `vial ui`: the screen, the keys and the mouse. `keeper` talks to the engine meanwhile.
+
+fn show_ui(home: client.Home) -> u8 needs { std.sys.Host, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, apple.Processes } fails { client.Problem } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail problem("vial ui needs a terminal") }
+    if !home.is_running() {
+        say("Vial isn't running. Start it with: vial start")
+        return 3
+    }
+    let (ring, hear) = std.sys.Unix.pair_nonblocking() ?? fail problem("macOS has no room for another connection")
+    let (bell, ears) = (std.os.into_raw(move ring), std.os.into_raw(move hear))
+    let news: std.sync.Channel<client.News> = std.sync.Channel.unbounded()
+    let wishes: std.sync.Channel<client.Wish> = std.sync.Channel.unbounded()
+    let wch = terminal.WakeChannel.open()
+    let screen = client.Waker.Terminal { waker: wch.waker() }
+    let config = tui.RunConfig { title: "vial" }
+    let rt: tui.Runtime<client.News> = tui.Runtime.new(80, 24, .Dark, terminal.caps_from_env(), config)
+    let b = client.Board.new()
+    b.offset = client.clock_offset()
+    let code: i32 = 0
+    scope {
+        let keeper = fork { client.keep_up(home, news, wishes, ears, screen) }
+        code = tui.run(mut rt, mut b, config, wch, news, { mut b, mut v =>
+            draw(mut b, mut v)
+            client.send_on(mut b, wishes, bell)
+        }, { mut b, move n =>
+            let more = b.hear(n, std.sys.Clock.now())
+            client.send_on(mut b, wishes, bell)
+            if more { tui.Action.Redraw } else { tui.Action.None }
+        }, { mut b, ev, bytes =>
+            let what = press(mut b, ev, bytes)
+            client.send_on(mut b, wishes, bell)
+            what
+        })
+        b.wishes.push(.Quit)
+        client.send_on(mut b, wishes, bell)
+        keeper.join_ok()
+    }
+    wch.close()
+    news.release()
+    wishes.release()
+    std.sys.Fs.close_quiet(std.os.from_raw(bell))
+    std.sys.Fs.close_quiet(std.os.from_raw(ears))
+    if code == 0 { 0 } else { 1 }
+}
+
+// `terminal` has these, but a `match` only takes numbers that are written down.
+const KEY_TAB: u32 = 9
+const KEY_ENTER: u32 = 13
+const KEY_ESCAPE: u32 = 27
+const KEY_BACKSPACE: u32 = 127
+const KEY_INSERT: u32 = 57348
+const KEY_DELETE: u32 = 57349
+const KEY_LEFT: u32 = 57350
+const KEY_RIGHT: u32 = 57351
+const KEY_UP: u32 = 57352
+const KEY_DOWN: u32 = 57353
+const KEY_PAGE_UP: u32 = 57354
+const KEY_PAGE_DOWN: u32 = 57355
+const KEY_HOME: u32 = 57356
+const KEY_END: u32 = 57357
+const MOUSE_SCROLL_UP: u8 = 4
+const MOUSE_SCROLL_DOWN: u8 = 5
+
+/// Does what a key means. `bytes` is where pasted text is.
+fn press(mut b: client.Board, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    if b.shell.typing { return press_in_shell(mut b, ev, bytes) }
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if mods & terminal.MOD_CTRL != 0 { return if code == 'c' { .Quit } else { .None } }
+            match code {
+                'q' => return .Quit
+                '1' => b.turn_to(.Containers)
+                '2' => b.turn_to(.Images)
+                '3' => b.turn_to(.Volumes)
+                '4' => b.turn_to(.Machines)
+                KEY_UP | 'k' => b.move_by(-1)
+                KEY_DOWN | 'j' => b.move_by(1)
+                KEY_HOME => b.move_by(-1000000)
+                KEY_END => b.move_by(1000000)
+                KEY_LEFT | 'h' => b.show(client.next_tab(b.tab, false))
+                KEY_RIGHT | 'l' | KEY_TAB => b.show(client.next_tab(b.tab, true))
+                KEY_PAGE_UP => b.look_back((b.room.1 / 2).to_i64())
+                KEY_PAGE_DOWN => b.look_back(-(b.room.1 / 2).to_i64())
+                KEY_ENTER => b.enter_shell()
+                's' => b.rest()
+                'x' => b.run_or_stop()
+                _ => return .None
+            }
+            .Redraw
+        }
+        .Mouse { kind, .. } => {
+            let by: i64 = match kind {
+                MOUSE_SCROLL_UP => 3
+                MOUSE_SCROLL_DOWN => -3
+                _ => return .None
+            }
+            if b.page == .Containers && b.tab == .Logs { b.look_back(by) } else { return .None }
+            .Redraw
+        }
+        _ => .None
+    }
+}
+
+/// Everything goes to the program in the shell, except for the key that leaves it.
+priv fn press_in_shell(mut b: client.Board, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if code == ']' && mods & terminal.MOD_CTRL != 0 {
+                b.shell.typing = false
+                return .Redraw
+            }
+            let key = key_of(code) ?? return .None
+            let plain = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER) == 0
+            let e = vt.KeyEvent {
+                key, mods: vt.KeyMods { shift: mods & terminal.MOD_SHIFT != 0, alt: mods & terminal.MOD_ALT != 0, ctrl: mods & terminal.MOD_CTRL != 0 }
+                action: if kind == terminal.KEY_RELEASE { .Release } else if kind == terminal.KEY_REPEAT { .Repeat } else { .Press }
+                text: if plain && key is .Char(c) { std.text.from_scalar(c) } else { "" }
+            }
+            b.type_in(b.shell.term.encode_key(e, .Both).into_vec())
+        }
+        .Paste { span } => b.type_in(b.shell.term.encode_paste(std.text.from_utf8_lossy(bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])).into_vec())
+        _ => {}
+    }
+    .None
+}
+
+priv fn key_of(code: u32) -> Option<vt.Key> {
+    match code {
+        KEY_ENTER => .Some(.Enter)
+        KEY_TAB => .Some(.Tab)
+        KEY_BACKSPACE => .Some(.Backspace)
+        KEY_ESCAPE => .Some(.Escape)
+        KEY_INSERT => .Some(.Insert)
+        KEY_DELETE => .Some(.Delete)
+        KEY_LEFT => .Some(.Left)
+        KEY_RIGHT => .Some(.Right)
+        KEY_UP => .Some(.Up)
+        KEY_DOWN => .Some(.Down)
+        KEY_HOME => .Some(.Home)
+        KEY_END => .Some(.End)
+        KEY_PAGE_UP => .Some(.PageUp)
+        KEY_PAGE_DOWN => .Some(.PageDown)
+        c => {
+            if c >= terminal.KEY_F1 && c < terminal.KEY_F1 + 12 { return .Some(.F((c - terminal.KEY_F1 + 1).to_u8())) }
+            // Terminals use this range for keys that don't stand for a character, such as Caps Lock.
+            if c >= 0xe000 && c < 0xf900 { .None } else { .Some(.Char(c)) }
+        }
+    }
+}

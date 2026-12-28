@@ -1,0 +1,16 @@
+Package {
+    name: "vial"
+    entry: "vial.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "apple", allow_ffi: true }
+        Dep { name: "client", caps: [.Env], allow_ffi: true }
+        Dep { name: "http1" }
+        Dep { name: "mcp" }
+        Dep { name: "oci" }
+        Dep { name: "ports" }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "vt", source: .Blood, caps: [.Env] }
+    ]
+}

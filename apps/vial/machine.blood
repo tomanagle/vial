@@ -1,0 +1,280 @@
+namespace vial
+
+// `vial machine`: whole Linux systems that people keep, each with its own packages, services and files. The engine calls
+// them machines too. They all share one VM and its kernel, so one starts in a moment and takes only the memory it uses.
+
+@derive(cli.Command)
+@cli.Command(name: "vial machine")
+pub enum MachineCommand {
+    @cli.Command(help: "Make a machine from a distribution, and start it")
+    Create {
+        @cli.Command(positional: true, help: "Such as ubuntu, debian:13, fedora or alpine. It's the name of an image")
+        image: str
+        @cli.Command(positional: true, help: "What to call it. Without this, it's called like the image")
+        name: Option<str>
+        @cli.Command(help: "Keep the files in your home folder from it")
+        no_mac_files: bool
+    }
+    @cli.Command(help: "Show the machines", alias: "ls")
+    List
+    @cli.Command(help: "Open a shell in a machine, or run a command there")
+    Shell {
+        @cli.Command(positional: true, help: "The machine. You can leave it out if there's only one")
+        name: Option<str>
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "A command, instead of a shell")
+        command: Vec<str>
+    }
+    @cli.Command(help: "Let ssh reach the machines, and with it rsync and VS Code. This adds a line to ~/.ssh/config")
+    Ssh {
+        @cli.Command(help: "Take it back")
+        undo: bool
+    }
+    @cli.Command(help: "What ssh runs to reach a machine", hidden: true)
+    Connect {
+        @cli.Command(positional: true)
+        host: str
+    }
+    @cli.Command(help: "Start a machine. The ones that run when Vial stops start again with it")
+    Start {
+        @cli.Command(positional: true, help: "The machine")
+        name: str
+    }
+    @cli.Command(help: "Turn a machine off")
+    Stop {
+        @cli.Command(positional: true, help: "The machine")
+        name: str
+    }
+    @cli.Command(help: "Turn a machine off and on again")
+    Restart {
+        @cli.Command(positional: true, help: "The machine")
+        name: str
+    }
+    @cli.Command(help: "Show what a machine said while it was set up and started")
+    Logs {
+        @cli.Command(positional: true, help: "The machine")
+        name: str
+    }
+    @cli.Command(help: "Delete a machine with every file in it", alias: "rm")
+    Delete {
+        @cli.Command(positional: true, help: "The machine")
+        name: str
+        @cli.Command(help: "Don't ask first")
+        yes: bool
+    }
+}
+
+/// Runs `vial machine` with the words after that.
+fn run_machines(home: client.Home, command: MachineCommand) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { client.Problem } {
+    if !home.is_running() { fail problem("Vial isn't running. Start it with: vial start") }
+    match command {
+        .Create { image, name, no_mac_files } => create_machine(home, image, name ?? name_after(image), !no_mac_files)?
+        .List => list_machines(home)?
+        .Shell { name, command } => {
+            // `vial machine shell -- ls` has no name.
+            let m = pick_machine(home, name ?? "")?
+            return open_shell(home, m, command)?
+        }
+        .Ssh { undo } => if undo { remove_from_ssh(home)? } else { add_to_ssh(home)? }
+        .Connect { host } => return connect_ssh(home, host)?
+        .Start { name } => {
+            home.change_machine(name, "start")?
+            say("$name runs.")
+        }
+        .Stop { name } => {
+            home.change_machine(name, "stop")?
+            say("$name is off.")
+        }
+        .Restart { name } => {
+            home.change_machine(name, "restart")?
+            say("$name runs again.")
+        }
+        .Logs { name } => {
+            let s = converse(home, "GET", "${home.machine(name)?}/logs?stdout=1&stderr=1", "", false)?
+            while s.next() is .Some(part) { let _ = std.sys.Stdio.write_out_or_broken_pipe(part.view_of()) ?? break }
+            s.close()
+        }
+        .Delete { name, yes } => delete_machine(home, name, yes)?
+    }
+    0
+}
+
+/// `debian` for `debian:13`, and `tool` for `ghcr.io/someone/tool:1.2`.
+fn name_after(image: str) -> str {
+    let parts = image.split("/")
+    let last = parts[parts.len() - 1]
+    let end = std.text.find_byte_from(last, 0) { c => c == ':' || c == '@' } ?? last.len()
+    http1.lower(last[0..end])
+}
+
+/// Who uses this Mac.
+struct Person { name: str, folder: str }
+
+fn Person.find() -> Person needs { std.sys.Env } fails { client.Problem } {
+    let folder = std.sys.home_dir() ?? fail problem("could not find your home folder")
+    Person { name: std.sys.Env.var_non_empty("USER") ?? std.path.file_name(folder) ?? "me", folder }
+}
+
+/// The one who can use a machine, and whose name is on it.
+const PERSON: str = "vial.person"
+
+/// Finds a machine by its name, or the only one there is.
+fn pick_machine(h: client.Home, name: str) -> client.Machine needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    let all = h.machines()?
+    for m in all { if m.name() == name { return m.clone() } }
+    if !name.is_empty() { fail problem("No such machine: $name") }
+    if all.is_empty() { fail problem("There's no machine yet. Make one with: vial machine create ubuntu") }
+    if all.len() > 1 { fail problem("Which machine? There are ${std.text.join([m.name() for m in all], ", ")}") }
+    all[0].clone()
+}
+
+const STATE_WIDTH: u64 = 14
+
+fn list_machines(home: client.Home) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    let all = home.machines()?
+    if all.is_empty() {
+        say("There's no machine yet. Make one with: vial machine create ubuntu")
+        return
+    }
+    let (wide, middle): (u64, u64) = ("NAME".len(), "IMAGE".len())
+    for m in all {
+        wide = std.num.max(wide, m.name().len())
+        middle = std.num.max(middle, m.image.len())
+    }
+    say("${filled("NAME", wide)}   ${filled("IMAGE", middle)}   ${filled("STATE", STATE_WIDTH)}   PORTS ON LOCALHOST")
+    for m in all {
+        let state = if m.state == "running" { "running" } else if m.state == "restarting" { "starting again" } else { "off" }
+        let ports: Vec<str> = []
+        for p in m.ports { if !ports.contains("${p.private_port}") { ports.push("${p.private_port}") } }
+        say("${filled(m.name(), wide)}   ${filled(m.image, middle)}   ${filled(state, STATE_WIDTH)}   ${std.text.join(ports, ", ")}".trim_end())
+    }
+}
+
+fn delete_machine(home: client.Home, name: str, yes: bool) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    let m = pick_machine(home, name)?
+    if !yes {
+        if !std.sys.Stdio.is_tty(0) { fail problem("that would delete every file in $name; add --yes if you mean it") }
+        let _ = try std.sys.Stdio.write_out("Delete $name with every file in it? [y/N] ")
+        let typed = std.bytes.Bytes.with_capacity(256)
+        let _ = (try std.sys.Stdio.read_in(mut typed)).ok()
+        let answer = http1.lower(std.text.from_utf8_lossy(typed.view_of())).trim()
+        if !(answer is "y" | "yes") { return say("It's still there.") }
+    }
+    let _ = home.demand("DELETE", "${client.MACHINES}/${m.id}?force=1&v=1", "", client.CHANGES_WITHIN)?
+    update_ssh(home, Person.find()?)?
+    say("$name is gone.")
+}
+
+// Making one
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct NewMachine {
+    image: str
+    hostname: str
+    user: str
+    tty: bool
+    entrypoint: Vec<str>
+    cmd: Vec<str>
+    labels: Map<str, str>
+    host_config: MachineTerms
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct MachineTerms { binds: Vec<str>, restart_policy: MachinePolicy }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct MachinePolicy { name: str }
+
+@derive(std.Json)
+struct PullNews {
+    @std.Json(default: true)
+    error: str
+}
+
+fn create_machine(home: client.Home, image: str, name: str, mac_files: bool) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    for m in home.machines()? { if m.name() == name { fail problem("There's a machine called $name already. Give this one another name: vial machine create $image NAME") } }
+    let person = Person.find()?
+    let known = client.send(home.docker_socket(), "GET", "/images/${escaped(image)}/json", "", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${home.log()}")
+    if known.0 == 404 {
+        say("Downloading $image")
+        let s = converse(home, "POST", "/images/create?fromImage=${escaped(image)}", "", false)?
+        let trouble = ""
+        while s.next_line() is .Some(line) {
+            let news: PullNews = oci.read_json<PullNews>(line) ?? continue
+            if !news.error.is_empty() { trouble = news.error }
+        }
+        s.close()
+        if !trouble.is_empty() { fail problem(trouble) }
+    }
+    let made = false
+    let got = try {
+        build_machine(home, image, name, person, if mac_files { ["${person.folder}:${person.folder}"] } else { [] }, Map.new())?
+        made = true
+        set_up(home, name)?
+    }
+    if known.0 == 404 {
+        // The machine has all of it. Docker may be using it by now, and then it stays.
+        let _ = client.send(home.docker_socket(), "DELETE", "/images/${escaped(image)}", "", client.CHANGES_WITHIN)
+    }
+    if got is .Err(p) {
+        if made { let _ = client.send(home.docker_socket(), "DELETE", "${client.MACHINES}/$name?force=1&v=1", "", client.CHANGES_WITHIN) }
+        fail p
+    }
+    update_ssh(home, person)?
+    say("$name is ready. Open a shell in it with: vial machine shell $name")
+}
+
+/// Makes a machine from an image that's here already, but doesn't start it.
+fn build_machine(h: client.Home, image: str, name: str, person: Person, move binds: Vec<str>, move labels: Map<str, str>) needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let _ = labels.put(PERSON.clone(), person.name.clone())
+    let new = NewMachine {
+        image: image.clone(), hostname: name.clone(), user: "0", tty: true, entrypoint: ["/bin/sh", "-c", SETUP, "vial"], cmd: [person.name.clone(), time_zone()], labels
+        host_config: MachineTerms { binds, restart_policy: MachinePolicy { name: "unless-stopped" } }
+    }
+    let _ = h.demand("POST", "${client.MACHINES}/create?name=${escaped(name)}", std.json.encode(new), COPIES_WITHIN)?
+}
+
+/// Where the Mac is, such as `Europe/Berlin`.
+priv fn time_zone() -> str needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_link("/etc/localtime") ?? return ""
+    let at = std.text.find(file, "zoneinfo/") ?? return ""
+    file[at + "zoneinfo/".len()..file.len()].clone()
+}
+
+/// An image can have a few GB.
+const COPIES_WITHIN: u64 = 600 * client.SECOND
+
+/// Starts a new machine, and waits until it's all there.
+priv fn set_up(home: client.Home, name: str) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    home.change_machine(name, "start")?
+    let s = converse(home, "GET", "${client.MACHINES}/$name/logs?follow=1&stdout=1&stderr=1", "", false)?
+    let last: Vec<str> = []
+    let ready = false
+    let trouble = "it ended before it was ready"
+    while !ready && s.next_line() is .Some(line) {
+        if line.starts_with("${TOLD}failed: ") {
+            trouble = line["${TOLD}failed: ".len()..line.len()].clone()
+            break
+        }
+        if line == "${TOLD}ready" { ready = true } else if line.starts_with(TOLD) { say(line[TOLD.len()..line.len()].clone()) } else if !line.is_empty() {
+            last.push(line)
+            if last.len() > 12 { let _ = last.try_remove(0) }
+        }
+    }
+    s.close()
+    if !ready { fail problem("could not make $name: $trouble. The last it said:\n  ${std.text.join(last, "\n  ")}") }
+}
+
+/// Some characters mean something else in a path.
+fn escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '/' || b == ':' || b == '@' { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

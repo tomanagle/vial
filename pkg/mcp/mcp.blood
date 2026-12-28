@@ -1,0 +1,235 @@
+/// The side of the Model Context Protocol that offers tools to an agent, without any input or output of its own.
+/// https://modelcontextprotocol.io/specification/2026-07-28
+///
+/// There are two kinds of clients. Since version 2026-07-28, each request says which version it's in and who sent it.
+/// Before that, a client said so once, with `initialize`. This speaks both.
+namespace mcp
+
+/// The version whose requests say everything themselves.
+pub const NEWEST: str = "2026-07-28"
+/// Those that start with `initialize`. The first is what others get offered. 2025-03-26 isn't here, because it also has
+/// lists of requests in one message.
+pub const OLDER: [str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"]
+
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const CLIENT_KEY: str = "io.modelcontextprotocol/clientInfo"
+const ABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+const SERVER_KEY: str = "io.modelcontextprotocol/serverInfo"
+
+const UNKNOWN_VERSION: i32 = -32022
+
+/// What this server says about itself.
+pub struct Server {
+    pub name: str
+    pub title: str
+    pub version: str
+    /// What an agent should know before it uses the tools.
+    pub instructions: str
+    /// A list of tools, in JSON.
+    pub tools: str
+}
+
+/// What a client said with `initialize`, if it's one of those.
+pub struct Session { priv started: bool, priv client: str }
+
+pub fn Session.new() -> Session { Session { started: false, client: "" } }
+
+/// What to do about a message.
+pub enum Step {
+    /// Send this line.
+    Reply { line: str }
+    /// Use a tool, and then send what `Call.reply` makes of its result.
+    Use { call: Call }
+    /// Stop working on this request, and don't answer it. See `Call.key`.
+    Cancel { key: str }
+    Nothing
+}
+
+pub struct Call {
+    pub tool: str
+    /// A JSON object.
+    pub arguments: str
+    /// What the client calls itself. It can say anything.
+    pub client: str
+    priv id: jsonrpc.Id
+    priv newest: bool
+}
+
+/// What came out of a tool.
+pub struct Outcome {
+    pub text: str
+    /// The same as a JSON object, or an empty text.
+    pub data: str
+    pub failed: bool
+}
+
+/// Understands one line that the client sent.
+pub fn Server.hear(s: Server, mut session: Session, line: [u8]) -> Step {
+    let incoming = match (try jsonrpc.parse_incoming_bytes(line)) {
+        .Ok(i) => i
+        .Err(e) => return refuse(jsonrpc.Id.null(), if e.kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() })
+    }
+    match incoming {
+        .Batch { .. } => refuse(jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("one message at a time, please"))
+        .Single { item } => match item {
+            .Invalid { id, error } => refuse(id, error)
+            .Notification { notification } => heard(notification)
+            .Request { request } => s.answer(mut session, request)
+        }
+    }
+}
+
+priv fn heard(n: jsonrpc.Notification) -> Step {
+    if n.method != "notifications/cancelled" { return .Nothing }
+    let which = field(n.params ?? "{}", "requestId") ?? return .Nothing
+    .Cancel { key: which }
+}
+
+priv fn Server.answer(s: Server, mut session: Session, r: jsonrpc.Request) -> Step {
+    if r.id.is_null() { return refuse(r.id, jsonrpc.RpcError.invalid_request_msg("a request needs an id")) }
+    let params = r.params ?? "{}"
+    if r.method == "initialize" {
+        session.started = true
+        session.client = name_of(field(params, "clientInfo") ?? "{}")
+        let wanted = text_field(params, "protocolVersion") ?? ""
+        let version = OLDER[0].clone()
+        for v in OLDER { if v == wanted { version = wanted.clone() } }
+        return reply(r.id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":${s.info()},\"instructions\":${std.json.encode(s.instructions)}}")
+    }
+    let about = field(params, "_meta") ?? "{}"
+    let version = field(about, VERSION_KEY)
+    // Nothing else tells a client that forgot what it has to send from one that hasn't said hello yet.
+    if version is .None && r.method == "ping" { return reply(r.id, "{}") }
+    if version is .None && !session.started { return refuse(r.id, jsonrpc.RpcError.invalid_params("the request doesn't say which version of the protocol it's in: start with initialize, or set $VERSION_KEY in _meta")) }
+    let newest = version is .Some(_)
+    if newest {
+        let wanted = text_field(about, VERSION_KEY) ?? return refuse(r.id, jsonrpc.RpcError.invalid_params("$VERSION_KEY has to be a text"))
+        if wanted != NEWEST { return refuse_version(r.id, wanted) }
+        if !is_object(field(about, ABILITIES_KEY) ?? "") { return refuse(r.id, jsonrpc.RpcError.invalid_params("$ABILITIES_KEY is missing in _meta")) }
+    }
+    let client = if newest { name_of(field(about, CLIENT_KEY) ?? "{}") } else { session.client.clone() }
+    match r.method {
+        "server/discover" if newest => reply(r.id, s.whole("\"supportedVersions\":[\"$NEWEST\"],\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(s.instructions)},\"ttlMs\":3600000,\"cacheScope\":\"public\""))
+        "tools/list" => {
+            let more = if newest { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }
+            let content = "\"tools\":${s.tools}$more"
+            reply(r.id, if newest { s.whole(content) } else { "{$content}" })
+        }
+        "tools/call" => {
+            let tool = text_field(params, "name") ?? return refuse(r.id, jsonrpc.RpcError.invalid_params("the name of the tool is missing"))
+            let arguments = field(params, "arguments") ?? "{}"
+            if !is_object(arguments) { return refuse(r.id, jsonrpc.RpcError.invalid_params("arguments has to be an object")) }
+            if !s.has(tool) { return refuse(r.id, jsonrpc.RpcError.invalid_params("Unknown tool: $tool")) }
+            .Use { call: Call { tool, arguments, client, id: r.id.clone(), newest } }
+        }
+        _ => refuse(r.id, jsonrpc.RpcError.method_not_found_name(r.method))
+    }
+}
+
+/// Tells requests apart, and is the same as what `Step.Cancel` has. A number and a text are never the same.
+pub fn Call.key(c: Call) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(c.id, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The line that answers a request.
+pub fn Call.reply(c: Call, s: Server, o: Outcome) -> str {
+    let content = "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(o.text)}}]"
+    if !o.data.is_empty() { content.push(",\"structuredContent\":${o.data}") }
+    content.push(",\"isError\":${o.failed}")
+    line_of(c.id, if c.newest { s.whole(content) } else { "{$content}" })
+}
+
+priv fn Server.info(s: Server) -> str { "{\"name\":${std.json.encode(s.name)},\"title\":${std.json.encode(s.title)},\"version\":${std.json.encode(s.version)}}" }
+
+/// A result with what the newest version wants in each.
+priv fn Server.whole(s: Server, content: str) -> str { "{\"resultType\":\"complete\",$content,\"_meta\":{\"$SERVER_KEY\":${s.info()}}}" }
+
+priv fn Server.has(s: Server, tool: str) -> bool {
+    let got = try {
+        let all = std.json.Cursor.new(std.bytes.of_str(s.tools))
+        let found = false
+        while all.next_elem()? is .Some(one) { found = found || one.str_or("name", "")? == tool }
+        found
+    }
+    got.ok() ?? false
+}
+
+/// What's wrong with the arguments of a call, going by the schema of its tool: names that it doesn't have, and ones that
+/// are missing. An agent can only correct what it hears about.
+pub fn Server.complaint(s: Server, c: Call) -> str {
+    let found: str = match (try s.compare(c)) {
+        .Ok(words) => words
+        .Err(_) => "the arguments make no sense"
+    }
+    found
+}
+
+priv fn Server.compare(s: Server, c: Call) -> str fails { std.json.Bad } {
+    let (tools, given) = (std.bytes.of_str(s.tools), std.bytes.of_str(c.arguments))
+    let all = std.json.Cursor.new(tools)
+    while all.next_elem()? is .Some(one) {
+        if one.str_or("name", "")? != c.tool { continue }
+        let schema = one.field("inputSchema")?
+        let known: Vec<str> = []
+        if schema.opt_field("properties")? is .Some(properties) {
+            let p = properties
+            while p.next_field()? is .Some(f) { known.push(f.key_str()?) }
+        }
+        let names: Vec<str> = []
+        let arguments = std.json.Cursor.new(given)
+        while arguments.next_field()? is .Some(f) { names.push(f.key_str()?) }
+        for n in names { if !known.contains(n) { return "${c.tool} has no argument called $n. It has: ${std.text.join(known, ", ")}" } }
+        if schema.opt_field("required")? is .Some(required) {
+            let r = required
+            while r.next_elem()? is .Some(n) { if !names.contains(n.as_str()?) { return "the argument ${n.as_str()?} is missing" } }
+        }
+    }
+    ""
+}
+
+priv fn reply(id: jsonrpc.Id, result: str) -> Step { .Reply { line: line_of(id, result) } }
+
+priv fn line_of(id: jsonrpc.Id, result: str) -> str {
+    let out = std.bytes.Bytes.new()
+    match (try jsonrpc.encode_result_raw_into(id, result, mut out)) {
+        .Ok(_) => {}
+        .Err(_) => {
+            out.clear()
+            jsonrpc.encode_error_into(id, jsonrpc.RpcError.internal_error("the result makes no sense"), mut out)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn refuse(id: jsonrpc.Id, why: jsonrpc.RpcError) -> Step {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, why, mut out)
+    .Reply { line: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn refuse_version(id: jsonrpc.Id, wanted: str) -> Step {
+    let data = "{\"supported\":[\"$NEWEST\"],\"requested\":${std.json.encode(wanted)}}"
+    refuse(id, (try jsonrpc.RpcError.with_data_raw(UNKNOWN_VERSION, "Unsupported protocol version", data)).ok() ?? jsonrpc.RpcError.new(UNKNOWN_VERSION, "Unsupported protocol version"))
+}
+
+/// What an object has below a name, as JSON.
+priv fn field(object: str, name: str) -> Option<str> {
+    let bytes = std.bytes.of_str(object)
+    let found = std.json.Cursor.new(bytes).opt_field(name) ?? return .None
+    let value = found ?? return .None
+    .Some(std.text.from_utf8_lossy(value.raw() ?? return .None))
+}
+
+priv fn text_field(object: str, name: str) -> Option<str> { (try std.json.decode<str>(field(object, name) ?? return .None)).ok() }
+
+priv fn is_object(json: str) -> bool { (try std.json.Cursor.new(std.bytes.of_str(json)).kind()) is .Ok(.Object) }
+
+/// What a client calls itself. It's for people to read, so it's short and in plain letters.
+priv fn name_of(info: str) -> str {
+    let name = text_field(info, "name") ?? ""
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) { if out.len() < 64 && b >= 0x20 && b < 0x7f { out.push_byte(b) } }
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,169 @@
+namespace vial
+
+const GIB: u64 = 1073741824
+
+fn start(home: client.Home, cpus: Option<u32>, memory: Option<u32>) needs { std.sys.Host, apple.Sys, std.os.Libc } fails { client.Problem } {
+    let began = std.sys.Clock.now()
+    if home.is_running() {
+        if client.ask(home.docker_socket(), "/_ping") is .None { fail problem("Vial is running, but it doesn't answer. Its log is ${home.log()}") }
+        say("Vial is already running.")
+        connect_docker(home)?
+        return
+    }
+    let bundle = client.Bundle.find()?
+    std.sys.Fs.make_dir_all(home.run()) ?? fail problem("could not make ${home.run()}")
+    if !(std.sys.Fs.exists(home.disk()) ?? false) { make_disk(home, bundle)? }
+
+    let (mac_cpus, mac_memory) = resources()
+    // Our VM needs two of the Mac's CPUs for itself.
+    let count = cpus ?? (if mac_cpus > 3 { mac_cpus - 2 } else { 1 }).to_u32()
+    // It takes only what containers use, and gives that back.
+    let megabytes = memory ?? (std.num.max(2 * GIB, mac_memory / 4) / 1048576).to_u32()
+    let domains = read_domains()?
+    let service = std.sys.command(bundle.service)
+    for word in [
+        "boot", "--kernel", bundle.kernel, "--image", bundle.root, "--disk", home.disk(), "--cpus", "$count", "--memory", "$megabytes", "--first-memory", FIRST_MEMORY
+        "--socket", "${ports.DOCKER}=${home.docker_socket()}", "--socket", "${ports.STOP}=${home.stop_socket()}"
+        "--service", "${ports.FETCH}=${bundle.fetch}", "--service", "${ports.RESOLVE}=${bundle.resolve}", "--network", "${ports.NETWORK}", "--share", "--graphics", bundle.graphics
+        "--append", "root=/dev/vda ro init=/bin/init $LINUX_OPTIONS${if domains.is_empty() { "" } else { " vial.domains=${std.text.join(domains, ",")}" }}"
+    ] { std.sys.arg(mut service, word) }
+    if !domains.is_empty() {
+        for word in ["--service", "${ports.DOMAINS}=${bundle.domains}", "--socket", "${ports.DELIVER}=${home.deliver_socket()}"] { std.sys.arg(mut service, word) }
+    }
+    service.env = .Some(service_environment())
+    let log: std.sys.Stream = .File { path: home.log() }
+    let child = std.sys.spawn_io(service, std.sys.SpawnOptions {
+        stdin: .Null, stdout: log, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: true
+    }) ?? fail problem("could not start ${bundle.service}")
+
+    let ready = false
+    let over = false
+    while !ready && !over && std.sys.Clock.now() - began < STARTS_WITHIN {
+        ready = client.ask(home.docker_socket(), "/_ping") is .Some(_)
+        // Finding out that it ended is also how we wait before the next try.
+        if !ready { over = (child.wait_within(5000000) ?? .None) is .Some(_) }
+    }
+    if ready {
+        // It only fails on Windows.
+        match move child.detach() {
+            .Ok(_) => {}
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                let _ = (try child.close()).ok()
+            }
+        }
+    } else {
+        // It can't be of use to anyone if it's still there.
+        let _ = (try std.sys.Process.kill(child.pid().to_u64(), 9)).ok()
+        let _ = (try child.close()).ok()
+        fail problem("${if over { "Vial ended while starting" } else { "Vial didn't start in time" }}. The end of ${home.log()}:\n${last_lines(home.log(), 5)}")
+    }
+    say("Vial started in ${(std.sys.Clock.now() - began) / 1000000} ms.")
+    connect_docker(home)?
+}
+
+/// Only problems go to the console, because each letter there interrupts the VM. And Linux shouldn't
+/// put off its cleaning up, which containers wait for when they start and end. A processor that was
+/// just at work looks for more before it sleeps, because waking it takes the Mac a while. But it only
+/// looks for 50 microseconds. After longer waits, that costs more than it saves.
+const LINUX_OPTIONS: str = "loglevel=5 rcupdate.rcu_expedited=1 cpuidle_haltpoll.force=1 haltpoll.guest_halt_poll_ns=50000"
+/// How many MB Linux starts with. For each GB it uses 16 MB itself.
+const FIRST_MEMORY: str = "1024"
+const STARTS_WITHIN: u64 = 20000000000
+
+/// The ports for local domains, which `VIAL_DOMAINS` can change: `off`, or one for HTTP and one for HTTPS.
+priv fn read_domains() -> Vec<str> needs { std.sys.Env } fails { client.Problem } {
+    let text = std.sys.Env.var_non_empty("VIAL_DOMAINS") ?? "80 443"
+    if text == "off" { return [] }
+    let ports = text.split(" ")
+    if ports.len() != 2 || ports.any({ p => (std.num.parse_u16(p) ?? 0) == 0 }) { fail problem("VIAL_DOMAINS has to be off, or two ports such as \"80 443\"") }
+    ports
+}
+
+/// Ours, with a setting for macOS's `malloc`. Without it, it never gives large pieces of memory back once `viald` is done
+/// with them. After a busy time those were 300 MB.
+priv fn service_environment() -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = ["MallocLargeCache=0"]
+    for entry in std.os.environ_bytes() {
+        // Nothing we start needs one that isn't text.
+        let text = entry.to_str() ?? continue
+        if !text.starts_with("MallocLargeCache=") { all.push(text) }
+    }
+    all
+}
+
+/// Makes the disk for images and containers. It can grow to 1 TB, and takes only as much of the Mac's
+/// disk as there is on it.
+priv fn make_disk(home: client.Home, bundle: client.Bundle) needs { std.sys.Process, std.sys.Fs } fails { client.Problem } {
+    let next = "${home.disk()}.new"
+    let _ = (try std.sys.Fs.remove(next)).ok()
+    // `-c` shares the contents until one of them changes, instead of copying 1 TB of nothing.
+    run(["/bin/cp", "-c", bundle.disk.clone(), next.clone()]) ?? fail problem("could not make ${home.disk()}. Vial's folder and the program have to be on the same disk")
+    let _ = run(["/bin/chmod", "600", next.clone()])
+    std.sys.Fs.rename(next, home.disk()) ?? fail problem("could not make ${home.disk()}")
+}
+
+/// Runs a program and returns what it printed. `.None` when it failed.
+fn run(words: [str]) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command(words[0])
+    for n in 1..words.len { std.sys.arg(mut command, words[n]) }
+    let output = std.sys.Process.run_status(command) ?? return .None
+    if output.status is .Code { code: 0 } { .Some(output.stdout.trim()) } else { .None }
+}
+
+/// How many CPUs the Mac has, and how many bytes of memory.
+priv fn resources() -> (u64, u64) needs { std.sys.Process } {
+    let lines = (run(["/usr/sbin/sysctl", "-n", "hw.ncpu", "hw.memsize"]) ?? "").split("\n")
+    if lines.len() != 2 { return (4, 8 * GIB) }
+    (std.num.parse_u64(lines[0]) ?? 4, std.num.parse_u64(lines[1]) ?? 8 * GIB)
+}
+
+priv fn last_lines(path: str, count: u64) -> str needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+    let lines = text.trim().split("\n")
+    let out = ""
+    for n in (if lines.len() > count { lines.len() - count } else { 0 })..lines.len() { out.push("  ${lines[n].trim()}\n") }
+    out
+}
+
+/// The names of the containers that run, with commas between them.
+priv fn still_running(home: client.Home) -> str needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
+    let answer = client.ask(home.docker_socket(), "/containers/json") ?? return ""
+    let out = ""
+    for c in oci.read_json<Vec<Named>>(answer) ?? return "" {
+        if !out.is_empty() { out.push(", ") }
+        out.push((c.names.get(0) ?? "?").replace("/", ""))
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Named {
+    @std.Json(rename: "Names", default: true)
+    names: Vec<str>
+}
+
+fn stop(home: client.Home) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    if !home.is_running() {
+        say("Vial isn't running.")
+        return
+    }
+    let fd = std.sys.Unix.connect(home.stop_socket()) ?? fail problem("Vial is running, but it doesn't answer. Its log is ${home.log()}")
+    // The connection closes once every container has ended, which can take as long as they're allowed.
+    let got = try client.can_read(fd, 2000000000)
+    if got == .Ok(false) {
+        let names = still_running(home)
+        if !names.is_empty() { say("Waiting for $names to stop. To end one now: docker kill NAME") }
+        got = try client.can_read(fd, std.u64.MAX / 4)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if got is .Err(_) { fail problem("lost touch with Vial while it was stopping. Its log is ${home.log()}") }
+    for _ in 0..500 {
+        if !home.is_running() {
+            say("Vial stopped.")
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail problem("every container ended, but Vial is still running. Its log is ${home.log()}")
+}

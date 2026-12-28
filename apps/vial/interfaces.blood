@@ -1,0 +1,69 @@
+namespace vial
+
+// The window and the item in the menu bar. Both are optional: containers run without them.
+
+/// Opens the window.
+fn show_app(home: client.Home) needs { std.sys.Host } fails { client.Problem } {
+    if client.open_app(home) is .Some(why) { fail problem(why) }
+}
+
+/// What launchd calls the item in the menu bar.
+priv const ITEM: str = "dev.vial.menubar"
+
+/// Turns the item in the menu bar on or off. launchd starts it now, and again whenever someone logs in.
+fn change_item(home: client.Home, word: Option<str>) needs { std.sys.Host } fails { client.Problem } {
+    let folder = "${std.sys.home_dir() ?? fail problem("could not find your home folder")}/Library/LaunchAgents"
+    let file = "$folder/$ITEM.plist"
+    let user = (run(["/usr/bin/id", "-u"]) ?? fail problem("could not find out who you are")).trim().clone()
+    let on = std.sys.Fs.exists(file) ?? false
+    match word ?? "" {
+        "" => say("The item in the menu bar is ${if on { "on. Turn it off with: vial menubar off" } else { "off. Turn it on with: vial menubar on" }}")
+        "on" => {
+            let program = client.find_menu()
+            if !(std.sys.Fs.exists(program) ?? false) { fail problem("$program is missing; install Vial again") }
+            let elsewhere: Option<str> = if std.sys.Env.var_non_empty("VIAL_HOME") is .Some(_) { .Some(home.path.clone()) } else { .None }
+            std.sys.Fs.make_dir_all(folder) ?? fail problem("could not make $folder")
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(agent_file(program, elsewhere))) ?? fail problem("could not write $file")
+            // It may be there from an older Vial, in another folder. launchd takes a moment to forget that.
+            let tries: u32 = if run(["/bin/launchctl", "bootout", "gui/$user/$ITEM"]) is .Some(_) { 30 } else { 1 }
+            while client.run_on_mac(["/bin/launchctl", "bootstrap", "gui/$user", file.clone()]) is .Some(why) {
+                tries -= 1
+                if tries == 0 {
+                    let _ = (try std.sys.Fs.remove(file)).ok()
+                    fail problem("macOS didn't start it, and said: $why")
+                }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            say("Vial is in the menu bar now, also after you log in again. If you don't see it, the menu bar may be full. Turn it off with: vial menubar off")
+        }
+        "off" => {
+            if on { std.sys.Fs.remove(file) ?? fail problem("could not remove $file") }
+            let ended = run(["/bin/launchctl", "bootout", "gui/$user/$ITEM"]) is .Some(_)
+            say(if on || ended { "Vial isn't in the menu bar any more." } else { "The item in the menu bar was off already." })
+        }
+        _ => fail problem("say on or off, such as: vial menubar on")
+    }
+}
+
+/// What launchd needs to know. `home` is only there if Vial isn't in the usual folder.
+fn agent_file(program: str, home: Option<str>) -> str {
+    let place = match home {
+        .Some(path) => "\t<key>EnvironmentVariables</key>\n\t<dict><key>VIAL_HOME</key><string>${for_xml(path)}</string></dict>\n"
+        .None => ""
+    }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    out.push("\t<key>Label</key><string>$ITEM</string>\n")
+    out.push("\t<key>ProgramArguments</key><array><string>${for_xml(program)}</string></array>\n")
+    out.push("\t<key>RunAtLoad</key><true/>\n")
+    out.push("\t<key>ProcessType</key><string>Interactive</string>\n")
+    out.push("\t<key>LimitLoadToSessionType</key><string>Aqua</string>\n")
+    // System Settings then shows it as a part of Vial.
+    out.push("\t<key>AssociatedBundleIdentifiers</key><string>dev.vial.app</string>\n")
+    out.push(place)
+    out.push("</dict>\n</plist>\n")
+    out
+}
+
+priv fn for_xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

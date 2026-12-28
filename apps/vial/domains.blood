@@ -1,0 +1,60 @@
+namespace vial
+
+// Local domains: `web.vial.local` in a browser leads to the container `web`. See `apps/domains`.
+
+/// Shows each name, and what to do if they don't work.
+fn show_domains(home: client.Home) needs { std.sys.Host, std.os.Libc } fails { client.Problem } {
+    if !home.is_running() { fail problem("Vial isn't running. Start it with: vial start") }
+    let answer = client.ask(home.docker_socket(), "/vial/domains") ?? fail problem("Vial doesn't answer. Its log is ${home.log()}")
+    let v = oci.read_json<client.DomainsView>(answer) ?? fail problem("Vial's answer makes no sense. Its log is ${home.log()}")
+    if v.ports.len() != 2 {
+        say("Local domains are off, because VIAL_DOMAINS said so when Vial started.")
+        return
+    }
+    if v.names.is_empty() { say("No container is running. Each one gets a name such as web.vial.local.") } else {
+        let (wide, middle): (u64, u64) = ("NAME".len(), "CONTAINER".len())
+        for n in v.names {
+            wide = std.num.max(wide, n.name.len())
+            middle = std.num.max(middle, n.container.len())
+        }
+        say("${filled("NAME", wide)}   ${filled("CONTAINER", middle)}   LEADS TO")
+        for n in v.names { say("${filled(n.name, wide)}   ${filled(n.container, middle)}   ${if n.port > 0 { "port ${n.port}" } else { n.why }}") }
+    }
+    for p in v.missing { say("Another program has port $p of this Mac, so ${if p == v.ports[0] { "http" } else { "https" }}:// doesn't work. Vial takes it as soon as it's free.") }
+    if !is_trusted(home) { say("Browsers warn about https:// until you run: vial trust") }
+}
+
+fn filled(text: str, size: u64) -> str {
+    let out = text.clone()
+    while out.len() < size { out.push(" ") }
+    out
+}
+
+/// Whether macOS trusts our certificates.
+priv fn is_trusted(home: client.Home) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !(std.sys.Fs.exists(home.authority()) ?? false) { return false }
+    run(["/usr/bin/security", "verify-cert", "-q", "-L", "-c", home.authority()]) is .Some(_)
+}
+
+/// Has macOS trust our certificates. It asks for the password, because whoever has the key could then pretend to be any
+/// `.local` name. The certificate only allows those.
+fn trust(home: client.Home) needs { std.sys.Host } fails { client.Problem } {
+    if is_trusted(home) {
+        say("Browsers already trust Vial's certificates.")
+        return
+    }
+    // It makes the certificate if there's none yet.
+    let bundle = client.Bundle.find()?
+    run([bundle.domains.clone(), "authority"]) ?? fail problem("could not make a certificate in ${home.path}/domains")
+    let keychain = "${std.sys.home_dir() ?? fail problem("could not find your home folder")}/Library/Keychains/login.keychain-db"
+    say("macOS asks whether it should trust Vial's certificates. They only work for names that end in .local, and their key stays on this Mac.")
+    run(["/usr/bin/security", "add-trusted-cert", "-r", "trustRoot", "-k", keychain, home.authority()]) ?? fail problem("macOS didn't add the certificate")
+    say("Browsers trust them now. Firefox may have to be restarted.")
+}
+
+fn distrust(home: client.Home) needs { std.sys.Host } fails { client.Problem } {
+    if !(std.sys.Fs.exists(home.authority()) ?? false) || !is_trusted(home) { fail problem("macOS doesn't trust Vial's certificates, so there's nothing to take back") }
+    run(["/usr/bin/security", "remove-trusted-cert", home.authority()]) ?? fail problem("macOS didn't take it back")
+    let _ = run(["/usr/bin/security", "delete-certificate", "-c", "Vial local domains"])
+    say("macOS doesn't trust Vial's certificates any more.")
+}

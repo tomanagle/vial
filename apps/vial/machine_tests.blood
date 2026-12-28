@@ -1,0 +1,16 @@
+namespace vial
+
+test "the settings for ssh can have any path and name in them" {
+    let home = client.Home { path: "/Users/o'neil 50%/.vial" }
+    let text = ssh_settings(home, "/Applications/My Vial/bin/vial", "o'neil", ["web", "db"])
+    assert std.text.contains(text, "\nHost db.vial.local web.vial.local *.vial.local\n")
+    assert std.text.contains(text, "\n    User \"o'neil\"\n")
+    assert std.text.contains(text, "\n    ProxyCommand /usr/bin/env 'VIAL_HOME=/Users/o'\\''neil 50%%/.vial' '/Applications/My Vial/bin/vial' machine connect '%n'\n")
+    assert std.text.contains(text, "\n    IdentityFile \"/Users/o'neil 50%%/.vial/ssh/key\"\n")
+}
+
+test "a machine is called like its image" {
+    assert name_after("debian:13") == "debian"
+    assert name_after("ghcr.io/someone/Tool:1.2") == "tool"
+    assert name_after("alpine@sha256:0123") == "alpine"
+}

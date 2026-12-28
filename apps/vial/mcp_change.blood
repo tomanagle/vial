@@ -1,0 +1,355 @@
+namespace vial
+
+// What an agent changes. Each of these first checks whether it may, and whether somebody would notice.
+
+/// Fails unless the agent may change something, with what it can do instead.
+fn Errand.check_rights(e: Errand, t: Target, verb: str) fails { client.Problem } {
+    if e.agent.may_change(t) { return }
+    let allow = if t.project.is_empty() { t.name.clone() } else { t.project.clone() }
+    fail problem("${t.name} isn't yours, so you can't $verb it here. It was started by: ${e.started_by(t)}. Nothing was changed. Ask the user: they can do it, or allow you to by adding --allow $allow to the command that starts vial mcp. Don't do it another way without asking.")
+}
+
+/// How long to watch whether something is busy, in milliseconds, and how much of a processor is a lot.
+const WATCHED_FOR: u64 = 300
+const BUSY: u64 = 20
+
+/// Fails if somebody would notice when something stops. An agent's own containers don't count, and neither does work that
+/// one of its own is busy with.
+priv fn Errand.check_unused(e: Errand, t: Target, anyway: bool) needs { Threadable, std.os.Libc } fails { client.Problem } {
+    if anyway || !(t.state is "running" | "asleep") { return }
+    let own = [o.name.clone() for o in e.agent.things()? if e.agent.owns(o)]
+    let words: Vec<str> = []
+    let before = e.agent.ask<Uses>("/vial/uses")?
+    for u in before.containers { if u.id == t.id { words = u.words(own) } }
+    if words.is_empty() && !e.agent.owns(t) && t.state == "running" {
+        let _ = e.wait_for(-1, WATCHED_FOR * 1000000)
+        let after = e.agent.ask<Uses>("/vial/uses")?
+        for u in after.containers {
+            for b in before.containers {
+                if u.id != t.id || b.id != t.id || after.time <= before.time { continue }
+                let share = u.worked.saturating_sub(b.worked) * 100 / (after.time - before.time)
+                if share >= BUSY { words.push("its programs are busy, with $share% of a CPU") }
+            }
+        }
+    }
+    if words.is_empty() { return }
+    fail problem("${t.name} is in use: ${std.text.join(words, "; ")}. It goes on, and nothing was changed. If that's you, or the user agrees, do it again with even_if_used: true.")
+}
+
+/// Changes can take a while: programs have 10 seconds to end, or as long as they asked for.
+fn Errand.change(e: Errand, method: str, path: str, content: str) needs { Threadable, std.os.Libc } fails { client.Problem } { let _ = e.agent.home.demand(method, path, content, client.CHANGES_WITHIN)? }
+
+fn Errand.start_again(e: Errand, w: ChangeWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let t = e.agent.find(w.container, w.machine)?
+    e.check_rights(t, "start")?
+    e.change("POST", "${t.path()}/start", "")?
+    told("${t.name} was started. Use wait to hear when it's ready.")
+}
+
+fn Errand.stop_thing(e: Errand, w: ChangeWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let t = e.agent.find(w.container, w.machine)?
+    e.check_rights(t, "stop")?
+    e.check_unused(t, w.even_if_used ?? false)?
+    e.change("POST", "${t.path()}/stop", "")?
+    told("${t.name} was stopped. It's still there, with its files. Start it again with start, or remove it.")
+}
+
+fn Errand.remove_thing(e: Errand, w: ChangeWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    if w.volume is .Some(name) {
+        if w.container is .Some(_) || w.machine is .Some(_) { fail problem("remove one thing at a time") }
+        let v = e.volume(name)? ?? fail problem("There's no volume called $name")
+        if !e.may_change_volume(v) { fail problem("The volume $name isn't yours, so you can't remove it. Ask the user.") }
+        e.change("DELETE", "/volumes/$name", "")?
+        return told("The volume $name is gone, with everything in it.")
+    }
+    let t = e.agent.find(w.container, w.machine)?
+    e.check_rights(t, "remove")?
+    e.check_unused(t, w.even_if_used ?? false)?
+    e.change("DELETE", "${t.path()}?force=1&v=1", "")?
+    if t.machine { update_ssh(e.agent.home, e.agent.person)? }
+    told("${t.name} is gone.${if t.machine { "" } else { " Volumes that have a name are still there." }}")
+}
+
+priv fn told(text: str) -> mcp.Outcome { mcp.Outcome { text: text.clone(), data: "", failed: false } }
+
+// Volumes
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct VolumeOwner { name: str, labels: Option<Map<str, str>> }
+
+fn Errand.volume(e: Errand, name: str) -> Option<VolumeOwner> needs { Threadable, std.os.Libc } fails { client.Problem } {
+    if !client.is_name(name) { fail problem("$name isn't the name of a volume") }
+    let home = e.agent.home
+    let (status, answer) = client.send(home.docker_socket(), "GET", "/volumes/$name", "", client.PATIENCE) ?? fail problem("${client.NOBODY_ANSWERS} ${home.log()}")
+    if status == 404 { return .None }
+    .Some(oci.read_json<VolumeOwner>(answer) ?? fail problem("Vial's answer makes no sense. Its log is ${home.log()}"))
+}
+
+fn Errand.may_change_volume(e: Errand, v: VolumeOwner) -> bool {
+    let labels = v.labels ?? Map.new()
+    let project = labels.get("com.docker.compose.project") ?? ""
+    let own = !(labels.get(AGENT_LABEL) ?? "").is_empty() && (labels.get(AGENT_FOLDER_LABEL) ?? "") == e.agent.folder
+    e.agent.everything || own || e.agent.allowed.contains(v.name) || !project.is_empty() && e.agent.allowed.contains(project)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NewVolume { name: str, labels: Map<str, str> }
+
+/// What says that something is the agent's.
+fn Errand.labels(e: Errand) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let _ = out.put(AGENT_LABEL.clone(), if e.client.is_empty() { UNNAMED.clone() } else { e.client.clone() })
+    let _ = out.put(AGENT_FOLDER_LABEL.clone(), e.agent.folder.clone())
+    out
+}
+
+// A new container
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NewContainer {
+    image: str
+    @std.Json(omit_empty: true)
+    cmd: Vec<str>
+    env: Vec<str>
+    labels: Map<str, str>
+    exposed_ports: Map<str, Nothing>
+    host_config: NewTerms
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NewTerms {
+    binds: Vec<str>
+    port_bindings: Map<str, Vec<Binding>>
+    @std.Json(omit_empty: true)
+    network_mode: str
+}
+
+/// What comes before and after the colons of `src:/app:ro`: where from, where to, and whether it's only for reading.
+fn read_mount(text: str) -> Option<(str, str, bool)> {
+    let rest = text.strip_suffix(":ro") ?? text
+    let at = std.text.rfind(rest, ":/") ?? return .None
+    if at == 0 { return .None }
+    .Some((rest[0..at].clone(), rest[at + 1..rest.len()].clone(), rest.len() < text.len()))
+}
+
+/// Reads `8080:80`, `80` or `53:53/udp`: the port of the Mac, or an empty text for any, and that of the container.
+fn read_published(text: str) -> Option<(str, str)> {
+    let (ports, kind): (str, str) = match std.text.rfind(text, "/") ?? text.len() {
+        at if at < text.len() => (text[0..at].clone(), text[at + 1..text.len()].clone())
+        _ => (text.clone(), "tcp")
+    }
+    if !(kind is "tcp" | "udp") { return .None }
+    let parts = ports.split(":")
+    if parts.len() > 2 { return .None }
+    for p in parts { if (std.num.parse_u16(p.clone()) ?? 0) == 0 { return .None } }
+    .Some((if parts.len() == 2 { parts[0].clone() } else { "" }, "${parts[parts.len() - 1]}/$kind"))
+}
+
+/// Where a folder of the Mac really is. Only what's in the agent's own project can be used, because a container could
+/// otherwise get at files that the agent is kept away from.
+priv fn Errand.folder_of_project(e: Errand, given: str) -> str needs { std.sys.Fs } fails { client.Problem } {
+    let own = e.agent.folder
+    let path = std.sys.Fs.resolve(std.path.join(own, given)) ?? fail problem("There's no folder or file $given in $own")
+    // A path that isn't there can still lead out of the project, through a link on the way. The engine would make it.
+    if !(std.sys.Fs.exists(path) ?? false) { fail problem("There's no folder or file $given in $own") }
+    if e.agent.everything { return path }
+    // Then it isn't a project, and everything of this person would be in it.
+    if own == "/" || own == e.agent.person.folder { fail problem("You work in $own, which isn't the folder of a project, so you can't give a container files of it. Ask the user to start you in a project.") }
+    if path != own && !path.starts_with("$own/") { fail problem("$path isn't in $own, where you work. Only the user can allow that.") }
+    path
+}
+
+@derive(std.Json)
+struct RunReport {
+    name: str
+    result: str
+    why: str
+    @std.Json(omit_empty: true)
+    ports: Vec<str>
+    @std.Json(omit_empty: true)
+    address: str
+    @std.Json(omit_empty: true)
+    last_lines: Vec<str>
+}
+
+fn Desk.run_container(d: Desk, e: Errand, w: RunWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let until = deadline(w.seconds)
+    let goal = check_goal(if w.until is .Some(u) { u } else { "ready" }, true)?
+    let name = words_in(w.name)
+    if !name.is_empty() && !client.is_name(name) { fail problem("$name can't be the name of a container: only letters, digits, _, - and . are allowed") }
+    let new = NewContainer { image: w.image.clone(), cmd: (w.command ?? []).clone(), env: [], labels: e.labels(), exposed_ports: Map.new(), host_config: NewTerms { binds: [], port_bindings: Map.new(), network_mode: "" } }
+    if w.env is .Some(env) { for k in env.keys() { new.env.push("$k=${env.get(k) ?? ""}") } }
+    for text in w.ports ?? [] {
+        let (outside, inside) = read_published(text) ?? fail problem("$text isn't a port such as 8080:80 or 80")
+        let _ = new.exposed_ports.put(inside.clone(), Nothing {})
+        let all = new.host_config.port_bindings.get(inside) ?? []
+        all.push(Binding { host_ip: "127.0.0.1", host_port: outside })
+        let _ = new.host_config.port_bindings.put(inside, all)
+    }
+    for text in w.folders ?? [] {
+        let (from, to, only_read) = read_mount(text) ?? fail problem("$text doesn't say which folder goes where, such as src:/app")
+        new.host_config.binds.push("${e.folder_of_project(from)?}:$to${if only_read { ":ro" } else { "" }}")
+    }
+    let volumes: Vec<str> = []
+    for text in w.volumes ?? [] {
+        let (volume, to, only_read) = read_mount(text) ?? fail problem("$text doesn't say which volume goes where, such as data:/var/lib/data")
+        if volume.contains("/") { fail problem("$volume isn't the name of a volume. For a folder of your project, use folders") }
+        match e.volume(volume)? {
+            .Some(v) => if !only_read && !e.may_change_volume(v) { fail problem("The volume $volume isn't yours, so you can't write to it. You can read it with $volume:$to:ro, or use a new one.") }
+            .None => volumes.push(volume.clone())
+        }
+        new.host_config.binds.push("$volume:$to${if only_read { ":ro" } else { "" }}")
+    }
+    if w.network is .Some(n) {
+        // The others would share more than a network.
+        if !client.is_name(n) || n == "host" { fail problem("$n isn't the name of a network. To reach a container from the Mac, use ports") }
+        new.host_config.network_mode = n.clone()
+    }
+    d.get_image(e, w.image, until)?
+
+    let home = e.agent.home
+    for v in volumes { e.change("POST", "/volumes/create", std.json.encode(NewVolume { name: v.clone(), labels: e.labels() }))? }
+    let made = oci.read_json<client.Made>(home.demand("POST", "/containers/create?name=${escaped(name)}", std.json.encode(new), client.CHANGES_WITHIN)?) ?? fail problem("Vial's answer makes no sense. Its log is ${home.log()}")
+    let started = try e.change("POST", "/containers/${made.id}/start", "")
+    if started is .Err(p) {
+        // Otherwise its name would be in the way next time.
+        let _ = client.send(home.docker_socket(), "DELETE", "/containers/${made.id}?force=1&v=1", "", client.CHANGES_WITHIN)
+        fail p
+    }
+    let t = e.agent.find(.Some(made.id.clone()), .None)?
+    let v = if goal == "started" { Verdict { name: t.name.clone(), result: "started", why: "", last_lines: [] } } else { e.wait_until(t, goal, "", until)? }
+    // Ports that the engine chose are there now, and so is its address.
+    let now = e.agent.find(.Some(made.id.clone()), .None) ?? t
+    let names = e.agent.ask<client.DomainsView>("/vial/domains")?
+    data(std.json.encode(RunReport { name: t.name.clone(), result: v.result.clone(), why: v.why.clone(), ports: now.addresses(), address: names.address(t.name), last_lines: v.last_lines.clone() }))
+}
+
+// A command in a container
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NewExec {
+    cmd: Vec<str>
+    env: Vec<str>
+    @std.Json(omit_empty: true)
+    user: str
+    @std.Json(omit_empty: true)
+    working_dir: str
+    attach_stdin: bool
+    attach_stdout: bool
+    attach_stderr: bool
+    tty: bool
+}
+
+fn Errand.run_command(e: Errand, w: ExecWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let t = e.agent.find(w.container, w.machine)?
+    e.check_rights(t, "run a command in")?
+    if w.command.is_empty() { fail problem("command is empty") }
+    let until = deadline(w.seconds)
+    let new = NewExec { cmd: w.command.clone(), env: [], user: words_in(w.user), working_dir: words_in(w.folder), attach_stdin: w.input is .Some(_), attach_stdout: true, attach_stderr: true, tty: false }
+    if w.env is .Some(env) { for k in env.keys() { new.env.push("$k=${env.get(k) ?? ""}") } }
+    if t.machine {
+        // As a login would, but without anything of the Mac's. There's no such folder, so it starts in the home folder.
+        new.cmd = ["/bin/sh", "-c", "$BOOTED$LOG_IN", "vial", "~"]
+        if w.folder is .Some(folder) { new.cmd.append_cloned(["/bin/sh", "-c", r#"cd "$1" && shift && exec "$@""#, "sh", folder.clone()]) }
+        new.cmd.append_cloned(w.command)
+        new.working_dir = ""
+        if new.user.is_empty() { for m in e.agent.home.machines()? { if m.id == t.id { new.user = m.labels.get(PERSON) ?? "root" } } }
+    }
+    let home = e.agent.home
+    let base = if t.machine { "/vial/machines/exec" } else { "/exec" }
+    let made = oci.read_json<client.Made>(home.demand("POST", "${t.path()}/exec", std.json.encode(new), client.PATIENCE)?) ?? fail problem("Vial's answer makes no sense. Its log is ${home.log()}")
+    let exec = "$base/${made.id}"
+    let s = converse(home, "POST", "$exec/start", "{\"Tty\":false}", true)?
+    let output = Excerpt.new()
+    let ended = s.talk_with(e, words_in(w.input), until, mut output)
+    if !ended { let _ = client.send(home.docker_socket(), "POST", "$exec/kill", "", client.PATIENCE) }
+    s.close()
+    let words = output.text()
+    if !ended { return mcp.Outcome { text: "The command took too long, so it was ended. For more time, set seconds. It said:\n$words", data: "", failed: true } }
+    let end = oci.read_json<client.Ended>(home.demand("GET", "$exec/json", "", client.PATIENCE)?) ?? client.Ended { exit_code: .None }
+    told("exit code ${end.exit_code ?? 1}\n$words")
+}
+
+/// Sends a program its input and takes what it writes, until it ends. Returns false if it took too long.
+priv fn Stream.talk_with(mut s: Stream, e: Errand, input: str, until: u64, mut output: Excerpt) -> bool needs { Threadable, std.os.Libc } {
+    let bytes = std.bytes.of_str(input)
+    let all = std.bytes.Bytes.new()
+    let fd = s.fd
+    // The program may write before it has read everything. So the input goes in pieces that surely fit.
+    let sent: u64 = 0
+    let open = true
+    loop {
+        if open {
+            while sent < bytes.len() && can_write(fd) {
+                let to = std.num.min(sent + 4096, bytes.len())
+                if !write_all(fd, bytes[sent..to]) { sent = bytes.len() } else { sent = to }
+            }
+            if sent == bytes.len() {
+                let no_more: i32 = 1
+                let _ = (try std.os.Libc.shutdown(fd, no_more)).ok()
+                open = false
+            }
+        }
+        if s.held.is_empty() {
+            let now = std.sys.Clock.now()
+            let patience = if open { client.SECOND / 100 } else { client.SECOND }
+            match e.wait_for(fd, std.num.min(patience, until.saturating_sub(now))) {
+                .Stopped => return false
+                .Late => {
+                    if std.sys.Clock.now() >= until { return false }
+                    continue
+                }
+                .Ready => {}
+            }
+        }
+        let part = s.next() ?? return true
+        all.push_bytes(part.view_of())
+        while all.len() >= 8 {
+            let size = std.bytes.load_u32_be(all.view_of(), 4).to_u64()
+            if all.len() < 8 + size { break }
+            output.add(all.view_range(8, 8 + size))
+            all.consume(8 + size)
+        }
+        // One that never stops writing doesn't get more time.
+        if std.sys.Clock.now() >= until { return false }
+    }
+}
+
+priv fn can_write(fd: i32) -> bool needs { std.os.Libc } {
+    let ready = std.os.poll_batch(fd, std.os.POLLOUT)
+    (std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
+}
+
+// A new machine
+
+fn Desk.make_machine(d: Desk, e: Errand, w: MachineWish) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    let until = deadline(w.seconds)
+    let home = e.agent.home
+    let name = if w.name is .Some(n) { n.clone() } else { name_after(w.image) }
+    for m in home.machines()? { if m.name() == name { fail problem("There's a machine called $name already. Choose another name.") } }
+    d.get_image(e, w.image, until)?
+    build_machine(home, w.image, name, e.agent.person, [], e.labels())?
+    let got = try {
+        home.change_machine(name, "start")?
+        let t = e.agent.find(.None, .Some(name.clone()))?
+        let v = e.wait_until(t, "ready", "", until)?
+        if v.result == "failed" { fail problem("could not make $name: ${v.why}. The last it said:\n${std.text.join(v.last_lines, "\n")}") }
+        v
+    }
+    match got {
+        .Ok(v) => {
+            update_ssh(home, e.agent.person)?
+            if v.result != "ready" { v.why = "$name exists, and ${v.why}. Use wait with machine: $name" }
+            data(std.json.encode(v))
+        }
+        .Err(p) => {
+            let _ = client.send(home.docker_socket(), "DELETE", "${client.MACHINES}/$name?force=1&v=1", "", client.CHANGES_WITHIN)
+            fail p
+        }
+    }
+}

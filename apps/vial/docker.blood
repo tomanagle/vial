@@ -1,0 +1,144 @@
+namespace vial
+
+/// A program that people use Docker with. We get the official one if there's none.
+struct Client {
+    name: str
+    url: str
+    checksum: str
+    /// It's in an archive, in a folder called `docker`.
+    packed: bool
+}
+
+const DOCKER: Client = Client {
+    name: "docker"
+    url: "https://download.docker.com/mac/static/stable/aarch64/docker-29.8.2.tgz"
+    checksum: "sha256:5ffa2bafbabe073470f0333f4a129599230b73d1170bb61146b3d9b08e1d1325"
+    packed: true
+}
+const PLUGINS: [Client; 2] = [
+    Client {
+        name: "docker-compose"
+        url: "https://github.com/docker/compose/releases/download/v5.5.0/docker-compose-darwin-aarch64"
+        checksum: "sha256:6777710e5a5db5709e5f4b5985844e74b73cc1a6123e3a6690b6ababf2deaf51"
+        packed: false
+    }
+    Client {
+        name: "docker-buildx"
+        url: "https://github.com/docker/buildx/releases/download/v0.37.2/buildx-v0.37.2.darwin-arm64"
+        checksum: "sha256:149e6a006edaa430f297b2bdcf65baaa6d7ee5ccfc7aa67dd50ce1c2b1db47e2"
+        packed: false
+    }
+]
+
+/// Makes sure that there's a `docker` command, and that it knows about Vial. What it uses otherwise
+/// stays as it is, unless we're the only ones it could use.
+fn connect_docker(home: client.Home) needs { std.sys.Host, apple.Sys } fails { client.Problem } {
+    let config = std.sys.Env.var_non_empty("DOCKER_CONFIG") ?? "${std.sys.home_dir() ?? ""}/.docker"
+    let docker = "${home.programs()}/docker"
+    let ours = true
+    if std.sys.which("docker", .BinaryOnly) is .Some(theirs) {
+        docker = theirs.clone()
+        ours = false
+    }
+    if ours && !(std.sys.Fs.exists(docker) ?? false) { get_client(home, DOCKER)? }
+    for p in PLUGINS {
+        if has_plugin(config, p.name) { continue }
+        if !(std.sys.Fs.exists("${home.programs()}/${p.name}") ?? false) { get_client(home, p)? }
+        std.sys.Fs.make_dir_all("$config/cli-plugins") ?? fail problem("could not make $config/cli-plugins")
+        std.sys.Fs.symlink("${home.programs()}/${p.name}", "$config/cli-plugins/${p.name}") ?? fail problem("could not make a link in $config/cli-plugins")
+    }
+
+    let address = "unix://${home.docker_socket()}"
+    let known = run([docker.clone(), "context", "inspect", CONTEXT, "--format", "{{.Endpoints.docker.Host}}"])
+    if known is .None {
+        run([docker.clone(), "context", "create", CONTEXT, "--description", "Vial", "--docker", "host=$address"]) ?? fail problem("could not tell docker about Vial")
+        if ours { let _ = run([docker.clone(), "context", "use", CONTEXT]) }
+    } else if known != .Some(address.clone()) {
+        run([docker.clone(), "context", "update", CONTEXT, "--docker", "host=$address"]) ?? fail problem("could not tell docker about Vial")
+    }
+    if ours { say("Add ${home.programs()} to your PATH to use docker.") }
+    // `DOCKER_HOST` wins over any context.
+    if std.sys.Env.var_non_empty("DOCKER_HOST") is .Some(other) {
+        if other != address { say("DOCKER_HOST is set to $other, so docker won't use Vial.") }
+    } else if run([docker.clone(), "context", "show"]) != .Some(CONTEXT) {
+        say("To use it: docker context use $CONTEXT")
+    }
+}
+
+/// What `docker` knows us as.
+const CONTEXT: str = "vial"
+
+/// Whether `docker` finds a plugin. These are the places it looks in.
+priv fn has_plugin(config: str, name: str) -> bool needs { std.sys.Fs } {
+    for folder in [
+        "$config/cli-plugins", "/usr/local/lib/docker/cli-plugins", "/usr/local/libexec/docker/cli-plugins"
+        "/usr/lib/docker/cli-plugins", "/usr/libexec/docker/cli-plugins", "/opt/homebrew/lib/docker/cli-plugins"
+    ] {
+        // A link to something that's gone is no use.
+        if std.sys.Fs.exists(std.sys.Fs.resolve("$folder/$name") ?? continue) ?? false { return true }
+    }
+    false
+}
+
+/// Downloads a program into our own folder.
+priv fn get_client(home: client.Home, c: Client) needs { std.sys.Host, apple.Sys } fails { client.Problem } {
+    say("Downloading ${c.name}…")
+    let folder = home.programs()
+    std.sys.Fs.make_dir_all(folder) ?? fail problem("could not make $folder")
+    let next = "$folder/${c.name}.new"
+    let checksum = download(c.url, next)?
+    if checksum != c.checksum {
+        let _ = (try std.sys.Fs.remove(next)).ok()
+        fail problem("${c.url} isn't the file it should be, so Vial didn't keep it")
+    }
+    if c.packed {
+        run(["/usr/bin/tar", "-xzf", next.clone(), "-C", folder.clone(), "--strip-components", "1", "docker/${c.name}"]) ?? fail problem("could not unpack $next")
+        let _ = (try std.sys.Fs.remove(next)).ok()
+    } else {
+        run(["/bin/chmod", "755", next.clone()]) ?? fail problem("could not change $next")
+        std.sys.Fs.rename(next, "$folder/${c.name}") ?? fail problem("could not change $next")
+    }
+}
+
+/// Writes what's at an address to a file, and returns its checksum.
+priv fn download(url: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, apple.Sys } fails { client.Problem } {
+    let from = url.clone()
+    for _ in 0..5 {
+        let got = try apple.ask("GET", from, [("accept", "*/*")], [])
+        let answer = match move got {
+            .Ok(a) => a
+            .Err(e) => fail problem("could not download $url: ${e.why}")
+        }
+        // GitHub keeps its files somewhere else.
+        if answer.status >= 300 && answer.status < 400 {
+            from = answer.fields.get("location") ?? ""
+            answer.close()
+            if !from.starts_with("https://") { break }
+            continue
+        }
+        let saved = try keep(mut answer, path)
+        answer.close()
+        match move saved {
+            .Ok(checksum) => return checksum
+            .Err(e) => fail problem("could not download $url: ${e.why}")
+        }
+    }
+    fail problem("could not download $url: it leads nowhere")
+}
+
+priv fn keep(mut a: apple.Answer, path: str) -> str needs { std.sys.Fs, apple.Sys } fails { client.Problem } {
+    if a.status != 200 { fail problem("the server answered with ${a.status}") }
+    let file = std.sys.Fs.open(path, .Truncate) ?? fail problem("could not write $path")
+    let hash = std.crypto.Sha256.new()
+    let got = try {
+        loop {
+            let part = a.next() ?? fail problem("the connection was lost")
+            if part.is_empty() { break }
+            hash.update(part.view_of())
+            std.sys.Fs.write_all(file, part.view_of()) ?? fail problem("could not write $path")
+        }
+    }
+    std.sys.Fs.close_quiet(move file)
+    if got is .Err(e) { fail problem(e.why) }
+    oci.finish_digest(mut hash)
+}

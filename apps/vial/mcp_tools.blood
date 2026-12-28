@@ -1,0 +1,115 @@
+namespace vial
+
+// What an agent can ask for. Every word here takes up room in what it can think about, so there are few, and they're short.
+
+const NAME: str = r#""container":{"type":"string","description":"Name or id"},"machine":{"type":"string","description":"A Linux machine, instead of a container"}"#
+const SECONDS: str = r#""seconds":{"type":"integer","minimum":0,"maximum":1800,"description":"How long to wait at most. Default 45. Nothing breaks when the time is over: call wait again"}"#
+const ANYWAY: str = r#""even_if_used":{"type":"boolean","description":"Do it although someone uses it. Only after the user agreed, or if you know that it was you"}"#
+const LOOKS: str = r#""annotations":{"readOnlyHint":true,"openWorldHint":false}"#
+const CHANGES: str = r#""annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}"#
+const DESTROYS: str = r#""annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}"#
+
+/// The list of tools, as the protocol wants it.
+fn tools() -> str {
+    let all: Vec<str> = [
+        tool("overview", "Everything that runs in Vial, in one answer: Compose projects, containers and Linux machines, with their state, health, ports, addresses, who started them, who uses them now, and recent errors from their logs. Start here instead of docker ps, inspect and logs."
+            "\"project\":{\"type\":\"string\",\"description\":\"Only this Compose project\"},\"all\":{\"type\":\"boolean\",\"description\":\"Also what ended well more than a day ago\"}", "", LOOKS)
+        tool("logs", "What a container or machine wrote. The answer ends with a place in the log: give it as `after` next time to only get what's new. Times are in UTC."
+            "$NAME,\"after\":{\"type\":\"string\",\"description\":\"The place where an earlier answer ended\"},\"errors\":{\"type\":\"boolean\",\"description\":\"Only lines that look like errors, with their stack traces\"},\"contains\":{\"type\":\"string\",\"description\":\"Only lines with this text\"},\"lines\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000,\"description\":\"At most so many, the newest ones. Default 100\"}", "", LOOKS)
+        tool("wait", "Waits until a container, a whole Compose project or a machine is ready, or says why it isn't: exit code, health check, last lines. Ready means healthy. Without a health check, it means that a program listens on the container's port."
+            "$NAME,\"project\":{\"type\":\"string\",\"description\":\"All containers of a Compose project\"},\"until\":{\"type\":\"string\",\"enum\":[\"ready\",\"ended\"],\"description\":\"Default ready. Use ended for jobs\"},\"log\":{\"type\":\"string\",\"description\":\"Wait until its log has this text instead\"},$SECONDS", "", LOOKS)
+        tool("run", "Starts a new container that's yours, and waits until it's ready or has ended. Ports are only open on this Mac. The answer has its name, addresses and, if it ended, its output."
+            "\"image\":{\"type\":\"string\"},\"command\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Such as [\\\"sh\\\",\\\"-c\\\",\\\"echo hi\\\"]\"},\"name\":{\"type\":\"string\"},\"env\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"ports\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"8080:80, or 80 for any free port of the Mac\"},\"folders\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Folders of your project, such as src:/app or src:/app:ro\"},\"volumes\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"data:/var/lib/data. A new volume is yours\"},\"network\":{\"type\":\"string\",\"description\":\"Join this network, such as that of a Compose project, to reach its containers by name\"},\"until\":{\"type\":\"string\",\"enum\":[\"ready\",\"ended\",\"started\"],\"description\":\"Default ready\"},$SECONDS", "\"image\"", CHANGES)
+        tool("exec", "Runs a command in a container or machine of yours, and returns its output and exit code. It's ended when the time is over."
+            "$NAME,\"command\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"description\":\"There's no shell unless you use one: [\\\"sh\\\",\\\"-c\\\",\\\"ls | wc -l\\\"]\"},\"input\":{\"type\":\"string\",\"description\":\"What the command reads\"},\"env\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"folder\":{\"type\":\"string\"},\"user\":{\"type\":\"string\"},\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1800,\"description\":\"Default 45\"}", "\"command\"", DESTROYS)
+        tool("start", "Starts a container or machine of yours that ended or was stopped.", NAME, "", CHANGES)
+        tool("stop", "Stops a container or machine of yours. If someone else uses it right now, you hear who, and it goes on.", "$NAME,$ANYWAY", "", DESTROYS)
+        tool("remove", "Removes a container, machine or volume of yours, with everything in it. It's stopped first.", "$NAME,\"volume\":{\"type\":\"string\"},$ANYWAY", "", DESTROYS)
+        tool("create_machine", "Makes a Linux machine to try something in and throw away: a whole system with its own services and packages, where you have sudo. It takes about a minute. Use exec to run commands in it, and remove when you're done."
+            "\"image\":{\"type\":\"string\",\"description\":\"ubuntu, debian:13, fedora, alpine or opensuse/tumbleweed\"},\"name\":{\"type\":\"string\",\"description\":\"a-z, 0-9 and -\"},$SECONDS", "\"image\"", CHANGES)
+    ]
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn tool(name: str, what: str, properties: str, required: str, kind: str) -> str {
+    "{\"name\":\"$name\",\"description\":${std.json.encode(what)},\"inputSchema\":{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required],\"additionalProperties\":false},$kind}"
+}
+
+/// What an agent hears before it uses any tool.
+fn instructions(a: Agent) -> str {
+    let more = if a.everything { "The user allowed you to change everything." } else if !a.allowed.is_empty() { "The user also allowed you to change ${std.text.join(a.allowed, ", ")}." } else { "Only the user can allow more, by adding --allow NAME to the command that starts vial mcp." }
+    "Vial runs Docker containers and Linux machines on this Mac. docker and docker compose work as usual with the context \"vial\"; these tools do what they're clumsy at. You can look at everything, but only change what vial mcp made for an agent in ${a.folder}. $more Other people and agents use the same containers. So don't go around this with docker for something that isn't yours: ask the user. What you start with docker run counts as yours if you add --label vial.agent=NAME --label vial.agent.folder=${a.folder}."
+}
+
+/// Does what a tool is for.
+fn Desk.run_tool(d: Desk, e: Errand, tool: str, arguments: str) -> mcp.Outcome needs { Threadable, std.os.Libc } fails { client.Problem } {
+    if !e.agent.home.is_running() { fail problem("Vial isn't running. The user can start it with: vial start") }
+    match tool {
+        "overview" => e.show_overview(read<OverviewWish>(arguments)?)?
+        "logs" => e.show_log(read<LogWish>(arguments)?)?
+        "wait" => e.wait_as_told(read<WaitWish>(arguments)?)?
+        "run" => d.run_container(e, read<RunWish>(arguments)?)?
+        "exec" => e.run_command(read<ExecWish>(arguments)?)?
+        "start" => e.start_again(read<ChangeWish>(arguments)?)?
+        "stop" => e.stop_thing(read<ChangeWish>(arguments)?)?
+        "remove" => e.remove_thing(read<ChangeWish>(arguments)?)?
+        "create_machine" => d.make_machine(e, read<MachineWish>(arguments)?)?
+        _ => fail problem("Unknown tool: $tool")
+    }
+}
+
+priv fn read<T: std.Json>(arguments: str) -> T fails { client.Problem } {
+    let got = try std.json.decode<T>(arguments)
+    match move got {
+        .Ok(wish) => wish
+        .Err(bad) => {
+            let kind = match bad.expected {
+                "str" => "a text"
+                "u64" => "a whole number, 0 or more"
+                "bool" => "true or false"
+                other => other.clone()
+            }
+            fail problem("${bad.field ?? "arguments"} should be $kind")
+        }
+    }
+}
+
+fn words_in(text: Option<str>) -> str { if text is .Some(t) { t.clone() } else { "" } }
+
+@derive(std.Json)
+struct OverviewWish { project: Option<str>, all: Option<bool> }
+
+@derive(std.Json)
+struct LogWish { container: Option<str>, machine: Option<str>, after: Option<str>, errors: Option<bool>, contains: Option<str>, lines: Option<u64> }
+
+@derive(std.Json)
+struct WaitWish { container: Option<str>, machine: Option<str>, project: Option<str>, until: Option<str>, log: Option<str>, seconds: Option<u64> }
+
+@derive(std.Json)
+struct RunWish {
+    image: str
+    command: Option<Vec<str>>
+    name: Option<str>
+    env: Option<Map<str, str>>
+    ports: Option<Vec<str>>
+    folders: Option<Vec<str>>
+    volumes: Option<Vec<str>>
+    network: Option<str>
+    until: Option<str>
+    seconds: Option<u64>
+}
+
+@derive(std.Json)
+struct ExecWish { container: Option<str>, machine: Option<str>, command: Vec<str>, input: Option<str>, env: Option<Map<str, str>>, folder: Option<str>, user: Option<str>, seconds: Option<u64> }
+
+@derive(std.Json)
+struct ChangeWish { container: Option<str>, machine: Option<str>, volume: Option<str>, even_if_used: Option<bool> }
+
+@derive(std.Json)
+struct MachineWish { image: str, name: Option<str>, seconds: Option<u64> }
+
+const USUAL_SECONDS: u64 = 45
+const MOST_SECONDS: u64 = 1800
+
+/// Until when a call may wait.
+fn deadline(seconds: Option<u64>) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + std.num.min(seconds ?? USUAL_SECONDS, MOST_SECONDS) * client.SECOND }

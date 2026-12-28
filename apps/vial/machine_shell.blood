@@ -1,0 +1,214 @@
+namespace vial
+
+// The part of `vial machine` that talks to programs in a machine.
+
+/// An answer that goes on for longer. This waits for as long as that takes.
+struct Stream { fd: i32, status: u16, held: std.bytes.Bytes, body: http1.Body, content: std.bytes.Bytes }
+
+/// Asks the engine for something that goes on. With `both_ways`, it's a connection to a program from then on.
+fn converse(h: client.Home, method: str, path: str, content: str, both_ways: bool) -> Stream needs { std.sys.Fs, std.os.Libc } fails { client.Problem } {
+    let lost = "${client.NOBODY_ANSWERS} ${h.log()}"
+    let s = Stream { fd: std.os.into_raw(std.os.unix_connect(h.docker_socket()) ?? fail problem(lost)), status: 0, held: std.bytes.Bytes.new(), body: .Rest, content: std.bytes.Bytes.new() }
+    let fields: Vec<(str, str)> = [("Host", "vial"), ("Content-Type", "application/json"), ("Content-Length", "${content.len()}"), ("Connection", if both_ways { "Upgrade" } else { "close" })]
+    if both_ways { fields.push(("Upgrade", "tcp")) }
+    let request = std.bytes.Bytes.new()
+    http1.push_request(mut request, method, path, fields)
+    request.push_str(content)
+    if !write_all(s.fd, request.view_of()) { fail problem(lost) }
+    let size: u64 = 0
+    while size == 0 {
+        if !s.read() { fail problem(lost) }
+        size = http1.head_size(s.held.view_of()) ?? 0
+    }
+    let head = http1.Response.parse(s.held.view_range(0, size)) ?? fail problem(lost)
+    s.held.consume(size)
+    s.status = head.status
+    if head.status != 101 { s.body = head.body(method) ?? fail problem(lost) }
+    if head.status >= 400 {
+        let all = std.bytes.Bytes.new()
+        while s.next() is .Some(part) { all.push_bytes(part.view_of()) }
+        s.close()
+        let m: client.Message = oci.read_json<client.Message>(all) ?? client.Message { message: lost.clone() }
+        fail problem(m.message)
+    }
+    s
+}
+
+/// Adds what comes next to `held`. Returns whether there was anything.
+priv fn Stream.read(mut s: Stream) -> bool needs { std.os.Libc } {
+    let part: [u8; 65536] = [0; 65536]
+    let size = std.os.Libc.read(s.fd, mut part) ?? return false
+    s.held.push_bytes(part[0..size.cast_unsigned()])
+    size > 0
+}
+
+/// What comes next, or `.None` at the end.
+fn Stream.next(mut s: Stream) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    loop {
+        let out = std.bytes.Bytes.new()
+        let used = s.body.take(s.held.view_of(), mut out) ?? return .None
+        s.held.consume(used)
+        if !out.is_empty() { return .Some(out) }
+        if s.body.is_done() || !s.read() { return .None }
+    }
+}
+
+/// The next line, without what ends it.
+fn Stream.next_line(mut s: Stream) -> Option<str> needs { std.os.Libc } {
+    loop {
+        for at in 0..s.content.len() {
+            if s.content.byte(at) != '\n' { continue }
+            let line = std.text.from_utf8_lossy(s.content.view_range(0, at)).trim_end()
+            s.content.consume(at + 1)
+            return .Some(line)
+        }
+        let more = s.next() ?? return .None
+        s.content.push_bytes(more.view_of())
+    }
+}
+
+fn Stream.close(mut s: Stream) needs { std.sys.Fs } {
+    if s.fd >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(s.fd)) }
+    s.fd = -1
+}
+
+fn write_all(fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len {
+        match (try std.os.Libc.write(fd, bytes[at..])) {
+            .Ok(n) => at += n.cast_unsigned()
+            .Err(e) => if e.code != std.os.EINTR { return false }
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct MachineShell { user: str, cmd: Vec<str>, env: Vec<str>, attach_stdin: bool, attach_stdout: bool, attach_stderr: bool, tty: bool }
+
+/// Waits until a machine that has just been turned on is ready for people, which its arguments check. Others don't wait.
+const BOOTED: str = r#"
+booted() {
+    n=0
+    while [ $n -lt 100 ] && [ -e /usr/lib/systemd/systemd ] && ! "$@"; do
+        case $(systemctl is-system-running 2>/dev/null) in running | degraded | maintenance | stopping) break ;; esac
+        sleep 0.1; n=$((n + 1))
+    done
+}
+"#
+
+/// Finds out what a login would: the shell, and where the services of this person are. Its arguments are the folder to
+/// be in, and the command, if there is one.
+const LOG_IN: str = r#"
+cd "$1" 2>/dev/null || cd
+shift
+me=$(id -u)
+booted test -S /run/user/$me/bus
+export USER=$(id -un); export LOGNAME=$USER
+if [ -d /run/user/$me ]; then export XDG_RUNTIME_DIR=/run/user/$me DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$me/bus; fi
+SHELL=$(grep "^$USER:" /etc/passwd | cut -d: -f7)
+[ -x "$SHELL" ] || SHELL=/bin/sh
+export SHELL LANG=${LANG:-C.UTF-8}
+[ $# = 0 ] && exec "$SHELL" -l
+case $SHELL in */bash | */zsh | */sh | */ash | */dash) ;; *) exec /bin/sh -lc 'exec "$@"' sh "$@" ;; esac
+exec "$SHELL" -lc 'exec "$@"' sh "$@"
+"#
+
+/// Opens a shell in a machine, or runs a command there, and returns what that ends with.
+fn open_shell(home: client.Home, m: client.Machine, command: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { client.Problem } {
+    let terminal = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let person = m.labels.get(PERSON) ?? "root"
+    // It's there as well, unless the machine doesn't get the Mac's files.
+    let words: Vec<str> = ["/bin/sh", "-c", "$BOOTED$LOG_IN", "vial", std.sys.Fs.resolve(".") ?? "/"]
+    words.append_cloned(command)
+    let env: Vec<str> = if terminal { ["TERM=${std.sys.Env.var_non_empty("TERM") ?? "xterm-256color"}"] } else { [] }
+    if terminal && std.sys.Env.var_non_empty("COLORTERM") is .Some(colors) { env.push("COLORTERM=$colors") }
+    run_in(home, m, MachineShell { user: person.clone(), cmd: words, env, attach_stdin: true, attach_stdout: true, attach_stderr: true, tty: terminal })?
+}
+
+/// Runs a program in a machine with the input and output of this one, and returns what it ends with.
+fn run_in(home: client.Home, m: client.Machine, shell: MachineShell) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { client.Problem } {
+    if m.state != "running" { fail problem("${m.name()} is off. Turn it on with: vial machine start ${m.name()}") }
+    let terminal = shell.tty
+    let made: client.Made = oci.read_json<client.Made>(home.demand("POST", "${client.MACHINES}/${m.id}/exec", std.json.encode(shell), client.PATIENCE)?) ?? fail problem("Vial's answer makes no sense. Its log is ${home.log()}")
+    let exec = "/vial/machines/exec/${made.id}"
+
+    let size = window_size() ?? (24, 80)
+    let how = if terminal { "{\"Tty\":true,\"ConsoleSize\":[${size.0},${size.1}]}" } else { "{\"Tty\":false}" }
+    let s = converse(home, "POST", "$exec/start", how, true)?
+    // The terminal in the machine takes over what this one did: it repeats what people type, and Ctrl-C is its own.
+    let input = std.os.from_raw(0)
+    let before: Option<std.sys.TtyMode> = if terminal { (try std.sys.Tty.raw_mode(input)).ok() } else { .None }
+    let fd = s.fd
+    scope {
+        let keys = fork { pass_on(fd) }
+        if terminal { show_terminal(home, mut s, exec, size) } else { show_output(mut s) }
+        if before is .Some(mode) { let _ = (try std.sys.Tty.restore(input, mode)).ok() }
+        let end: client.Ended = oci.read_json<client.Ended>((client.send(home.docker_socket(), "GET", "$exec/json", "", client.PATIENCE) ?? (0, std.bytes.Bytes.new())).1) ?? client.Ended { exit_code: .None }
+        // It may still wait for a key, so nobody waits for it: the whole program ends here.
+        std.os.exit((end.exit_code ?? 1).to_u8())
+        keys.join_ok()
+    }
+    let _ = std.os.into_raw(move input)
+    0
+}
+
+/// Sends what people type, and then that there's no more of it.
+priv fn pass_on(fd: i32) needs { std.os.Libc } {
+    let part: [u8; 65536] = [0; 65536]
+    loop {
+        let got = try std.os.Libc.read(0, mut part)
+        if got is .Err(e) && e.code == std.os.EINTR { continue }
+        let size = got.ok() ?? 0
+        if size <= 0 || !write_all(fd, part[0..size.cast_unsigned()]) { break }
+    }
+    let no_more: i32 = 1
+    let _ = (try std.os.Libc.shutdown(fd, no_more)).ok()
+}
+
+/// How often to look whether the window has another size, in milliseconds.
+const LOOK_AT_WINDOW: i32 = 300
+
+priv fn show_terminal(h: client.Home, mut s: Stream, exec: str, first: (u16, u16)) needs { std.sys.Host, std.os.Libc } {
+    let size = first
+    loop {
+        // What came with the answer is there already.
+        let waiting = !s.held.is_empty()
+        let ready = std.os.poll_batch(s.fd, std.os.POLLIN)
+        if !waiting && (std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), LOOK_AT_WINDOW) ?? 0) == 0 {
+            let now = window_size() ?? size
+            if now != size { let _ = client.send(h.docker_socket(), "POST", "$exec/resize?h=${now.0}&w=${now.1}", "", client.PATIENCE) }
+            size = now
+            continue
+        }
+        let part = s.next() ?? break
+        if !write_all(1, part.view_of()) { break }
+    }
+}
+
+/// Rows and columns of the terminal, if there is one.
+priv fn window_size() -> Option<(u16, u16)> needs { std.sys.Tty } {
+    let input = std.os.from_raw(0)
+    let got = try std.sys.Tty.winsize(input)
+    let _ = std.os.into_raw(move input)
+    match got {
+        .Ok(size) => .Some((size.rows, size.cols))
+        .Err(_) => .None
+    }
+}
+
+/// Without a terminal, output and errors come one after the other, and what's before each piece says which it is and how
+/// long.
+priv fn show_output(mut s: Stream) needs { std.os.Libc } {
+    let all = std.bytes.Bytes.new()
+    while s.next() is .Some(part) {
+        all.push_bytes(part.view_of())
+        while all.len() >= 8 {
+            let size = std.bytes.load_u32_be(all.view_of(), 4).to_u64()
+            if all.len() < 8 + size { break }
+            if !write_all(if all.byte(0) == 2 { 2 } else { 1 }, all.view_range(8, 8 + size)) { return }
+            all.consume(8 + size)
+        }
+    }
+}

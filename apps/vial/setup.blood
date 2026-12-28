@@ -1,0 +1,85 @@
+namespace vial
+
+// Distributions publish images for containers, without what a computer needs: an `init`, services, `sudo` and people.
+// This script adds that. It's the first program of each machine, and once all is there it makes way for the `init`.
+
+/// Lines that start with this are for the person who makes the machine.
+const TOLD: str = "vial: "
+
+/// Its arguments are the name of the person, and the time zone, if we know it. It starts from the beginning when
+/// it was cut off, so each step has to work twice.
+const SETUP: str = r#"
+trap 'exit 143' TERM
+[ ! -e /var/lib/vial/ready ] || exec /sbin/init
+person=$1 zone=$2
+say() { echo "vial: $*"; }
+give_up() { say "failed: $*"; exit 1; }
+has() { command -v "$1" >/dev/null 2>&1; }
+. /etc/os-release || give_up "this image has no /etc/os-release, so it isn't a Linux distribution"
+say "Installing what a machine needs in ${PRETTY_NAME:-$ID}"
+common="sudo ca-certificates curl less nano bash-completion"
+if has apt-get; then
+    export DEBIAN_FRONTEND=noninteractive
+    # These make sense for images. Here they'd keep services from starting, and leave out manuals and translations.
+    rm -f /usr/sbin/policy-rc.d /etc/apt/apt.conf.d/docker-* /etc/dpkg/dpkg.cfg.d/docker-* /etc/dpkg/dpkg.cfg.d/excludes
+    apt-get update || give_up "apt-get can't get the list of packages"
+    dpkg --configure -a
+    apt-get install -y --no-install-recommends systemd systemd-sysv dbus dbus-user-session libpam-systemd openssh-server \
+        iproute2 iputils-ping procps netbase tzdata locales man-db $common || give_up "apt-get can't install the packages"
+    apt-get clean
+elif has dnf; then
+    sed -i '/^tsflags=nodocs/d' /etc/dnf/dnf.conf 2>/dev/null
+    dnf -y install --setopt=install_weak_deps=False systemd systemd-pam dbus openssh-server openssh-clients iproute iputils procps-ng \
+        util-linux passwd hostname findutils tar gzip tzdata $common || give_up "dnf can't install the packages"
+    dnf clean packages
+elif has zypper; then
+    sed -i 's/^rpm.install.excludedocs = yes/rpm.install.excludedocs = no/' /etc/zypp/zypp.conf 2>/dev/null
+    zypper -n install --no-recommends systemd dbus-1 openssh-server openssh-clients iproute2 iputils procps util-linux shadow hostname timezone \
+        pam-config findutils tar gzip $common || give_up "zypper can't install the packages"
+    [ -e /sbin/init ] || zypper -n install --no-recommends systemd-sysvinit
+elif has apk; then
+    apk add --no-cache openrc busybox-openrc openssh shadow bash iproute2 util-linux-misc tzdata $common || give_up "apk can't install the packages"
+else
+    give_up "Vial can't make a machine of $ID yet; try debian, ubuntu, fedora, alpine or opensuse/tumbleweed"
+fi
+[ -e /sbin/init ] || give_up "there's no /sbin/init after installing the packages"
+
+say "Adding you as $person"
+if ! id "$person" >/dev/null 2>&1; then
+    # Ubuntu's images come with a person who has the number that the first one should have.
+    if [ "$(id -un 1000 2>/dev/null)" = ubuntu ]; then userdel -r ubuntu 2>/dev/null; fi
+    shell=/bin/bash; [ -x $shell ] || shell=/bin/sh
+    useradd -m -U -s $shell "$person" || useradd --badname -m -U -s $shell "$person" || give_up "useradd doesn't take the name $person"
+fi
+# There's no password. `!` instead would mean that nobody gets in at all, not even with a key.
+usermod -p '*' "$person"
+for group in sudo wheel adm systemd-journal; do
+    ! grep -q "^$group:" /etc/group || usermod -aG $group "$person"
+done
+mkdir -p /etc/sudoers.d
+echo "$person ALL=(ALL:ALL) NOPASSWD: ALL" >/etc/sudoers.d/vial && chmod 440 /etc/sudoers.d/vial
+
+if [ -n "$zone" ] && [ -e "/usr/share/zoneinfo/$zone" ]; then
+    ln -sf "../usr/share/zoneinfo/$zone" /etc/localtime
+    ! [ -e /etc/timezone ] || echo "$zone" >/etc/timezone
+fi
+
+if [ -d /etc/systemd/system ]; then
+    # Nobody sits in front of this computer.
+    for unit in console-getty.service getty@.service serial-getty@.service systemd-networkd-wait-online.service; do
+        ln -sf /dev/null /etc/systemd/system/$unit
+    done
+    # Your own services run whether you have a shell open or not.
+    mkdir -p /var/lib/systemd/linger && : >"/var/lib/systemd/linger/$person"
+    [ -s /etc/machine-id ] || systemd-machine-id-setup
+fi
+if [ -e /etc/inittab ] && has openrc; then
+    sed -i '/^tty[0-9]/d; /getty/d' /etc/inittab
+    mkdir -p /run/openrc && touch /run/openrc/softlevel
+    rc-update add sshd default
+fi
+has ssh-keygen && ssh-keygen -A
+mkdir -p /var/lib/vial && : >/var/lib/vial/ready && sync
+say "ready"
+exec /sbin/init
+"#

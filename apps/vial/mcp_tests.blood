@@ -1,0 +1,137 @@
+namespace vial
+
+test "lines about errors" {
+    for line in [
+        "2026-12-28 10:00:00.123 UTC [57] FATAL:  password authentication failed for user \"x\"", "ERROR: relation \"a\" does not exist"
+        "{\"level\":50,\"time\":1,\"msg\":\"no luck\"}", "{\"level\":\"error\",\"msg\":\"x\"}", "level=error msg=\"x\"", "TypeError: undefined is not a function", "Error: connect ECONNREFUSED 127.0.0.1:5432"
+        "panic: runtime error: index out of range", "npm ERR! code 1", "Traceback (most recent call last):", "[emerg] host not found in upstream", "Connection refused", "sh: can't open 'x': Permission denied", "E0101 failed to start", "1 error"
+        "[2026-12-28T10:00:00Z ERROR app] x", "time=2026-12-28T10:00:00Z level=FATAL msg=x"
+    ] {
+        assert is_error(line)
+    }
+    for line in [
+        "2026-12-28 10:00:00.123 UTC [1] LOG:  database system is ready to accept connections", "{\"level\":30,\"msg\":\"error handler installed\"}", "level=info msg=\"retry after error\"", "INFO: 3 requests failed over", "0 errors, 2 warnings"
+        "{\"error\":null,\"ok\":true}", "found no error", "errors=0", "GET /errata 200", "[INFO] failed login blocked", "listening on 3000", "", "2026/12/28 10:00:00 [notice] 1#1: start worker process 30", "WARN deprecated: invalid option"
+    ] {
+        assert !is_error(line)
+    }
+    assert goes_on("    at Object.<anonymous> (/app/x.js:1:1)") && goes_on("\tmain.go:5") && !goes_on("next")
+}
+
+test "lines as a terminal shows them" {
+    assert plain("\u{1b}[31mred\u{1b}[0m and \u{1b}]0;title\u{7}more") == "red and more"
+    assert plain("10%\r50%\r100% done\r") == "100% done" && plain("a\tb") == "a\tb" && plain("\u{1b}") == "" && plain("\u{1b}[") == "" && plain("grün") == "grün"
+    assert cut("grün", 3) == "gr… (3 more bytes)" && cut("grün", 5) == "grün" && cut("", 0) == ""
+}
+
+test "the beginning and the end" {
+    let e = Excerpt.new()
+    e.add(b"hello ")
+    e.add(b"there")
+    assert e.text() == "hello there"
+    let e = Excerpt.new()
+    let line: [u8; 1000] = ['x'; 1000]
+    for _ in 0..100 { e.add(line) }
+    e.add(b"the end")
+    let text = e.text()
+    assert text.ends_with("xthe end") && text.contains("[... 80007 bytes left out ...]") && text.len() < 20100
+    // Just as much as there's room for.
+    let e = Excerpt.new()
+    for _ in 0..20 { e.add(line) }
+    assert e.text().len() == 20000
+}
+
+test "exit codes and times" {
+    assert exit_words(127, false) == "exit code 127: its command doesn't exist in the image"
+    assert exit_words(137, true) == "exit code 137: Linux ended it, because it needed more memory than there was"
+    assert long_words(1) == "1 second" && long_words(119) == "119 seconds" && long_words(300) == "5 minutes" && long_words(200000) == "2 days"
+}
+
+test "places in a log" {
+    assert read_place("") is .Some(p) && p.0.is_empty() && p.1 == 0
+    assert read_place(START) is .Some(p) && p.0.is_empty()
+    assert read_place("2026-12-28T10:00:00.123456789Z+3") is .Some(p) && p.0 == "2026-12-28T10:00:00.123456789Z" && p.1 == 3
+    for text in ["2026-12-28T10:00:00Z", "yesterday+1", "2026-12-28T10:00:00Z+", "2026-12-28T10:00:00Z+x", "+1", "2026-12-28T10:00:00Z&tail=1+1"] { assert read_place(text) is .None }
+}
+
+test "times for the engine" {
+    assert since("2026-12-28T10:00:00.000456789Z") == "since=1798452000.000456789" && since("2026-12-28T10:00:00Z") == "since=1798452000.000000000" && since("never") == ""
+}
+
+test "records of a log" {
+    let held = std.bytes.Bytes.new()
+    held.push_bytes(b"\x01\0\0\0\0\0\0\x03hi\n\x02\0\0\0\0\0\0\x04you")
+    assert next_record(mut held, false) == .Some("hi")
+    // The second one isn't all there yet.
+    assert next_record(mut held, false) is .None
+    held.push_bytes(b"\n")
+    assert next_record(mut held, false) == .Some("you")
+    assert next_record(mut held, false) is .None && held.is_empty()
+    held.push_bytes(b"one\ntw")
+    assert next_record(mut held, true) == .Some("one")
+    assert next_record(mut held, true) is .None
+}
+
+test "stack traces come with their error" {
+    let f = Filter { errors: true, contains: "", inside: false }
+    let taken = [line.clone() for line in ["starting", "Error: no luck", "    at a.js:1", "    at b.js:2", "going on", "    indented"] if f.takes(line)]
+    assert taken == ["Error: no luck", "    at a.js:1", "    at b.js:2"]
+}
+
+test "mounts and ports" {
+    assert read_mount("src:/app") == .Some(("src", "/app", false)) && read_mount("a:b:/app:ro") == .Some(("a:b", "/app", true))
+    assert read_mount("src") is .None && read_mount(":/app") is .None && read_mount("src:app") is .None
+    assert read_published("8080:80") == .Some(("8080", "80/tcp")) && read_published("80") == .Some(("", "80/tcp")) && read_published("53:53/udp") == .Some(("53", "53/udp"))
+    for text in ["", "0", "x", "1:2:3", "70000", "80/sctp", "0.0.0.0:80:80", ":80", "80:", "80-90"] { assert read_published(text) is .None }
+}
+
+priv fn an_agent(folder: str, allowed: Vec<str>, everything: bool) -> Agent {
+    Agent { home: client.Home { path: "/h" }, person: Person { name: "p", folder: "/Users/p" }, folder: folder.clone(), everything, allowed: allowed.clone() }
+}
+
+priv fn a_target(name: str, project: str, agent: str, folder: str) -> Target {
+    Target {
+        id: "0123456789ab", name: name.clone(), machine: false, project: project.clone(), service: "", image: "x", state: "running", health: "", exit_code: 0, since: 0, memory: 0, ports: [], terminal: false
+        agent: agent.clone(), folder: folder.clone()
+    }
+}
+
+test "what an agent may change" {
+    let a = an_agent("/work/shop", [], false)
+    assert a.may_change(a_target("mine", "", "claude-code", "/work/shop"))
+    // Compose in the same folder is the user's.
+    assert !a.may_change(a_target("db", "shop", "", "/work/shop"))
+    assert !a.may_change(a_target("other", "", "claude-code", "/work/shop/deeper")) && !a.may_change(a_target("other", "", "codex", "/work"))
+    assert !a.may_change(a_target("plain", "", "", ""))
+    let b = an_agent("/work/shop", ["shop", "plain"], false)
+    assert b.may_change(a_target("db", "shop", "", "/x")) && b.may_change(a_target("plain", "", "", "")) && !b.may_change(a_target("else", "", "", ""))
+    assert an_agent("/work/shop", [], true).may_change(a_target("plain", "", "", ""))
+}
+
+test "who uses something" {
+    let u = UseView { id: "x", ports: [], visitors: [Visitor { name: "", port: 5432, count: 2 }, Visitor { name: "web", port: 5432, count: 1 }, Visitor { name: "mine", port: 5432, count: 9 }], programs: 1, attached: 0, worked: 0 }
+    assert u.words(["mine"]) == ["this Mac has 2 connections to port 5432", "web has 1 connection to port 5432", "someone runs a program in it"]
+}
+
+@derive(std.Json)
+struct ToolShape { name: str, description: str, @std.Json(rename: "inputSchema") schema: SchemaShape, annotations: HintShape }
+
+@derive(std.Json)
+struct SchemaShape { properties: Map<str, KindShape>, required: Vec<str> }
+
+@derive(std.Json)
+struct KindShape { @std.Json(rename: "type") kind: str }
+
+@derive(std.Json)
+struct HintShape { @std.Json(rename: "readOnlyHint") reads: bool }
+
+test "the tools are described well" {
+    let all = std.json.decode<Vec<ToolShape>>(tools())?
+    assert [t.name.clone() for t in all] == ["overview", "logs", "wait", "run", "exec", "start", "stop", "remove", "create_machine"]
+    for t in all {
+        for r in t.schema.required { assert t.schema.properties.contains(r) }
+        assert t.annotations.reads == (t.name is "overview" | "logs" | "wait")
+    }
+    // An agent has these in its head all the time.
+    assert tools().len() + instructions(an_agent("/work/shop", [], false)).len() < 9000
+}
