@@ -1,0 +1,86 @@
+namespace engine
+
+// `docker import` makes an image with one layer out of any archive of files.
+
+/// What an `import` process has to do.
+@derive(std.Json)
+struct ImportJob {
+    /// How long the request's body is. `.None` when it comes in pieces.
+    size: Option<u64>
+    /// Where to download the archive, or empty if it's the request's body.
+    url: str
+    name: str
+    setup: oci.Defaults
+    message: str
+    platform: Option<oci.Platform>
+}
+
+fn Engine.import_image(mut e: Engine, n: u64, r: http1.Request, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let source = t.value("fromSrc")
+    let url = if source == "-" { "" } else if source.contains("://") { source.clone() } else { "http://$source" }
+    let message = t.value("message")
+    if message.is_empty() { message = "Imported from ${if url.is_empty() { source } else { url }}" }
+    let setup: oci.Defaults = std.Default.default()
+    apply_instructions(mut setup, t.values("changes"))?
+    let job = ImportJob { size: size_of_body(r)?, url, name: read_new_name(t.value("repo"), t.value("tag"))?, setup, message, platform: read_platform(t.value("platform"))? }
+    e.lend_with_body(n, [SELF, "import"], std.json.encode(job), .Images)?
+}
+
+fn import_image() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let (job, raw) = read_errand<ImportJob>()?
+    let input = Incoming.new(job.size, raw)
+    let out: Vec<Outgoing> = []
+    let got = try import_from(job, mut input, mut out)
+    if std.sys.Fs.exists(new_layer()) ?? false { discard(new_layer()) }
+    match got {
+        .Ok(id) => {
+            if out.is_empty() { out.push(start_lines()?) }
+            out[0].say("{\"status\":\"$id\"}")?
+        }
+        .Err(p) => {
+            if p.status == CUT { fail p }
+            input.skip()?
+            if out.is_empty() { fail p }
+            out[0].say(failure_line(p.why))?
+        }
+    }
+    out[0].end() ?? fail problem(CUT, "")
+}
+
+/// Returns the image's checksum. `out` is empty until there's something to tell.
+priv fn import_from(job: ImportJob, mut input: Incoming, mut out: Vec<Outgoing>) -> str needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let a = Arrival.new(new_layer())?
+    let part = std.bytes.Bytes.new()
+    if job.url.is_empty() {
+        while input.next(mut part)? {
+            a.take(part.view_of())?
+            part.clear()
+        }
+    } else {
+        let web = Web.new()
+        let reply = web.ask("GET", job.url, [], [])?
+        if reply.status != 200 { fail problem(500, "${job.url} answered with ${reply.status}") }
+        out.push(start_lines()?)
+        out[0].say("{\"status\":${std.json.encode("Downloading from ${job.url}")}}")?
+        let total = std.num.parse_u64(reply.fields.get("content-length") ?? "") ?? 0
+        let done: u64 = 0
+        let shown: u64 = 0
+        while web.read_body(mut reply, mut part)? {
+            a.take(part.view_of())?
+            done += part.len()
+            part.clear()
+            let now = std.sys.Clock.now()
+            if now - shown < SHOW_EVERY && done != total { continue }
+            shown = now
+            out[0].say("{\"status\":\"Importing\",\"progressDetail\":{\"current\":$done${if total > 0 { ",\"total\":$total" } else { "" }}}}")?
+        }
+        web.close()
+    }
+    let done = a.finish()?
+    if !a.tar.may_end() { fail problem(500, "unexpected EOF") }
+    done.keep()?
+    let image = make_image(NewImage { base: .None, layer: done.diff_id.clone(), setup: job.setup.clone(), command: "", author: "", comment: job.message.clone(), platform: job.platform.clone() })?
+    if !job.name.is_empty() { image.names.push(job.name.clone()) }
+    ask_engine("/vial/image/import", std.json.encode(image))?
+    image.id.clone()
+}

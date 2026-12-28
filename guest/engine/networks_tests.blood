@@ -1,0 +1,64 @@
+namespace engine
+
+@derive(Copy)
+struct Missing {}
+
+fn ip(text: str) -> u32 { read_ip(text) ?? 0 }
+
+test "blocks of addresses" {
+    let (whole, block) = read_block("10.1.2.3/16") ?? fail Missing {}
+    assert linux.show_ip(whole) == "10.1.2.3" && block.text() == "10.1.0.0/16" && linux.show_ip(block.last()) == "10.1.255.255"
+    assert block.has(whole) && !block.has(ip("10.2.0.0"))
+    let (_, inner) = read_block("10.1.128.0/20") ?? fail Missing {}
+    let (_, other) = read_block("10.2.0.0/16") ?? fail Missing {}
+    let (_, all) = read_block("1.2.3.4/0") ?? fail Missing {}
+    assert block.overlaps(inner) && inner.overlaps(block) && !block.overlaps(other) && all.overlaps(other) && all.text() == "0.0.0.0/0"
+    for bad in ["10.1.2.3", "10.1.2.3/33", "10.1.2/16", "10.1.2.3/", "/16", "10.1.2.3/1/2", "::1/64"] { assert read_block(bad) is .None }
+}
+
+test "hardware addresses" {
+    assert show_hardware(hardware_of(ip("172.17.0.2"))) == "02:42:ac:11:00:02"
+    assert show_hardware(read_hardware("0a-0B:0c:00:01:ff") ?? []) == "0a:0b:0c:00:01:ff"
+    for bad in ["", "0a:0b:0c:00:01", "01:00:00:00:00:00", "0a:0b:0c:00:01:zz", "0a:0b:0c:00:01:0"] { assert read_hardware(bad) is .None }
+}
+
+test "the network a container asks for" {
+    assert terms("{}")?.mode() is .Joined && terms("{}")?.main_network() == "bridge"
+    assert terms(r#"{"NetworkMode":"default"}"#)?.main_network() == "bridge"
+    assert terms(r#"{"NetworkMode":"none"}"#)?.mode() is .Alone && terms(r#"{"NetworkMode":"host"}"#)?.mode() is .Host
+    assert terms(r#"{"NetworkMode":"container:web"}"#)?.mode() is .With("web")
+    assert terms(r#"{"NetworkMode":"shop"}"#)?.mode() is .Joined && terms(r#"{"NetworkMode":"shop"}"#)?.main_network() == "shop"
+}
+
+test "ports of a container" {
+    assert read_port("80") == .Some((80, "tcp")) && read_port("53/UDP") == .Some((53, "udp"))
+    for bad in ["", "0/tcp", "65536", "x/tcp", "-1"] { assert read_port(bad) is .None }
+}
+
+fn wants(bindings: str) -> Vec<Wanted> fails { Problem, std.json.Bad } {
+    let setup = oci.read_json<Setup>(r#"{"ExposedPorts":{"80/tcp":{},"90/udp":{}}}"#)?
+    wanted_ports(terms(bindings)?, setup)?
+}
+
+test "ports to publish" {
+    let one = wants(r#"{"PortBindings":{"443/tcp":[{"HostIp":"127.0.0.1","HostPort":"8443"}],"80/tcp":[{"HostPort":""},{"HostPort":"8000-8010"}]}}"#)?
+    assert one == [
+        Wanted { inside: 80, kind: "tcp", address: "", first: 0, last: 0 }
+        Wanted { inside: 80, kind: "tcp", address: "", first: 8000, last: 8010 }
+        Wanted { inside: 443, kind: "tcp", address: "127.0.0.1", first: 8443, last: 8443 }
+    ]
+    // Only what the image offers, and only when asked for all of it.
+    assert wants("{}")?.is_empty()
+    let all = wants(r#"{"PublishAllPorts":true,"PortBindings":{"80/tcp":[{"HostPort":"81"}]}}"#)?
+    assert all.len() == 2 && all[0].first == 81 && all[1] == Wanted { inside: 90, kind: "udp", address: "", first: 0, last: 0 }
+}
+
+test "ports that make no sense" {
+    for bad in [
+        r#"{"80/tcp":[{"HostPort":"99999"}]}"#, r#"{"80/tcp":[{"HostPort":"9-8"}]}"#, r#"{"80/tcp":[{"HostPort":"1-2-3"}]}"#
+        r#"{"80/tcp":[{"HostPort":"-"}]}"#, r#"{"0/tcp":[{}]}"#, r#"{"80/tcp":[{"HostIp":"localhost"}]}"#, r#"{"80/sctp":[{}]}"#
+    ] {
+        let got: Option<Vec<Wanted>> = try wants("{\"PortBindings\":$bad}")
+        assert got is .None
+    }
+}

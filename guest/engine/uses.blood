@@ -1,0 +1,114 @@
+namespace engine
+
+// Who uses a container right now, for `vial mcp`: an agent hears about it before it stops something that somebody else
+// needs. It only looks, so it doesn't wake a project.
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Uses {
+    /// When this was, in nanoseconds of a clock that never jumps.
+    time: u64
+    containers: Vec<UseView>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct UseView {
+    id: str
+    name: str
+    /// It's a Linux machine.
+    machine: bool
+    ports: Vec<OpenPort>
+    visitors: Vec<Visitor>
+    /// How many programs somebody runs in it, such as with `docker exec`.
+    programs: u64
+    /// How many are attached to it, such as `docker run` without `-d`.
+    attached: u64
+    /// How long its programs have used a processor so far, in nanoseconds.
+    worked: u64
+}
+
+/// A port where a program in the container waits for others.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct OpenPort {
+    port: u16
+    /// `tcp` or `udp`.
+    kind: str
+    /// Only the container itself can reach it.
+    local: bool
+}
+
+/// Those who are connected to one of its ports from the same place.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Visitor {
+    /// The name of a container or machine. It's empty for the Mac, and for those who come through it.
+    name: str
+    port: u16
+    count: u64
+}
+
+fn Engine.uses(e: Engine) -> Uses needs { std.sys.Fs, std.sys.Clock, linux.Sys } {
+    let out = Uses { time: std.sys.Clock.now(), containers: [] }
+    for c in 0..e.containers.len() {
+        if !e.containers[c].is_visible() && !(e.containers[c].saved.machine && !e.containers[c].gone) || e.containers[c].state != .Running { continue }
+        let view = UseView {
+            id: e.containers[c].saved.id.clone(), name: e.containers[c].saved.name.clone(), machine: e.containers[c].saved.machine
+            ports: [], visitors: [], programs: 0, attached: 0, worked: count(read_counts("${e.containers[c].group()}/cpu.stat"), "usage_usec") * 1000
+        }
+        for i in e.clients {
+            if i.fd < 0 || i.doing != .Attached || i.container != c { continue }
+            if i.exec >= 0 { view.programs += 1 } else { view.attached += 1 }
+        }
+        // One that shares the VM's network has nothing of its own to look at.
+        if e.containers[c].net >= 0 && !(e.containers[c].terms.mode() is .Host) {
+            let got = try sockets_in(e.containers[c].net)
+            if got is .Ok((ports, connections)) {
+                for l in ports { view.ports.push(OpenPort { port: l.port, kind: if l.protocol == linux.TCP { "tcp" } else { "udp" }, local: l.local }) }
+                e.add_visitors(mut view, ports, connections)
+            }
+        }
+        out.containers.push(view)
+    }
+    out
+}
+
+/// Connections that others made. A program's own ones to somewhere else don't lead to a port where it waits.
+priv fn Engine.add_visitors(e: Engine, mut view: UseView, ports: Vec<linux.Listener>, connections: Vec<linux.Connection>) {
+    for c in connections {
+        let waits = false
+        for l in ports { waits = waits || l.protocol == linux.TCP && l.port == c.port }
+        if !waits { continue }
+        let name = e.name_at(c.with)
+        let known = false
+        for n in 0..view.visitors.len() {
+            if view.visitors[n].name != name || view.visitors[n].port != c.port { continue }
+            view.visitors[n].count += 1
+            known = true
+        }
+        if !known { view.visitors.push(Visitor { name, port: c.port, count: 1 }) }
+    }
+}
+
+/// Which container or machine has an address.
+priv fn Engine.name_at(e: Engine, ip: u32) -> str {
+    if ip == 0 { return "" }
+    for c in e.containers {
+        if c.gone || c.state != .Running { continue }
+        for p in c.saved.endpoints { if p.ip == ip { return c.saved.name.clone() } }
+    }
+    ""
+}
+
+/// Who waits for others in a network, and who's connected there.
+priv fn sockets_in(net: i32) -> (Vec<linux.Listener>, Vec<linux.Connection>) needs { linux.Sys } fails { std.os.Errno } {
+    let here = linux.enter_network(net)?
+    let opened = try linux.open_netlink(linux.SOCKETS)
+    come_back(here)
+    let fd = opened?
+    let ports = try linux.listeners(fd)
+    let connections = try linux.connections(fd)
+    let _ = linux.Sys.close(fd)
+    (ports?, connections?)
+}

@@ -1,0 +1,140 @@
+namespace engine
+
+/// Something slow that a client waits for, in a process of ours. It reads what to do from its input,
+/// and what it writes is the result. That has to be short, since nobody reads it before it's done.
+struct Job {
+    /// 0 when this entry is free.
+    pid: i32
+    from: i32
+    /// Who waits for it, or `NOBODY`.
+    client: u64
+    what: JobKind
+}
+
+enum JobKind {
+    /// Copies what an image has to the volumes of a new container.
+    Fill { container: u64 }
+    /// Finds out how much is in some folders.
+    Measure { what: Sizing }
+    /// Copies files into a container, or out of it. `file` is what the runtime reads, if it has to help.
+    Visit { container: u64, id: str, file: str, put: bool }
+    /// Gives a container that runs other limits.
+    Update { container: u64, id: str, terms: str }
+    /// Makes an image out of a container, which waits meanwhile if it `pauses`.
+    Commit { container: u64, id: str, name: str, comment: str, pauses: bool }
+    /// Answers the client on its own.
+    Answer
+    /// The same, with what images are made of: it makes some, or needs those that are there.
+    Images
+    /// Builds something, or connects a client to BuildKit. `files` is what the client sent, if anything.
+    Build { files: str }
+    /// Asks BuildKit about what it keeps.
+    BuildCache
+}
+
+const NOBODY: u64 = 0xffffffff
+
+/// Starts a job for client `n`. `lent` are files that the process gets from 3 on.
+fn Engine.start_job(mut e: Engine, n: u64, command: Vec<str>, input: [u8], lent: [i32], move what: JobKind) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let got = try {
+        let (theirs, ours) = linux.pipe()?
+        let (from, output) = linux.pipe() ?? {
+            for fd in [theirs, ours] { let _ = linux.Sys.close(fd) }
+            fail std.os.Errno { code: linux.EINVAL }
+        }
+        let files: Vec<i32> = [theirs, output, 2]
+        for fd in lent { files.push(fd) }
+        let started = try linux.start_program(command, [], files)
+        for fd in [theirs, output] { let _ = linux.Sys.close(fd) }
+        if started is .Ok(_) { let _ = (try linux.write_all(ours, input)).ok() }
+        let _ = linux.Sys.close(ours)
+        if started is .Err(_) { let _ = linux.Sys.close(from) }
+        (started?, from)
+    }
+    let (pid, from) = match got {
+        .Ok(both) => both
+        .Err(_) => fail problem(500, "could not start a program for this")
+    }
+    let job = Job { pid, from, client: n, what }
+    e.clients[n].doing = .Job
+    for at in 0..e.jobs.len() {
+        if e.jobs[at].pid == 0 {
+            e.jobs[at] = job
+            return
+        }
+    }
+    e.jobs.push(job)
+}
+
+/// Whether some job is still looking at the trash.
+fn Engine.is_measuring(e: Engine) -> bool {
+    for j in e.jobs {
+        if j.pid != 0 && j.what is .Measure { .. } { return true }
+    }
+    false
+}
+
+/// Whether some job is making images, or reads them.
+fn Engine.is_busy_with_images(e: Engine) -> bool {
+    for j in e.jobs {
+        if j.pid != 0 && (j.what is .Build { .. } || j.what is .Images || j.what is .Commit { .. }) { return true }
+    }
+    false
+}
+
+/// A process ended. Returns whether it was one of the jobs.
+fn Engine.job_ended(mut e: Engine, pid: i32, status: i32) -> bool needs { std.sys.Host, linux.Sys } {
+    for at in 0..e.jobs.len() {
+        if e.jobs[at].pid != pid { continue }
+        let job = std.mem.replace(mut e.jobs[at], Job { pid: 0, from: -1, client: NOBODY, what: .Images })
+        let said = (linux.read_all(job.from) ?? std.bytes.Bytes.new()).into_str_lossy().trim()
+        let _ = linux.Sys.close(job.from)
+        // Someone who builds got part of an answer already, so all that's left is to hang up.
+        if status != 0 && said.is_empty() { said = if job.what is .Build { .. } { "failed $CUT " } else { "a program ended with status ${linux.exit_status(status)}" } }
+        match job.what {
+            .Fill { container } => e.volumes_filled(container, job.client, if status == 0 { "" } else { said })
+            .Measure { what } => {
+                let sizes: Vec<u64> = std.json.decode<Vec<u64>>(said) ?? []
+                e.measured(job.client, what, sizes, if status == 0 { "" } else { said })
+            }
+            .Visit { container, id, file, put } => {
+                e.client_back(job.client, if status == 0 { "" } else { said }, !put)
+                e.visit_over(container, id, file)
+            }
+            .Update { container, id, terms } => {
+                if status == 0 && !e.containers[container].gone && e.containers[container].saved.id == id { e.container_updated(container, terms) }
+                if job.client == NOBODY { return true }
+                if status == 0 { e.respond(job.client, 200, UPDATED) } else { e.refuse(job.client, problem(500, "Cannot update container $id: $said")) }
+            }
+            .Commit { .. } => e.committed(job.client, job.what, said, status != 0)
+            .Answer => e.client_back(job.client, said, true)
+            .Images => {
+                e.client_back(job.client, said, true)
+                // It may have left something behind that belongs to nothing.
+                e.unused = true
+            }
+            .Build { files } => {
+                e.client_back(job.client, said, true)
+                // The process removes them itself, unless it was stopped.
+                if !files.is_empty() && (std.sys.Fs.exists(files_of(files)) ?? false) {
+                    discard(files_of(files))
+                    e.untidy = true
+                }
+                e.build_over()
+            }
+            .BuildCache => {
+                e.client_back(job.client, said, true)
+                e.builder_asked()
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Nobody waits for the client's job any more. It goes on, since stopping halfway would be worse.
+fn Engine.leave_job(mut e: Engine, n: u64) {
+    for at in 0..e.jobs.len() {
+        if e.jobs[at].client == n { e.jobs[at].client = NOBODY }
+    }
+}

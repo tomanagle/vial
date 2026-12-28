@@ -1,0 +1,368 @@
+namespace engine
+
+// Volumes: folders in the VM that stay when containers go. Each has a folder of its own with what we
+// know about it, next to the one with its files.
+
+const VOLUMES: str = "/data/volumes"
+
+struct Volume {
+    saved: SavedVolume
+    /// Its files are in memory, and they're there because a container that runs uses them.
+    mounted: bool
+}
+
+@derive(std.Json)
+struct SavedVolume {
+    name: str
+    created: i64
+    options: Option<Map<str, str>>
+    labels: Option<Map<str, str>>
+}
+
+/// The body of a request to make a volume. Mounts can have the same wishes.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct VolumeSetup {
+    @std.Json(default: true)
+    name: str
+    @std.Json(default: true)
+    driver: str
+    driver_opts: Option<Map<str, str>>
+    labels: Option<Map<str, str>>
+    @std.Json(raw: true, omit_empty: true)
+    cluster_volume_spec: str
+}
+
+/// Marks volumes that nobody chose a name for.
+const NAMELESS: str = "com.docker.volume.anonymous"
+
+/// Where a volume keeps its files.
+enum Backing {
+    /// In its own folder.
+    Disk
+    Memory { options: str }
+    /// In a folder of the Mac.
+    Mac { path: str }
+}
+
+fn volume_files(name: str) -> str { "$VOLUMES/$name/_data" }
+
+/// The same place, by the path that everyone knows from Docker. It works in the VM as well.
+fn docker_path(name: str) -> str { "$DOCKER_ROOT/volumes/$name/_data" }
+
+fn option_of(options: Option<Map<str, str>>, name: str) -> str {
+    match options {
+        .Some(all) => (all.get(name) ?? "").clone()
+        .None => ""
+    }
+}
+
+fn SavedVolume.backing(v: SavedVolume) -> Backing fails { Problem } { read_backing(v.name, v.options)? }
+
+/// Checks what someone wants a volume to be. Docker passes these options on to Linux's `mount`.
+fn read_backing(name: str, options: Option<Map<str, str>>) -> Backing fails { Problem } {
+    let all: Map<str, str> = match options {
+        .Some(all) => all.clone()
+        .None => Map.new()
+    }
+    if all.is_empty() { return .Disk }
+    for option in all.keys() {
+        match option {
+            "type" | "o" | "device" => {}
+            "size" => fail problem(400, "create $name: quota size requested but no quota support")
+            _ => fail problem(400, "create $name: invalid option: \"$option\"")
+        }
+    }
+    for (option, needs_too) in [("o", "device"), ("o", "type"), ("type", "device"), ("device", "type")] {
+        if all.contains(option) && !all.contains(needs_too) { fail problem(400, "create $name: missing required option: \"$needs_too\"") }
+    }
+    let how = option_of(options, "o")
+    let device = option_of(options, "device")
+    for o in how.split(",") {
+        if o == "bind" || o == "rbind" {
+            if !device.starts_with("/") { fail problem(400, "create $name: the folder \"$device\" must be an absolute path") }
+            return .Mac { path: std.path.normalize(device) }
+        }
+    }
+    let kind = option_of(options, "type")
+    if kind != "tmpfs" { fail problem(501, "Vial doesn't support volumes of type $kind yet") }
+    .Memory { options: how }
+}
+
+/// Reads the volumes that were made before.
+fn Engine.load_volumes(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    for entry in std.sys.Fs.list(VOLUMES) ?? [] {
+        let name = entry.name.clone()
+        let saved = oci.read_json<SavedVolume>(std.sys.Fs.read("$VOLUMES/$name/volume.json") ?? []) ?? {
+            std.sys.Stdio.eprintln("engine: could not read $VOLUMES/$name/volume.json")
+            // Its files may still matter to someone.
+            SavedVolume { name: name.clone(), created: 0, options: .None, labels: .None }
+        }
+        // An earlier engine may have left it mounted. No container runs yet.
+        if (saved.backing() ?? Backing.Disk) is .Memory { .. } { let _ = (try linux.unmount(volume_files(name))).ok() }
+        e.volumes.insert(name, Volume { saved, mounted: false })
+    }
+}
+
+/// Fails if a volume can't be made, or if there's one that's different.
+fn Engine.check_volume(e: Engine, wanted: VolumeSetup) fails { Problem } {
+    let name = wanted.name
+    if !(wanted.driver is "" | "local") { fail problem(404, "create $name: error looking up volume plugin ${wanted.driver}: plugin \"${wanted.driver}\" not found") }
+    if !(wanted.cluster_volume_spec is "" | "null") { fail problem(501, "Vial doesn't support volumes for swarms") }
+    if name.is_empty() || e.volumes.contains(name) {
+        let _ = read_backing(name, wanted.driver_opts)?
+        return
+    }
+    if name.len() == 1 { fail problem(400, "create $name: volume name is too short, names should be at least two alphanumeric characters") }
+    if !is_name(name) {
+        fail problem(400, "create $name: \"$name\" includes invalid characters for a local volume name, only \"[a-zA-Z0-9][a-zA-Z0-9_.-]\" are allowed. If you intended to pass a host directory, use absolute path")
+    }
+    if name.len() > 255 { fail problem(400, "create $name: the name is too long") }
+    let _ = read_backing(name, wanted.driver_opts)?
+}
+
+/// Makes a volume unless there's one with that name, and returns its name.
+fn Engine.make_volume(mut e: Engine, wanted: VolumeSetup) -> str needs { std.sys.Host, linux.Sys } fails { Problem } {
+    e.check_volume(wanted)?
+    let name = wanted.name.clone()
+    if e.volumes.contains(name) { return name }
+    let labels = wanted.labels.clone()
+    if name.is_empty() {
+        name = random_hex(32)
+        let all: Map<str, str> = match wanted.labels {
+            .Some(all) => all.clone()
+            .None => Map.new()
+        }
+        all.insert(NAMELESS.clone(), "")
+        labels = .Some(all)
+    }
+    let saved = SavedVolume { name: name.clone(), created: std.sys.Clock.wall().ns, options: wanted.driver_opts.clone(), labels }
+    let files = volume_files(name)
+    let got = try {
+        std.sys.Fs.make_dir_all(files) ?? fail std.os.Errno { code: linux.EINVAL }
+        // Programs of any user may look around in it.
+        let _ = linux.Sys.chmod(linux.HERE, linux.text(files)?.view_of(), 0o755, 0)?
+        save("$VOLUMES/$name/volume.json", std.json.encode(saved))?
+    }
+    if got is .Err(_) {
+        discard("$VOLUMES/$name")
+        e.untidy = true
+        fail problem(500, "create $name: could not make $files")
+    }
+    e.volumes.insert(name.clone(), Volume { saved, mounted: false })
+    e.event("volume", "create", name, [("driver", "local")])
+    name
+}
+
+/// The containers that have a volume, whether they run or not.
+fn Engine.users_of(e: Engine, volume: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..e.containers.len() {
+        if e.containers[n].gone { continue }
+        for m in e.containers[n].saved.mounts {
+            if m.kind == "volume" && m.name == volume {
+                out.push(n)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Removes a volume that no container has. Returns the folder in the trash that it's in now.
+fn Engine.remove_volume(mut e: Engine, name: str) -> str needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if !e.volumes.contains(name) { fail problem(404, "get $name: no such volume") }
+    let users: Vec<str> = []
+    for n in e.users_of(name) { users.push(e.containers[n].saved.id.clone()) }
+    if !users.is_empty() { fail problem(409, "remove $name: volume is in use - [${joined(users, ", ")}]") }
+    let trash = "$TRASH/${random_hex(16)}"
+    linux.rename("$VOLUMES/$name", trash) ?? fail problem(500, "remove $name: could not remove it from the disk")
+    let _ = e.volumes.remove(name)
+    e.event("volume", "destroy", name, [("driver", "local")])
+    e.untidy = true
+    trash
+}
+
+/// Puts the files of volumes that are in memory where containers can use them.
+fn Engine.mount_volumes(mut e: Engine, c: u64) needs { linux.Sys } fails { Problem } {
+    for m in e.containers[c].saved.mounts {
+        if m.kind != "volume" { continue }
+        let v = e.volumes.lookup(m.name) ?? continue
+        if v.mounted { continue }
+        if v.saved.backing()? is .Memory { options } {
+            let all: Vec<(str, Option<str>)> = [("source", .Some(option_of(v.saved.options, "device")))]
+            let flags: u64 = 0
+            for o in options.split(",") {
+                if mount_flag(o) is .Some(flag) {
+                    flags = flags | flag
+                    continue
+                }
+                let parts = try o.split_once("=")
+                all.push(match parts {
+                    .Ok(p) => (p.before.clone(), .Some(p.after.clone()))
+                    .Err(_) => (o.clone(), .None)
+                })
+            }
+            let got = try {
+                let made = linux.new_filesystem("tmpfs", all, flags)?
+                let at = linux.open(volume_files(m.name), linux.O_PATH | linux.O_DIRECTORY)?
+                linux.attach(made, at)?
+                for fd in [made, at] { let _ = linux.Sys.close(fd) }
+            }
+            if got is .Err(why) {
+                fail problem(500, "error while mounting volume '${docker_path(m.name)}': failed to mount local volume with \"$options\": ${std.sys.io_of(why.code, "").kind.message()}")
+            }
+            e.volumes.insert(m.name.clone(), Volume { saved: v.saved.clone(), mounted: true })
+        }
+    }
+}
+
+/// Options that every file system has. What we don't list is for memory only.
+priv fn mount_flag(option: str) -> Option<u64> {
+    match option {
+        "" | "defaults" | "rw" | "suid" | "dev" | "exec" | "atime" | "relatime" => .Some(0)
+        "ro" => .Some(linux.READ_ONLY)
+        "nosuid" => .Some(linux.NO_SUID)
+        "nodev" => .Some(linux.NO_DEVICES)
+        "noexec" => .Some(linux.NO_PROGRAMS)
+        "noatime" => .Some(linux.NO_ACCESS_TIME)
+        _ => .None
+    }
+}
+
+/// Empties volumes in memory that only the container `c` was using.
+fn Engine.unmount_volumes(mut e: Engine, c: u64) needs { linux.Sys } {
+    for m in e.containers[c].saved.mounts {
+        let v = e.volumes.lookup(m.name) ?? continue
+        if m.kind != "volume" || !v.mounted { continue }
+        let used = false
+        for n in e.users_of(m.name) { used = used || n != c && e.containers[n].state.is_live() }
+        if used { continue }
+        let _ = (try linux.unmount(volume_files(m.name))).ok()
+        e.volumes.insert(m.name.clone(), Volume { saved: v.saved.clone(), mounted: false })
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct VolumeFacts {
+    created_at: str
+    driver: str
+    labels: Option<Map<str, str>>
+    mountpoint: str
+    name: str
+    options: Option<Map<str, str>>
+    scope: str
+    @std.Json(omit_empty: true)
+    usage_data: Option<VolumeUse>
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "PascalCase")
+struct VolumeUse {
+    /// -1 if we can't say.
+    size: i64
+    ref_count: u64
+}
+
+fn SavedVolume.facts(v: SavedVolume) -> VolumeFacts {
+    VolumeFacts {
+        created_at: time_words(v.created), driver: "local", labels: v.labels.clone(), mountpoint: docker_path(v.name), name: v.name.clone()
+        options: v.options.clone(), scope: "local", usage_data: .None
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct VolumeList { volumes: Vec<VolumeFacts>, warnings: Option<Vec<str>> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Pruned { volumes_deleted: Vec<str>, space_reclaimed: u64 }
+
+fn Engine.answer_about_volumes(mut e: Engine, n: u64, r: http1.Request, t: http1.Target, path: Vec<str>, body: std.bytes.Bytes)
+    needs { std.sys.Host, linux.Sys }
+    fails { Problem }
+{
+    match "${r.method} ${path.len()}" {
+        "GET 0" => {
+            let out: Vec<VolumeFacts> = []
+            let filters = read_filters(t.value("filters"))?
+            for v in e.volumes.values() {
+                if e.fits_volume(v.saved, filters)? { out.push(v.saved.facts()) }
+            }
+            e.respond(n, 200, std.json.encode(VolumeList { volumes: out, warnings: .None }))
+        }
+        "POST 1" => match path[0] {
+            "create" => {
+                let wanted: VolumeSetup = if body.is_empty() { std.Default.default() } else { oci.read_json<VolumeSetup>(body.view_of()) ?? fail problem(400, "invalid volume config") }
+                let name = e.make_volume(wanted)?
+                e.respond(n, 201, std.json.encode((e.volumes.get(name) ?? return).saved.facts()))
+            }
+            "prune" => e.prune_volumes(n, t)?
+            _ => fail unknown(r.method, t)
+        }
+        "GET 1" => {
+            let v = e.volumes.get(path[0]) ?? fail problem(404, "get ${path[0]}: no such volume")
+            e.respond(n, 200, std.json.encode(v.saved.facts()))
+        }
+        "DELETE 1" => {
+            let got = try e.remove_volume(path[0])
+            if got is .Err(p) && !(p.status == 404 && t.is_on("force")) { fail p }
+            e.respond(n, 204, "")
+        }
+        _ => fail unknown(r.method, t)
+    }
+}
+
+/// One value of each filter has to fit, except that all labels do.
+fn Engine.fits_volume(e: Engine, v: SavedVolume, filters: Vec<(str, Vec<str>)>) -> bool fails { Problem } {
+    let labels: Map<str, str> = match v.labels {
+        .Some(all) => all.clone()
+        .None => Map.new()
+    }
+    for (name, values) in filters {
+        let fits = values.is_empty()
+        for value in values {
+            fits = match name {
+                "name" => fits_name(v.name, value)
+                "driver" => value == "local"
+                "label" => has_label(labels, value)
+                "label!" => !has_label(labels, value)
+                "dangling" => match value {
+                    "true" | "1" => e.users_of(v.name).is_empty()
+                    "false" | "0" => !e.users_of(v.name).is_empty()
+                    _ => fail problem(400, "invalid filter 'dangling=[$value]'")
+                }
+                _ => fail problem(400, "invalid filter '$name'")
+            }
+            if fits != name.starts_with("label") { break }
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Removes the volumes that no container has. Without `all`, those with a name of their own stay.
+priv fn Engine.prune_volumes(mut e: Engine, n: u64, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let filters: Vec<(str, Vec<str>)> = []
+    let all = false
+    for (name, values) in read_filters(t.value("filters"))? {
+        match name {
+            "all" => all = values.contains("true") || values.contains("1")
+            "label" | "label!" => filters.push((name.clone(), values.clone()))
+            _ => fail problem(400, "invalid filter '$name'")
+        }
+    }
+    let names: Vec<str> = []
+    for v in e.volumes.values() {
+        let nameless = match v.saved.labels {
+            .Some(labels) => labels.contains(NAMELESS)
+            .None => false
+        }
+        if (all || nameless) && e.users_of(v.saved.name).is_empty() && e.fits_volume(v.saved, filters)? { names.push(v.saved.name.clone()) }
+    }
+    let folders: Vec<str> = []
+    for name in names { folders.push("${e.remove_volume(name)?}/_data") }
+    e.measure(n, folders, .Volumes { names })?
+}

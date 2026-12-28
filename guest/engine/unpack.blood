@@ -1,0 +1,385 @@
+namespace engine
+
+/// Turns a layer into a folder that overlayfs can put on others. Nothing in a layer can be trusted:
+/// every path is looked up as if the folder were the root directory.
+struct Unpacker {
+    root: i32
+    /// The folder that the last entry went to, since the next one is most likely there too. -1 for none.
+    parent: i32
+    parent_path: std.bytes.Bytes
+    /// The file whose content is arriving, or -1.
+    file: i32
+    entry: Option<oci.Entry>
+    /// When folders were last changed, which adding files to them would undo.
+    folders: Vec<(std.bytes.Bytes, i64, u32)>
+    size: u64
+
+    /// Where in the folder everything goes. Empty means at the top.
+    below: std.bytes.Bytes
+    /// It's a layer, so some names in it hide what's in the layers below.
+    layered: bool
+    /// A folder can't take the place of something else, or the other way round.
+    strict: bool
+    /// Who gets everything, if it isn't who the archive says.
+    owner: Option<Owner>
+    /// Keeps what it takes to make the archive again, if it's a layer.
+    skeleton: Skeleton
+}
+
+/// Unpacks into the folder at `path`.
+fn Unpacker.new(path: str) -> Unpacker needs { linux.Sys } fails { Problem } {
+    let _ = linux.Sys.umask(0)
+    Unpacker {
+        root: linux.open(path, linux.O_PATH | linux.O_DIRECTORY) ?? fail problem(500, "could not open $path")
+        parent: -1, parent_path: std.bytes.Bytes.new(), file: -1, entry: .None, folders: [], size: 0
+        below: std.bytes.Bytes.new(), layered: true, strict: false, owner: .None, skeleton: Skeleton.none()
+    }
+}
+
+/// Does what the next part of a layer says.
+fn Unpacker.take(mut u: Unpacker, mut layer: oci.Layer, chunk: [u8]) needs { linux.Sys } fails { Problem } {
+    let at: u64 = 0
+    // Everything from here on is for the skeleton, as far as it isn't in a file.
+    let bare: u64 = 0
+    loop {
+        let step = try layer.next(chunk, mut at)
+        match move step {
+            .Err(e) => fail problem(500, "could not read ${u.thing()}: ${e.why}")
+            .Ok(.More) => {
+                u.skeleton.add(chunk[bare..])?
+                return
+            }
+            .Ok(.Entry { entry: written }) => {
+                let entry = written
+                if u.owner is .Some(o) {
+                    entry.uid = o.uid
+                    entry.gid = o.gid
+                }
+                let got = try u.begin(entry)
+                u.entry = .Some(entry)
+                if got is .Err(e) { fail u.failed(e) }
+            }
+            .Ok(.Data { from, to }) => {
+                if u.file < 0 { continue }
+                u.skeleton.add(chunk[bare..from])?
+                u.skeleton.archive.size += to - from
+                bare = to
+                let got = try linux.write_all(u.file, chunk[from..to])
+                if got is .Err(e) { fail u.failed(e) }
+                u.size += to - from
+            }
+            .Ok(.EntryEnd) => {
+                let got = try u.end()
+                if got is .Err(e) { fail u.failed(e) }
+            }
+        }
+    }
+}
+
+priv fn Unpacker.thing(u: Unpacker) -> str { if u.layered { "a layer" } else { "the archive" } }
+
+priv fn Unpacker.failed(u: Unpacker, e: std.os.Errno) -> Problem {
+    let path = if u.entry is .Some(entry) { entry.path.clone().into_str_lossy() } else { u.thing() }
+    if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let below = "/${u.below.clone().into_str_lossy()}"
+    if e.code == linux.ENOTDIR && u.strict { return problem(500, "cannot overwrite non-directory \"$path\" with directory \"$below\"") }
+    if e.code == EISDIR { return problem(500, "cannot overwrite directory \"$path\" with non-directory \"$below\"") }
+    problem(500, "could not unpack $path: ${std.sys.io_of(e.code, "").kind.message()}")
+}
+
+/// Sets the times of the folders, now that nothing goes into them any more.
+fn Unpacker.finish(mut u: Unpacker) needs { linux.Sys } {
+    for n in 0..u.folders.len() {
+        let (path, seconds, nanoseconds) = u.folders[u.folders.len() - 1 - n].clone()
+        // A later entry may have replaced it with something else.
+        let _ = (try u.set_folder_time(path, seconds, nanoseconds)).ok()
+    }
+    u.forget_parent()
+    let _ = linux.Sys.close(u.root)
+}
+
+priv fn Unpacker.set_folder_time(u: Unpacker, path: std.bytes.Bytes, seconds: i64, nanoseconds: u32) needs { linux.Sys } fails { std.os.Errno } {
+    let (above, name) = split_path(path)
+    if name.is_empty() {
+        linux.set_time(u.root, ".", seconds, nanoseconds)?
+        return
+    }
+    let parent = open_folder(u.root, above)?
+    let got = try linux.set_time(parent, name.view_of(), seconds, nanoseconds)
+    let _ = linux.Sys.close(parent)
+    if got is .Err(e) { fail e }
+}
+
+/// The path from the top for one in the archive.
+priv fn Unpacker.locate(u: Unpacker, path: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    let inner = clean_path(path) ?? fail std.os.Errno { code: linux.EINVAL }
+    if u.below.is_empty() { return inner }
+    let out = u.below.clone()
+    if !inner.is_empty() {
+        out.push_byte('/')
+        out.push_bytes(inner.view_of())
+    }
+    out
+}
+
+priv fn Unpacker.begin(mut u: Unpacker, e: oci.Entry) needs { linux.Sys } fails { std.os.Errno } {
+    let path = u.locate(e.path.view_of())?
+    let (above, name) = split_path(path)
+    // Copying what's in a folder doesn't change the one that it goes to.
+    if !u.layered && path.view_of() == u.below.view_of() { return }
+    if name.is_empty() {
+        // The root directory itself.
+        if e.kind == .Folder { u.dress_folder(u.root, ".", path, e)? }
+        return
+    }
+    let parent = u.enter(above)?
+    let text = name.view_of()
+    if u.layered && text.len > HIDES.len && text[0..HIDES.len] == HIDES {
+        hide(parent, text[HIDES.len..])?
+        return
+    }
+    match e.kind {
+        .File => {
+            let first = try linux.create_file(parent, text, e.mode)
+            u.file = match first {
+                .Ok(fd) => fd
+                .Err(why) => {
+                    if why.code != linux.EEXIST { fail why }
+                    u.make_room(parent, text)?
+                    linux.create_file(parent, text, e.mode)?
+                }
+            }
+        }
+        .Folder => {
+            let was_hidden = false
+            let first = try linux.Sys.mkdir(parent, linux.ended(text)?.view_of(), e.mode)
+            if first is .Err(why) {
+                if why.code != linux.EEXIST { fail why }
+                let there = linux.look_at(parent, text)?
+                if !there.is_folder() {
+                    if u.strict { fail std.os.Errno { code: linux.ENOTDIR } }
+                    was_hidden = u.layered && is_hidden(there)
+                    u.make_room(parent, text)?
+                    let _ = linux.Sys.mkdir(parent, linux.ended(text)?.view_of(), e.mode)?
+                }
+            }
+            u.dress_folder(parent, text, path, e)?
+            // It was removed and then made again, so nothing below shows through.
+            if was_hidden { mark_opaque(parent, text)? }
+        }
+        .HardLink => {
+            let (from, old) = split_path(u.locate(e.link.view_of())?)
+            let source = open_folder(u.root, from)?
+            defer { let _ = linux.Sys.close(source) }
+            let first = try linux.link_file(source, old.view_of(), parent, text)
+            if first is .Err(why) {
+                if why.code != linux.EEXIST { fail why }
+                u.make_room(parent, text)?
+                linux.link_file(source, old.view_of(), parent, text)?
+            }
+        }
+        _ => {
+            let first = try make_special(parent, text, e)
+            if first is .Err(why) {
+                if why.code != linux.EEXIST { fail why }
+                u.make_room(parent, text)?
+                make_special(parent, text, e)?
+            }
+            let no_follow: i32 = 0x100
+            if e.uid != 0 || e.gid != 0 { let _ = linux.Sys.chown(parent, linux.ended(text)?.view_of(), e.uid, e.gid, no_follow)? }
+            linux.set_time(parent, text, e.seconds, e.nanoseconds)?
+        }
+    }
+}
+
+/// Finishes the file whose content just ended.
+priv fn Unpacker.end(mut u: Unpacker) needs { linux.Sys } fails { std.os.Errno } {
+    if u.file < 0 { return }
+    let fd = u.file
+    u.file = -1
+    let got = try {
+        if u.entry is .Some(e) {
+            dress(fd, e)?
+            linux.set_time(fd, "", e.seconds, e.nanoseconds)?
+        }
+    }
+    let _ = linux.Sys.close(fd)
+    if got is .Err(e) { fail e }
+}
+
+/// The owner and rights of an open file. It belongs to root when it's made.
+priv fn dress(fd: i32, e: oci.Entry) needs { linux.Sys } fails { std.os.Errno } {
+    if e.uid != 0 || e.gid != 0 {
+        let _ = linux.Sys.chown_open(fd, e.uid, e.gid)?
+        // Linux takes the right to run as the owner away with the owner.
+        if e.mode & 0o6000 != 0 { let _ = linux.Sys.chmod_open(fd, e.mode)? }
+    }
+    for (name, value) in e.attributes {
+        // Others are about the computer that the image was made on, or could confuse overlayfs.
+        if name == "security.capability" || name.starts_with("user.") { linux.set_attribute(fd, name, value.view_of())? }
+    }
+}
+
+priv fn Unpacker.dress_folder(mut u: Unpacker, at: i32, name: [u8], path: std.bytes.Bytes, e: oci.Entry) needs { linux.Sys } fails { std.os.Errno } {
+    let fd = linux.open_below(at, name, linux.O_DIRECTORY | O_NOFOLLOW)?
+    let got = try {
+        dress(fd, e)?
+        // It may have been there already, and Linux leaves some bits out when it makes a folder.
+        let _ = linux.Sys.chmod_open(fd, e.mode)?
+    }
+    let _ = linux.Sys.close(fd)
+    if got is .Err(why) { fail why }
+    u.folders.push((path.clone(), e.seconds, e.nanoseconds))
+}
+
+const O_NOFOLLOW: u64 = 0x8000
+
+priv fn make_special(parent: i32, name: [u8], e: oci.Entry) needs { linux.Sys } fails { std.os.Errno } {
+    let path = linux.ended(name)?
+    let kind = match e.kind {
+        .Link => {
+            let _ = linux.Sys.symlink(linux.ended(e.link.view_of())?.view_of(), parent, path.view_of())?
+            return
+        }
+        .Character => linux.S_IFCHR
+        .Block => linux.S_IFBLK
+        _ => linux.S_IFIFO
+    }
+    let _ = linux.Sys.mknod(parent, path.view_of(), kind | e.mode, linux.device_number(e.major, e.minor))?
+}
+
+/// Names that start like this hide something in the layers below instead.
+const HIDES: [u8; 4] = b".wh."
+
+/// `name` is what comes after `.wh.`: the name to hide, or `.wh..opq` for all that's below this folder.
+priv fn hide(parent: i32, name: [u8]) needs { linux.Sys } fails { std.os.Errno } {
+    if name == b".wh..opq" {
+        mark_opaque(parent, ".")?
+        return
+    }
+    // Leftovers of an old way to keep layers.
+    if name.len > HIDES.len && name[0..HIDES.len] == HIDES { return }
+    let got = try linux.Sys.mknod(parent, linux.ended(name)?.view_of(), linux.S_IFCHR, 0)
+    if got is .Err(e) {
+        if e.code != linux.EEXIST { fail e }
+        // This layer has the name too, which hides the ones below, unless they're both folders.
+        if linux.look_at(parent, name)?.is_folder() { mark_opaque(parent, name)? }
+    }
+}
+
+priv fn is_hidden(f: linux.Facts) -> bool { f.mode & linux.S_IFMT == linux.S_IFCHR && f.device == 0 }
+
+/// Stops folders in the layers below from showing through this one.
+priv fn mark_opaque(at: i32, name: [u8]) needs { linux.Sys } fails { std.os.Errno } {
+    let fd = linux.open_below(at, name, linux.O_DIRECTORY | O_NOFOLLOW)?
+    let got = try linux.set_attribute(fd, "trusted.overlay.opaque", "y")
+    let _ = linux.Sys.close(fd)
+    if got is .Err(e) { fail e }
+}
+
+/// Removes what's in the way of an entry. Only an empty folder can be replaced by something else.
+priv fn Unpacker.make_room(mut u: Unpacker, parent: i32, name: [u8]) needs { linux.Sys } fails { std.os.Errno } {
+    if linux.look_at(parent, name)?.is_folder() {
+        if u.strict { fail std.os.Errno { code: EISDIR } }
+        if !u.layered { clear_folder(parent, name)? }
+        let a_folder: i32 = 0x200
+        let _ = linux.Sys.unlink(parent, linux.ended(name)?.view_of(), a_folder)?
+    } else if !u.keep_old(parent, name)? {
+        linux.remove_file(parent, name)?
+    }
+    // Paths through that name now lead somewhere else, so look the next one up again. No path is this.
+    u.parent_path.clear()
+    u.parent_path.push_byte('/')
+}
+
+/// Moves something to where the skeleton can find it. Returns false if nobody will need it.
+priv fn Unpacker.keep_old(mut u: Unpacker, parent: i32, name: [u8]) -> bool needs { linux.Sys } fails { std.os.Errno } {
+    if !u.skeleton.is_wanted() || is_hidden(linux.look_at(parent, name)?) { return false }
+    // It's in the way of the next entry, which `enter` found the folder for.
+    let path = u.parent_path.clone()
+    if !path.is_empty() { path.push_byte('/') }
+    path.push_bytes(name)
+    u.skeleton.keep(parent, name, path)?
+    true
+}
+
+const EISDIR: i32 = 21
+
+/// Removes everything in a folder.
+priv fn clear_folder(parent: i32, name: [u8]) needs { linux.Sys } fails { std.os.Errno } {
+    let folder = linux.open_below(parent, name, linux.O_DIRECTORY | O_NOFOLLOW)?
+    let got = try {
+        for inner in linux.list_folder(folder)? {
+            let is_folder = linux.look_at(folder, inner.view_of())?.is_folder()
+            if is_folder { clear_folder(folder, inner.view_of())? }
+            let _ = linux.Sys.unlink(folder, linux.ended(inner.view_of())?.view_of(), if is_folder { 0x200 } else { 0 })?
+        }
+    }
+    let _ = linux.Sys.close(folder)
+    if got is .Err(e) { fail e }
+}
+
+/// Opens the folder at `path`, and makes it if the layer left it out.
+priv fn Unpacker.enter(mut u: Unpacker, path: std.bytes.Bytes) -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    if u.parent >= 0 && u.parent_path.view_of() == path.view_of() { return u.parent }
+    u.forget_parent()
+    let first = try open_folder(u.root, path)
+    u.parent = match first {
+        .Ok(fd) => fd
+        .Err(e) => {
+            if e.code != linux.ENOENT || path.is_empty() { fail e }
+            let (above, name) = split_path(path)
+            let parent = u.enter(above)?
+            let _ = linux.Sys.mkdir(parent, linux.ended(name.view_of())?.view_of(), 0o755)?
+            u.forget_parent()
+            open_folder(u.root, path)?
+        }
+    }
+    u.parent_path = path.clone()
+    u.parent
+}
+
+/// An empty path is the root.
+priv fn open_folder(root: i32, path: std.bytes.Bytes) -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    let at: [u8] = if path.is_empty() { b"." } else { path.view_of() }
+    linux.open_below(root, at, linux.O_PATH | linux.O_DIRECTORY)?
+}
+
+priv fn Unpacker.forget_parent(mut u: Unpacker) needs { linux.Sys } {
+    if u.parent >= 0 { let _ = linux.Sys.close(u.parent) }
+    u.parent = -1
+}
+
+/// A path without empty parts and dots, and without a slash at either end. `.None` when it leads above
+/// where it starts.
+fn clean_path(path: [u8]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(path.len)
+    let from: u64 = 0
+    while from < path.len {
+        let to = std.bytes.find_byte(path, from, path.len, '/')
+        let part = path[from..to]
+        from = to + 1
+        if part.len == 0 || part == b"." { continue }
+        if part == b".." {
+            if out.is_empty() { return .None }
+            let (above, _) = split_path(out)
+            out = above
+            continue
+        }
+        if !out.is_empty() { out.push_byte('/') }
+        out.push_bytes(part)
+    }
+    .Some(out)
+}
+
+/// The folder and the name in it, for a clean path.
+fn split_path(path: std.bytes.Bytes) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let all = path.view_of()
+    let at = all.len
+    while at > 0 && all[at - 1] != '/' { at -= 1 }
+    let above = std.bytes.Bytes.new()
+    if at > 0 { above.push_bytes(all[0..at - 1]) }
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(all[at..])
+    (above, name)
+}

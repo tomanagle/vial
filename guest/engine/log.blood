@@ -1,0 +1,168 @@
+namespace engine
+
+// What a container wrote, on disk. Each line is a record of its own: how long the line is, which
+// stream it came from, when, and the line. The length is there again at the end, so that the last few
+// lines can be found without reading the rest.
+
+const FRONT: u64 = 16
+const BACK: u64 = 4
+/// Longer lines are split, as Docker does.
+const LINE_LONGEST: u64 = 16384
+
+@derive(Copy, Eq)
+enum Stream { Output, Errors }
+
+/// A log that's being written.
+struct Log {
+    fd: i32
+    size: u64
+    /// Lines that haven't ended yet, by stream.
+    output: std.bytes.Bytes
+    errors: std.bytes.Bytes
+    next: std.bytes.Bytes
+}
+
+fn Log.closed() -> Log {
+    Log { fd: -1, size: 0, output: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), next: std.bytes.Bytes.new() }
+}
+
+fn Log.open(path: str) -> Log needs { linux.Sys } fails { std.os.Errno } {
+    let out = Log.closed()
+    out.fd = linux.append_to(path)?
+    out.size = linux.look_at(out.fd, "")?.size
+    out
+}
+
+/// Keeps what a stream brought. Lines are written once they end.
+fn Log.add(mut l: Log, stream: Stream, bytes: [u8], now: i64) needs { linux.Sys } {
+    let from: u64 = 0
+    while from < bytes.len {
+        let end = std.bytes.find_byte(bytes, from, bytes.len, '\n')
+        let to = std.num.min(end + 1, bytes.len)
+        if stream == .Output { l.output.push_bytes(bytes[from..to]) } else { l.errors.push_bytes(bytes[from..to]) }
+        from = to
+        if end < bytes.len || l.unfinished(stream) >= LINE_LONGEST { l.end_line(stream, now) }
+    }
+    l.write_out()
+}
+
+priv fn Log.unfinished(l: Log, stream: Stream) -> u64 { if stream == .Output { l.output.len() } else { l.errors.len() } }
+
+priv fn Log.end_line(mut l: Log, stream: Stream, now: i64) {
+    let line = if stream == .Output { std.mem.take(mut l.output) } else { std.mem.take(mut l.errors) }
+    push_record(mut l.next, stream, line.view_of(), now)
+}
+
+fn push_record(mut out: std.bytes.Bytes, stream: Stream, line: [u8], now: i64) {
+    out.push_u32_le(line.len.to_u32())
+    out.push_u32_le(if stream == .Output { 1 } else { 2 })
+    out.push_u64_le(now.cast_unsigned())
+    out.push_bytes(line)
+    out.push_u32_le(line.len.to_u32())
+}
+
+/// A full disk loses lines, but doesn't stop the container.
+priv fn Log.write_out(mut l: Log) needs { linux.Sys } {
+    if l.next.is_empty() { return }
+    if l.fd >= 0 && (try linux.write_all(l.fd, l.next.view_of())) is .Ok(_) { l.size += l.next.len() }
+    l.next.clear()
+}
+
+/// Writes lines that never ended, and closes the log.
+fn Log.close(mut l: Log, now: i64) needs { linux.Sys } {
+    for stream in [Stream.Output, Stream.Errors] {
+        if l.unfinished(stream) > 0 { l.end_line(stream, now) }
+    }
+    l.write_out()
+    if l.fd >= 0 { let _ = linux.Sys.close(l.fd) }
+    l.fd = -1
+}
+
+/// What someone wants to see of a log, and how far they are.
+@derive(Copy)
+struct LogReader {
+    fd: i32
+    /// The next record starts here.
+    at: u64
+    /// Where the log ended when this began, or when the container did.
+    end: u64
+    /// The rest is newer than they want.
+    over: bool
+    output: bool
+    errors: bool
+    times: bool
+    /// Wait for more at the end.
+    follow: bool
+    since: i64
+    until: i64
+}
+
+/// How much to read at once. It holds at least one record.
+const LOG_PART: u64 = 262144
+
+/// Adds the next records to `out`. Returns false when there are none for now.
+fn LogReader.next(mut r: LogReader, framed: bool, mut out: std.bytes.Bytes) -> bool needs { linux.Sys } {
+    let most = if r.follow { LOG_PART } else if r.end > r.at { std.num.min(LOG_PART, r.end - r.at) } else { 0 }
+    if most == 0 || r.over || r.fd < 0 { return false }
+    let part = std.bytes.Bytes.zeroed(most)
+    let got = (linux.Sys.read_at(r.fd, mut part.slice_mut(0, most), r.at.cast_signed()) ?? return false).cast_unsigned()
+    let used = r.show(part.view_range(0, got), framed, mut out)
+    r.at += used
+    used > 0
+}
+
+/// Adds the records that `part` has all of, and returns their size.
+fn LogReader.show(mut r: LogReader, part: [u8], framed: bool, mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = 0
+    while at + FRONT <= part.len {
+        let size = std.bytes.load_u32_le(part, at).to_u64()
+        let whole = FRONT + size + BACK
+        if at + whole > part.len { break }
+        let stream = std.bytes.load_u32_le(part, at + 4)
+        let time = std.bytes.load_u64_le(part, at + 8).cast_signed()
+        if r.until != 0 && time > r.until {
+            r.over = true
+            break
+        }
+        if (if stream == 1 { r.output } else { r.errors }) && time >= r.since {
+            let line = part[at + FRONT..at + FRONT + size]
+            let stamp = if r.times { "${time_words(time)} " } else { "" }
+            if framed { push_frame(mut out, stream.to_u8(), stamp.len() + size) }
+            out.push_str(stamp)
+            out.push_bytes(line)
+        }
+        at += whole
+    }
+    at
+}
+
+/// Docker's way to send two streams over one connection.
+fn push_frame(mut out: std.bytes.Bytes, stream: u8, size: u64) {
+    out.push_byte(stream)
+    for _ in 0..3 { out.push_byte(0) }
+    out.push_u32_be(size.to_u32())
+}
+
+/// Where the last `lines` records start in a log of `end` bytes.
+fn find_tail(fd: i32, end: u64, lines: u64) -> u64 needs { linux.Sys } {
+    let at = end
+    let left = lines
+    let part = std.bytes.Bytes.new()
+    // `part` holds the bytes from `from` on.
+    let from = end
+    while left > 0 && at > 0 {
+        if at - from < BACK {
+            from = if at > LOG_PART { at - LOG_PART } else { 0 }
+            let size = at - from
+            part.resize(size, 0)
+            let got = linux.Sys.read_at(fd, mut part.slice_mut(0, size), from.cast_signed()) ?? 0
+            if got != size.cast_signed() { return at }
+        }
+        let whole = std.bytes.load_u32_le(part.view_of(), at - from - BACK).to_u64() + FRONT + BACK
+        if whole > at { return at }
+        at -= whole
+        if at < from { from = at }
+        left -= 1
+    }
+    at
+}

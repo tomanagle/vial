@@ -1,0 +1,417 @@
+namespace engine
+
+// Local domains, such as `web.vial.local` for the container `web`. A program on the Mac answers for them, and it asks us
+// where each one leads. See `apps/domains`. It also has the Mac's ports 80 and 443, so containers that publish those
+// share them with the names.
+
+struct Domains {
+    /// The ports that it's in charge of. None if there's no such program.
+    ports: Vec<u16>
+    talk: Watched
+    output: std.bytes.Bytes
+    line: std.bytes.Bytes
+    /// Which names it knows about, and which of its ports it doesn't get because another program has them.
+    names: Vec<str>
+    missing: Vec<u16>
+    /// When to look whether there are other names now, or 0.
+    look: u64
+    /// Goes up with each port that a container publishes there, and with each question.
+    next: u64
+}
+
+/// What keeps a port of the Mac open.
+@derive(Copy, Eq)
+enum Hold {
+    /// A connection to `viald`, for as long as it stays open.
+    Connection { fd: i32 }
+    /// The program for local domains, until we tell it.
+    Domains { number: u64 }
+}
+
+/// Containers that only run for a moment should be over before anyone hears of their names.
+const NAMES_AFTER: u64 = 50 * MILLISECOND
+/// When the program has ended by accident, it starts again after this.
+const DOMAINS_RETRY: u64 = 1000 * MILLISECOND
+
+/// `vial start` says in Linux's options which ports it may have.
+fn Domains.new(options: str) -> Domains {
+    let ports: Vec<u16> = []
+    for option in options.trim().split(" ") {
+        let list = option.strip_prefix("vial.domains=") ?? continue
+        for port in list.split(",") { ports.push(std.num.parse_u16(port) ?? continue) }
+    }
+    Domains { ports, talk: CLOSED, output: std.bytes.Bytes.new(), line: std.bytes.Bytes.new(), names: [], missing: [], look: 0, next: 0 }
+}
+
+fn Domains.are_on(d: Domains) -> bool { !d.ports.is_empty() }
+
+/// Something changed that names could depend on.
+fn Engine.look_at_names(mut e: Engine) needs { std.sys.Clock } {
+    if e.domains.are_on() && e.domains.look == 0 { e.domains.look = std.sys.Clock.now() + NAMES_AFTER }
+}
+
+/// Tells the program on the Mac about the names that there are now, if they're others than before.
+fn Engine.update_names(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    if e.domains.look == 0 || std.sys.Clock.now() < e.domains.look { return }
+    e.domains.look = 0
+    let names = e.all_names()
+    if names == e.domains.names { return }
+    if e.domains.talk.fd < 0 && !e.start_domains() { return }
+    e.domains.output.push_str("names ${std.text.join(names, " ")}\n")
+    e.domains.names = names
+    e.feed_domains()
+}
+
+/// Starts the program. Returns whether it's there.
+priv fn Engine.start_domains(mut e: Engine) -> bool needs { std.sys.Host, linux.Sys } {
+    let fd = linux.call_host(ports.DOMAINS) ?? {
+        std.sys.Stdio.eprintln("engine: there's no program for local domains on the Mac")
+        e.domains = Domains.new("")
+        return false
+    }
+    let _ = (try linux.never_wait(fd)).ok()
+    e.domains.talk = Watched { fd, watching: 0 }
+    e.domains.names = []
+    for c in 0..e.containers.len() {
+        for p in e.containers[c].ports {
+            if p.hold is .Domains { number } && e.way_out(c) is .Some(i) { e.domains.output.push_str("publish $number ${p.address} ${p.port} ${linux.show_ip(e.containers[c].saved.endpoints[i].ip)} ${p.inside}\n") }
+        }
+    }
+    for p in e.host_ports {
+        for h in p.holds { if h.1 is .Domains { number } { e.domains.output.push_str("publish $number ${h.0} ${p.listener.port} ${linux.show_ip(p.ip)} ${p.listener.port}\n") } }
+    }
+    true
+}
+
+fn Engine.feed_domains(mut e: Engine) needs { linux.Sys } {
+    while e.domains.talk.fd >= 0 && !e.domains.output.is_empty() {
+        let size = linux.Sys.write(e.domains.talk.fd, e.domains.output.view_of()) ?? return
+        e.domains.output.consume(size.to_u64())
+    }
+}
+
+/// Reads what the program says, or that it's gone.
+fn Engine.domains_ready(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    let part: [u8; 4096] = [0; 4096]
+    let over = false
+    while !over {
+        match (try linux.Sys.read(e.domains.talk.fd, mut part)) {
+            .Ok(size) => if size == 0 { over = true } else { e.domains.line.push_bytes(part[0..size.to_u64()]) }
+            .Err(why) => {
+                if why.code == linux.EAGAIN { break }
+                over = true
+            }
+        }
+    }
+    e.hear_domains()
+    if over { e.domains_over() }
+}
+
+priv fn Engine.domains_over(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    std.sys.Stdio.eprintln("engine: the program for local domains ended; starting it again")
+    e.domains.talk = e.drop_watched(e.domains.talk)
+    e.domains.output.clear()
+    e.domains.line.clear()
+    // So that it hears them all again.
+    e.domains.names = [""]
+    e.domains.look = std.sys.Clock.now() + DOMAINS_RETRY
+}
+
+priv fn Engine.hear_domains(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    let said = std.mem.take(mut e.domains.line)
+    let from: u64 = 0
+    for at in 0..said.len() {
+        if said.byte(at) != '\n' { continue }
+        let words = std.text.from_utf8_lossy(said.view_range(from, at)).split(" ")
+        from = at + 1
+        match words[0] {
+            "find" if words.len() == 4 => {
+                let answer = e.answer_find(words[2] == "secure", words[3])
+                e.domains.output.push_str("${answer.0} ${words[1]} ${answer.1}\n")
+            }
+            "doors" => {
+                e.domains.missing = []
+                for w in words { if w.ends_with("=no") { e.domains.missing.push(std.num.parse_u16(w[0..w.len() - 3]) ?? 0) } }
+                if !e.domains.missing.is_empty() { std.sys.Stdio.eprintln("engine: another program on the Mac has a port that local domains need: ${std.text.join(e.domains.missing.map { p => "$p" }, ", ")}") }
+            }
+            "no" => std.sys.Stdio.eprintln("engine: a container has lost its port on the Mac: ${words[words.len() - 1]}")
+            _ => {}
+        }
+    }
+    e.domains.line.push_bytes(said.view_range(from, said.len()))
+    e.feed_domains()
+}
+
+// Ports that containers publish
+
+/// Has the Mac listen on a port for a container, and says what keeps it open, or why it doesn't.
+fn Engine.open_port(mut e: Engine, kind: str, address: str, port: u16, ip: u32, inside: u16) -> Hold needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if kind == "tcp" && e.domains.ports.contains(port) && (e.domains.talk.fd >= 0 || e.start_domains()) {
+        e.domains.next += 1
+        let number = e.domains.next
+        let why = e.ask_domains(number, "publish $number $address $port ${linux.show_ip(ip)} $inside")
+        if !why.is_empty() { fail problem(500, why) }
+        return .Domains { number }
+    }
+    let (fd, why) = ask_for_port(kind, address, port, ip, inside)
+    if fd < 0 { fail problem(500, why) }
+    .Connection { fd }
+}
+
+fn Engine.close_port(mut e: Engine, hold: Hold) needs { linux.Sys } {
+    match hold {
+        .Connection { fd } => { let _ = linux.Sys.close(fd) }
+        .Domains { number } => {
+            e.domains.output.push_str("retract $number\n")
+            e.feed_domains()
+        }
+    }
+}
+
+/// Says something with a number, and waits for the answer. That's empty if it worked, and otherwise says why not.
+priv fn Engine.ask_domains(mut e: Engine, number: u64, line: str) -> str needs { std.sys.Host, linux.Sys } {
+    let fd = e.domains.talk.fd
+    e.domains.output.push_str("$line\n")
+    let answer: Option<str> = .None
+    let got = try {
+        linux.may_wait(fd)?
+        linux.write_all(fd, std.text.from_utf8_lossy(e.domains.output.view_of()))?
+        e.domains.output.clear()
+        let part: [u8; 4096] = [0; 4096]
+        while answer is .None {
+            let size = linux.Sys.read(fd, mut part)?
+            if size == 0 { break }
+            e.domains.line.push_bytes(part[0..size.to_u64()])
+            answer = take_answer(mut e.domains.line, number)
+        }
+        linux.never_wait(fd)?
+    }
+    if got is .Err(_) || answer is .None { return "unreachable" }
+    // It may have asked something meanwhile.
+    e.hear_domains()
+    answer ?? ""
+}
+
+/// Takes the line with the answer to `number` out of what the program said.
+fn take_answer(mut said: std.bytes.Bytes, number: u64) -> Option<str> {
+    let rest = std.bytes.Bytes.new()
+    let answer: Option<str> = .None
+    let from: u64 = 0
+    for at in 0..said.len() {
+        if said.byte(at) != '\n' { continue }
+        let line = std.text.from_utf8_lossy(said.view_range(from, at))
+        if line == "ok $number" { answer = .Some("") } else if line.starts_with("no $number ") { answer = .Some(line["no $number ".len()..line.len()].clone()) } else { rest.push_bytes(said.view_range(from, at + 1)) }
+        from = at + 1
+    }
+    rest.push_bytes(said.view_range(from, said.len()))
+    said = rest
+    answer
+}
+
+// Names
+
+const DOMAIN: str = ".vial.local"
+const DOMAINS_LABELS: [str; 2] = ["dev.vial.domains", "dev.orbstack.domains"]
+const HTTP_PORT_LABELS: [str; 2] = ["dev.vial.http-port", "dev.orbstack.http-port"]
+
+/// The names of all containers that run, in order.
+priv fn Engine.all_names(e: Engine) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in e.containers {
+        for (_, name) in c.domains() { if !out.contains(name) { out.push(name.clone()) } }
+    }
+    std.slice.sort(mut out)
+    out
+}
+
+/// The names of a container while it runs, each with how much it's its own. When several have the same name, the ones
+/// with the lowest number get it.
+fn Container.domains(c: Container) -> Vec<(u8, str)> {
+    if c.gone || c.saved.ours || !c.state.is_live() || c.terms.mode() is .Alone { return [] }
+    let labels = c.saved.setup.labels
+    // A container can have the name of a machine, and then it gets this one.
+    let all: Vec<(u8, str)> = [(if c.saved.machine { 3 } else { 0 }, "${c.saved.name}$DOMAIN")]
+    let (project, service) = (labels.get(COMPOSE_LABEL) ?? "", labels.get(SERVICE_LABEL) ?? "")
+    if !project.is_empty() && !service.is_empty() && (labels.get(ONE_OFF_LABEL) ?? "") != "True" { all.push((1, "$service.$project$DOMAIN")) }
+    for label in DOMAINS_LABELS {
+        for name in (labels.get(label) ?? "").split(",") {
+            // Everything below a name leads to the same container anyway.
+            let whole = name.trim()
+            all.push((2, whole.strip_prefix("*.") ?? whole.clone()))
+        }
+    }
+    let out: Vec<(u8, str)> = []
+    for (rank, name) in all {
+        let small = http1.lower(name)
+        if is_domain(small) { out.push((rank, small)) }
+    }
+    out
+}
+
+const ONE_OFF_LABEL: str = "com.docker.compose.oneoff"
+
+/// Whether a name could be one that only this Mac knows. Others belong to someone else.
+fn is_domain(name: str) -> bool {
+    if name.len() > 250 || !name.ends_with(".local") { return false }
+    for part in name.split(".") {
+        if part.is_empty() || part.len() > 63 { return false }
+        for b in std.bytes.of_str(part) { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_') { return false } }
+    }
+    name != "vial.local"
+}
+
+/// Finds a container with this name, and the port that a browser means. The result is what to answer, and the rest of it.
+priv fn Engine.answer_find(mut e: Engine, secure: bool, name: str) -> (str, str) needs { linux.Sys } {
+    let found: Vec<u64> = []
+    let best: u8 = 255
+    for c in 0..e.containers.len() {
+        for (rank, one) in e.containers[c].domains() {
+            // Browsers don't like `_` in names, so `-` will do.
+            if one.replace("_", "-") != name || rank > best || found.contains(c) { continue }
+            if rank < best { found = [] }
+            best = rank
+            found.push(c)
+        }
+    }
+    if found.is_empty() { return ("none", "The container has ended.") }
+    // Several with the same name take turns.
+    e.domains.next += 1
+    let why = ""
+    for n in 0..found.len() {
+        let c = found[(e.domains.next + n) % found.len()]
+        match (try e.find_door(c, secure)) {
+            .Ok(d) => return (if d.sealed { "secure" } else { "at" }, "${linux.show_ip(d.ip)} ${d.port}")
+            .Err(p) => why = p.why
+        }
+    }
+    ("later", why)
+}
+
+/// Where a browser gets to for a container. With `sealed`, the container has a certificate of its own.
+struct WebDoor { ip: u32, port: u16, sealed: bool }
+
+priv fn Engine.find_door(e: Engine, c: u64, secure: bool) -> WebDoor needs { linux.Sys } fails { Problem } {
+    let name = e.containers[c].saved.name
+    if e.containers[c].paused { fail problem(409, "$name is paused.") }
+    let owner = e.containers[c].terms.mode()
+    let ip = match owner {
+        .Host => ports.HOST_NETWORK
+        .With(other) => {
+            let o = e.find_container(other)?
+            if e.containers[o].terms.mode() is .Host { ports.HOST_NETWORK } else { e.address_of(o)? }
+        }
+        _ => e.address_of(c)?
+    }
+    let labels = e.containers[c].saved.setup.labels
+    let wanted: u16 = 0
+    for label in HTTP_PORT_LABELS { if wanted == 0 { wanted = std.num.parse_u16(labels.get(label) ?? "") ?? 0 } }
+    // Those that the image says it has, or that are published.
+    let known: Vec<u16> = []
+    for port in e.containers[c].saved.setup.exposed_ports.keys() { if read_port(port) is .Some((p, "tcp")) { known.push(p) } }
+    let got = if e.containers[c].saved.machine { try e.machine_listeners(c) } else { try listeners_in(e.containers[c].net) }
+    let listeners = got.ok() ?? fail problem(500, "could not look at the network of $name")
+    let inside: Vec<u16> = []
+    if e.containers[c].saved.machine {
+        for n in 0..listeners.len() {
+            if listeners[n].protocol != linux.TCP || !listeners[n].local { continue }
+            inside.push(listeners[n].port)
+            listeners[n].local = false
+        }
+    }
+    match (try choose_door(listeners, ip, known, wanted, secure)) {
+        .Ok(port) => WebDoor { ip: if inside.contains(port) { ports.INSIDE + c.to_u32() } else { ip }, port, sealed: secure && port == HTTPS && wanted != HTTPS }
+        .Err(p) => fail problem(p.status, p.why.replace("NAME", name))
+    }
+}
+
+/// Who listens in a container.
+priv fn listeners_in(net: i32) -> Vec<linux.Listener> needs { linux.Sys } fails { std.os.Errno } {
+    let here = linux.enter_network(net)?
+    let sockets = try linux.open_netlink(linux.SOCKETS)
+    come_back(here)
+    let fd = sockets?
+    let out = try linux.listeners(fd)
+    let _ = linux.Sys.close(fd)
+    out?
+}
+
+const HTTP: u16 = 80
+const HTTPS: u16 = 443
+/// Mail, databases, debuggers and the like. They come last, because a browser can't do anything with them.
+fn is_not_for_browsers(port: u16) -> bool {
+    port is 22 | 25 | 53 | 1433 | 1521 | 2181 | 2379 | 3306 | 4369 | 5005 | 5432 | 5671 | 5672 | 6379 | 8443 | 9092 | 9229 | 11211 | 27017 | 50000
+}
+
+/// The port of a container that a browser means. People can say it with a label, which is `wanted`. Otherwise it's 80, or
+/// the first one that the image says it has (`known`), or the first one at all.
+fn choose_door(all: Vec<linux.Listener>, ip: u32, known: Vec<u16>, wanted: u16, secure: bool) -> u16 fails { Problem } {
+    let open: Vec<u16> = []
+    let hidden: Vec<u16> = []
+    for l in all {
+        if l.protocol != linux.TCP { continue }
+        if l.local { hidden.push(l.port) } else if l.at == 0 || l.at == ip { open.push(l.port) }
+    }
+    std.slice.sort(mut open)
+    std.slice.sort(mut hidden)
+    if wanted != 0 {
+        if open.contains(wanted) { return wanted }
+        fail problem(502, if hidden.contains(wanted) { only_inside(wanted) } else { "Nothing in NAME listens on port $wanted, which its label asks for." })
+    }
+    if secure && open.contains(HTTPS) { return HTTPS }
+    if open.contains(HTTP) { return HTTP }
+    let best: Option<(bool, bool, u16)> = .None
+    for port in open {
+        let one = (is_not_for_browsers(port), !known.contains(port), port)
+        if port != HTTPS && (best is .None || one < (best ?? one)) { best = .Some(one) }
+    }
+    if best is .Some((_, _, port)) { return port }
+    if open.contains(HTTPS) { fail problem(502, "NAME only has a port for HTTPS. Try https:// instead of http://.") }
+    fail problem(502, if hidden.is_empty() { "Nothing in NAME listens on a port yet." } else { only_inside(hidden[0]) })
+}
+
+priv fn only_inside(port: u16) -> str { "The program on port $port in NAME only listens on 127.0.0.1, so nobody outside of the container can reach it. Have it listen on 0.0.0.0 instead." }
+
+priv fn Engine.address_of(e: Engine, c: u64) -> u32 fails { Problem } {
+    let i = e.way_out(c) ?? fail problem(409, "${e.containers[c].saved.name} is only on networks that lead nowhere.")
+    e.containers[c].saved.endpoints[i].ip
+}
+
+// What `vial domains` shows.
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct DomainsView {
+    ports: Vec<u16>
+    /// Those that another program has.
+    missing: Vec<u16>
+    names: Vec<NameView>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NameView {
+    name: str
+    container: str
+    /// The port that a browser gets to, or 0 and why there's none.
+    port: u16
+    why: str
+    /// Whether a browser can do something with what's there.
+    web: bool
+}
+
+fn Engine.domains_view(e: Engine) -> DomainsView needs { linux.Sys } {
+    let out = DomainsView { ports: e.domains.ports.clone(), missing: e.domains.missing.clone(), names: [] }
+    if !e.domains.are_on() { return out }
+    for c in 0..e.containers.len() {
+        for (_, name) in e.containers[c].domains() {
+            let got = try e.find_door(c, false)
+            let (port, why): (u16, str) = match got {
+                .Ok(d) => (d.port, "")
+                .Err(p) => (0, p.why)
+            }
+            out.names.push(NameView { name: name.clone(), container: e.containers[c].saved.name.clone(), port, why, web: port > 0 && !is_not_for_browsers(port) })
+        }
+    }
+    out.names.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}

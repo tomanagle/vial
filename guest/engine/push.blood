@@ -1,0 +1,476 @@
+namespace engine
+
+// `docker push` sends images to a registry. For each layer it first asks whether the registry has an archive
+// with it that we know of. If not, the layer is put together again, and packed while it's on its way.
+
+/// What a `push` process has to do. All of the images have names in the same repository.
+@derive(std.Json)
+struct PushJob { images: Vec<ToPush>, login: Login }
+
+@derive(std.Json)
+struct ToPush { image: Image, name: str }
+
+/// Starts to send an image, or without a tag, all of them in a repository.
+fn Engine.push_image(mut e: Engine, n: u64, name: str, tag: str, platform: Option<oci.Platform>, move login: Login) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let parsed = try oci.Reference.parse(if tag.is_empty() { name } else { "$name:$tag" })
+    let r = match parsed {
+        .Ok(r) => r.clone()
+        .Err(why) => fail problem(400, why.why)
+    }
+    if !r.digest.is_empty() { fail problem(400, "cannot push a digest reference") }
+    let repository = "${r.domain}/${r.path}"
+    let job = PushJob { images: [], login }
+    for i in e.images {
+        for full in i.names {
+            if if tag.is_empty() { full[0..full.rfind(":") ?? 0] == repository } else { full == r.full() } {
+                job.images.push(ToPush { image: if platform is .None { i.clone() } else { i.choose(platform)? }, name: full.clone() })
+            }
+        }
+    }
+    if job.images.is_empty() {
+        // Clients expect to hear this only after the start of the answer.
+        let why = if tag.is_empty() { "An image does not exist locally with the tag: ${r.short_name()}" } else { "tag does not exist: ${r.short()}" }
+        e.respond(n, 200, "${refers_to(r)}\r\n${failure_line(why)}\r\n")
+        return
+    }
+    let input = std.bytes.Bytes.new()
+    input.push_str(std.json.encode(job))
+    e.lend_client(n, [SELF, "push"], input, .Images)?
+}
+
+priv fn refers_to(r: oci.Reference) -> str { "{\"status\":\"The push refers to repository [${r.short_name()}]\"}" }
+
+/// The registry has an image of ours now. Its name in `image` may have moved on since.
+fn Engine.image_pushed(mut e: Engine, image: Image) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    for at in 0..e.images.len() {
+        if e.images[at].id != image.id { continue }
+        for d in image.digests {
+            if !e.images[at].digests.contains(d) { e.images[at].digests.push(d.clone()) }
+        }
+        save(e.images[at].path(), std.json.encode(e.images[at])) ?? fail problem(500, DISK_FAILED)
+    }
+    for full in image.names {
+        let name = short_name(full)
+        e.event("image", "push", name, [("name", name[0..name.rfind(":") ?? name.len()].clone())])
+    }
+}
+
+/// Sends images to a registry. Problems come after the start of the answer, like Docker's.
+fn push_images() needs { linux.Sys, std.sys.Host, std.tasks.Tasks } fails { Problem } {
+    let job = read_job<PushJob>()?
+    linux.may_wait(LENT) ?? fail problem(CUT, "")
+    let line = std.sync.Mutex.new(Line { out: start_lines()?, next: 0, sent: [], failed: .None })
+    let got = try {
+        let first = oci.Reference.parse(job.images[0].name) ?? fail problem(500, "invalid reference format")
+        say_on(line, refers_to(first))?
+        for p in job.images { push_one(p, job.login, line)? }
+    }
+    let Line { out, .. } = std.sync.Mutex.into_inner(move line)
+    if got is .Err(p) {
+        if p.status == CUT { fail p }
+        out.say(failure_line(p.why))?
+    }
+    out.end() ?? fail problem(CUT, "")
+}
+
+/// What the threads of a push share: the client, and which layers are done.
+priv struct Line {
+    out: Outgoing
+    next: u64
+    /// How the registry has every layer. Without a checksum, it isn't there yet.
+    sent: Vec<oci.Descriptor>
+    /// The first problem, which ends it.
+    failed: Option<Problem>
+}
+
+/// Which layer to do next.
+priv fn Line.take(mut l: Line) -> Option<u64> {
+    if l.failed is .Some(_) || l.next == l.sent.len() { return .None }
+    l.next += 1
+    .Some(l.next - 1)
+}
+
+priv fn Line.keep(mut l: Line, n: u64, got: Result<oci.Descriptor, Problem>) {
+    match got {
+        .Ok(part) => l.sent[n] = part.clone()
+        .Err(p) => if l.failed is .None { l.failed = .Some(problem(p.status, p.why)) }
+    }
+}
+
+priv fn say_on(line: std.sync.Mutex<Line>, json: str) needs { linux.Sys } fails { Problem } {
+    let got = line.with { mut l => try l.out.say(json) }
+    if got is .Err(p) { fail problem(p.status, p.why) }
+}
+
+priv fn report(line: std.sync.Mutex<Line>, status: str, detail: str, diff_id: str) needs { linux.Sys } fails { Problem } {
+    say_on(line, "{\"status\":${std.json.encode(status)},\"progressDetail\":$detail,\"id\":\"${short_id(diff_id)}\"}")?
+}
+
+/// What doesn't change while an image is on its way.
+struct Plan {
+    registry: Registry
+    /// The registry as it's in names, such as `docker.io`, and with the repository.
+    domain: str
+    place: str
+    /// The image's layers, each once, and archives of them that the registry may have.
+    layers: Vec<str>
+    known: Vec<Vec<Packed>>
+}
+
+/// How many layers are on their way at once. Registries slow down those who send more.
+const SENT_AT_ONCE: u64 = 5
+/// How many archives of the same layer to ask about.
+const KNOWN_MAX: u64 = 4
+/// How many other repositories to ask permission for.
+const SOURCES_MAX: u64 = 10
+
+priv fn push_one(p: ToPush, login: Login, line: std.sync.Mutex<Line>) needs { linux.Sys, std.sys.Host, std.tasks.Tasks } fails { Problem } {
+    let r = oci.Reference.parse(p.name) ?? fail problem(500, "invalid reference format")
+    let versions = p.image.versions()
+    let parts: Vec<SavedPart> = []
+    for v in versions { parts.push(push_version(v, r, versions.len() == 1, login, line)?) }
+    let top = parts[0].clone()
+    if parts.len() > 1 {
+        let bytes = index_of(parts)
+        // Others may know the image by its checksum, so it keeps that if it's still the same.
+        if (try read_document(p.image.id)) is .Ok(old) && is_index_of(old, parts) { bytes = old.clone() }
+        top = SavedPart.new(kind_of(bytes.view_of()), bytes, .None)
+        let registry = Registry.of(r, login)
+        registry.scopes = ["repository:${r.path}:pull,push"]
+        let web = Web.new()
+        put_manifest(mut registry, mut web, r.tag, bytes)?
+        web.close()
+    }
+
+    let news = Image { id: p.image.id.clone(), names: [p.name.clone()], digests: ["${r.domain}/${r.path}@${top.digest}"], ..std.Default.default() }
+    ask_engine("/vial/image/push", std.json.encode(news))?
+    say_on(line, "{\"status\":\"${r.tag}: digest: ${top.digest} size: ${top.size}\"}")?
+    say_on(line, "{\"progressDetail\":{},\"aux\":{\"Tag\":\"${r.tag}\",\"Digest\":\"${top.digest}\",\"Size\":${top.size}}}")?
+}
+
+/// Whether a list has exactly these images.
+fn is_index_of(list: std.bytes.Bytes, parts: Vec<SavedPart>) -> bool {
+    let index = oci.read_json<oci.Index>(list.view_of()) ?? return false
+    let there: Vec<str> = []
+    for d in index.manifests { there.push(d.digest.clone()) }
+    for p in parts { if !there.contains(p.digest) { return false } }
+    there.len() == parts.len()
+}
+
+priv fn put_manifest(mut registry: Registry, mut web: Web, name: str, bytes: std.bytes.Bytes) needs { linux.Sys } fails { Problem } {
+    let url = "${registry.url}/manifests/$name"
+    let reply = registry.ask(mut web, "PUT", url, [("content-type", kind_of(bytes.view_of()))], bytes.view_of())?
+    let said = web.read_all(mut reply)?
+    if reply.status >= 300 { fail registry.refusal(reply.status, said.view_of()) }
+}
+
+/// Sends an image for one kind of computer. If that's all there is, it gets the tag.
+priv fn push_version(v: Version, r: oci.Reference, alone: bool, login: Login, line: std.sync.Mutex<Line>) -> SavedPart needs { linux.Sys, std.sys.Host, std.tasks.Tasks } fails { Problem } {
+    let original = read_document(v.manifest) ?? fail problem(500, "a part of ${r.short()} is missing")
+    let parts = oci.read_json<oci.Manifest>(original.view_of()) ?? fail problem(500, "the image's manifest isn't valid")
+    let config = read_document(v.config) ?? fail problem(500, "a part of ${r.short()} is missing")
+    if parts.layers.len() != v.layers.len() { fail problem(500, "the image's config and manifest disagree") }
+
+    let plan = Plan { registry: Registry.of(r, login), domain: r.domain.clone(), place: "${r.domain}/${r.path}", layers: [], known: [] }
+    plan.registry.scopes = ["repository:${r.path}:pull,push"]
+    for n in 0..parts.layers.len() {
+        if !is_repeat(v.layers, n) { plan.add(v.layers[n], parts.layers[n]) }
+    }
+    // The small part comes first. Then we're signed in before there are several threads, and know whether
+    // we may do this at all.
+    let web = Web.new()
+    if !has_blob(mut plan.registry, mut web, v.config)? {
+        let at = start_upload(mut plan.registry, mut web, "")? ?? ""
+        finish_upload(mut plan.registry, mut web, at, v.config, config.view_of())?
+    }
+
+    line.with { mut l => l.begin(plan.layers.len()) }
+    for diff_id in plan.layers { report(line, "Preparing", "{}", diff_id)? }
+    std.tasks.parallel_for(std.num.min(SENT_AT_ONCE, plan.layers.len())) { _ => push_some(plan, line) }
+    let (sent, failed) = line.with { mut l => (std.mem.take(mut l.sent), std.mem.take(mut l.failed)) }
+    if failed is .Some(why) { fail problem(why.status, why.why) }
+
+    let bytes = original
+    let there: Vec<oci.Descriptor> = []
+    for diff_id in v.layers { there.push(sent[plan.find(diff_id)].clone()) }
+    if !is_same(there, parts.layers) {
+        bytes = std.bytes.Bytes.new()
+        bytes.push_str(new_manifest(parts, there))
+    }
+    let part = SavedPart.new(kind_of(bytes.view_of()), bytes, .Some(v.platform.clone()))
+    put_manifest(mut plan.registry, mut web, if alone { r.tag } else { part.digest }, bytes)?
+    web.close()
+    part
+}
+
+priv fn Line.begin(mut l: Line, count: u64) {
+    l.next = 0
+    l.sent = []
+    for _ in 0..count { l.sent.push(std.Default.default()) }
+}
+
+/// Adds a layer, which was `part` when the image came here.
+priv fn Plan.add(mut p: Plan, diff_id: str, part: oci.Descriptor) needs { std.sys.Fs } {
+    let known: Vec<Packed> = [Packed { part: part.clone(), places: [] }]
+    for k in read_packed(diff_id) {
+        if k.part.digest == part.digest { known[0].places = k.places.clone() } else if known.len() < KNOWN_MAX { known.push(k.clone()) }
+    }
+    for k in known {
+        if p.source(k) is .Some(path) && p.registry.scopes.len() <= SOURCES_MAX {
+            let scope = "repository:$path:pull"
+            if !p.registry.scopes.contains(scope) { p.registry.scopes.push(scope) }
+        }
+    }
+    p.layers.push(diff_id.clone())
+    p.known.push(known)
+}
+
+/// Another repository of the same registry that has an archive.
+fn Plan.source(p: Plan, k: Packed) -> Option<str> {
+    for place in k.places {
+        if place != p.place && (try place.strip_prefix("${p.domain}/")) is .Ok(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn Plan.find(p: Plan, diff_id: str) -> u64 {
+    let n: u64 = 0
+    while p.layers[n] != diff_id { n += 1 }
+    n
+}
+
+priv fn is_same(a: [oci.Descriptor], b: [oci.Descriptor]) -> bool {
+    for n in 0..a.len {
+        if a[n].digest != b[n].digest { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NewManifest {
+    schema_version: u32
+    media_type: str
+    config: oci.Descriptor
+    layers: Vec<oci.Descriptor>
+    @std.Json(omit_empty: true)
+    annotations: Map<str, str>
+}
+
+/// The manifest of an image with other archives of the same layers.
+fn new_manifest(old: oci.Manifest, layers: [oci.Descriptor]) -> str {
+    let out = NewManifest { schema_version: 2, media_type: oci.MANIFEST, config: old.config.clone(), layers: [], annotations: old.annotations.clone() }
+    out.config.media_type = oci.CONFIG
+    for l in layers {
+        let part = l.clone()
+        // Docker's own types mean the same, but don't go with this kind of manifest.
+        if part.media_type.starts_with("application/vnd.docker.") { part.media_type = if part.media_type.ends_with("gzip") { oci.PACKED_LAYER } else { oci.PLAIN_LAYER } }
+        out.layers.push(part)
+    }
+    std.json.encode(out)
+}
+
+/// Whether the repository has something.
+priv fn has_blob(mut r: Registry, mut web: Web, digest: str) -> bool needs { linux.Sys } fails { Problem } {
+    let url = "${r.url}/blobs/$digest"
+    let reply = r.ask(mut web, "HEAD", url, [], [])?
+    let _ = web.read_all(mut reply)?
+    // Some don't say so themselves, and point at where it is.
+    reply.status >= 200 && reply.status < 400
+}
+
+/// Finds out where an upload should go. `.None` when it isn't necessary, because the registry took what
+/// `mount` says from another repository.
+priv fn start_upload(mut r: Registry, mut web: Web, mount: str) -> Option<str> needs { linux.Sys } fails { Problem } {
+    let url = "${r.url}/blobs/uploads/$mount"
+    let reply = r.ask(mut web, "POST", url, [], [])?
+    let said = web.read_all(mut reply)?
+    match reply.status {
+        201 if !mount.is_empty() => .None
+        202 => .Some(resolve(url, reply.fields.get("location") ?? fail problem(500, "the registry doesn't say where to upload")))
+        _ => fail r.refusal(reply.status, said.view_of())
+    }
+}
+
+/// Ends an upload with what's left of it.
+priv fn finish_upload(mut r: Registry, mut web: Web, at: str, digest: str, rest: [u8]) needs { linux.Sys } fails { Problem } {
+    let url = "$at${if at.contains("?") { "&" } else { "?" }}digest=sha256%3A${hex_of(digest)}"
+    let reply = r.ask(mut web, "PUT", url, [("content-type", "application/octet-stream")], rest)?
+    let said = web.read_all(mut reply)?
+    if reply.status >= 300 { fail r.refusal(reply.status, said.view_of()) }
+}
+
+/// Sends layers as long as there are any.
+priv fn push_some(plan: Plan, line: std.sync.Mutex<Line>) needs { linux.Sys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let registry = plan.registry.clone()
+    let web = Web.new()
+    while line.with({ mut l => l.take() }) is .Some(n) {
+        let got = try push_layer(plan, line, mut registry, mut web, n)
+        line.with { mut l => l.keep(n, got) }
+    }
+    web.close()
+}
+
+/// Marks a problem that isn't the network's, so trying again wouldn't help.
+const HOPELESS: u16 = 501
+
+priv fn push_layer(plan: Plan, line: std.sync.Mutex<Line>, mut registry: Registry, mut web: Web, n: u64) -> oci.Descriptor
+    needs { linux.Sys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { Problem }
+{
+    let diff_id = plan.layers[n]
+    for attempt in 1u64..5 {
+        let got = try place_layer(plan, line, mut registry, mut web, n)
+        match move got {
+            .Ok(part) => {
+                note_packed(diff_id, part, plan.place)
+                return part
+            }
+            .Err(p) => {
+                if p.status < 500 || p.status == HOPELESS { fail p }
+                web.close()
+                report(line, "Retrying in $attempt seconds", "{}", diff_id)?
+                std.sys.Clock.sleep(std.time.seconds(attempt.cast_signed()))
+            }
+        }
+    }
+    place_layer(plan, line, mut registry, mut web, n)?
+}
+
+/// Gets a layer into the repository in the quickest way there is.
+priv fn place_layer(plan: Plan, line: std.sync.Mutex<Line>, mut registry: Registry, mut web: Web, n: u64) -> oci.Descriptor
+    needs { linux.Sys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { Problem }
+{
+    let diff_id = plan.layers[n]
+    for k in plan.known[n] {
+        if !has_blob(mut registry, mut web, k.part.digest)? { continue }
+        report(line, "Layer already exists", "{}", diff_id)?
+        return k.part.clone()
+    }
+    let at = ""
+    for k in plan.known[n] {
+        let from = plan.source(k) ?? continue
+        let mount = "?mount=sha256%3A${hex_of(k.part.digest)}&from="
+        std.enc.push_percent(mut mount, from, .Component)
+        // Not every registry can do this, or lets us.
+        let got = try start_upload(mut registry, mut web, mount)
+        match got {
+            .Ok(.None) => {
+                report(line, "Mounted from $from", "{}", diff_id)?
+                return k.part.clone()
+            }
+            .Ok(.Some(place)) => at = place.clone()
+            .Err(p) => if p.status == CUT { fail problem(500, p.why) }
+        }
+        break
+    }
+    if at.is_empty() { at = start_upload(mut registry, mut web, "")? ?? "" }
+    let part = send_layer(plan, line, mut registry, mut web, at, diff_id)?
+    report(line, "Pushed", "{}", diff_id)?
+    part
+}
+
+/// Packs a layer and sends it. Several parts are packed at once, each as if it were a file of its own: gzip
+/// allows that, and everybody can read it.
+priv fn send_layer(plan: Plan, line: std.sync.Mutex<Line>, mut registry: Registry, mut web: Web, place: str, diff_id: str) -> oci.Descriptor
+    needs { linux.Sys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { Problem }
+{
+    let from = Rebuilder.new(diff_id) ?? fail problem(HOPELESS, "Layer ${short_id(diff_id)} is from an earlier Vial. Pull the image again, and then push it")
+    defer from.close()
+    let parts: Vec<Part> = []
+    for _ in 0..std.num.min(std.tasks.Tasks.width(), PACKED_AT_ONCE) { parts.push(Part { raw: [], packed: [] }) }
+    let at = place.clone()
+    let hash = std.crypto.Sha256.new()
+    let whole = std.bytes.Bytes.new()
+    let (done, size, shown): (u64, u64, u64) = (0, 0, 0)
+    let (more, started) = (true, false)
+    while more {
+        let used: u64 = 0
+        while more && used < parts.len() {
+            parts[used].raw.clear()
+            let got = try from.next(mut parts[used].raw)
+            match got {
+                .Ok(any) => more = any
+                .Err(p) => fail problem(HOPELESS, p.why)
+            }
+            done += parts[used].raw.len()
+            used += 1
+        }
+        std.tasks.par_for_chunks_mut(mut parts.slice_mut(0, used), 1) { _, mut some => pack_all(mut some) }
+        if more && !started {
+            web.start("PATCH", at, registry.with_pass(at, [("content-type", "application/octet-stream")]))?
+            started = true
+        }
+        for i in 0..used {
+            hash.update(parts[i].packed)
+            size += parts[i].packed.len()
+            if started { web.send(parts[i].packed)? } else { whole.push_bytes(parts[i].packed) }
+        }
+        let now = std.sys.Clock.now()
+        if now - shown > SHOW_EVERY {
+            shown = now
+            // When another layer failed, this one is no longer needed.
+            if line.with({ l => l.failed is .Some(_) }) { fail problem(HOPELESS, "") }
+            report(line, "Pushing", "{\"current\":$done,\"total\":${from.archive.size}}", diff_id)?
+        }
+    }
+    if started {
+        let reply = web.finish("PATCH", at)?
+        let said = web.read_all(mut reply)?
+        if reply.status == 401 {
+            // The permission ran out on the way.
+            registry.pass = ""
+            fail problem(500, "the registry wants us to sign in again")
+        }
+        if reply.status >= 300 { fail registry.refusal(reply.status, said.view_of()) }
+        at = resolve(at, reply.fields.get("location") ?? at)
+    }
+    let digest = oci.finish_digest(mut hash)
+    finish_upload(mut registry, mut web, at, digest, whole.view_of())?
+    oci.Descriptor { media_type: oci.PACKED_LAYER, digest, size, annotations: Map.new(), platform: .None }
+}
+
+/// How many parts of about a megabyte a layer is packed in at once.
+const PACKED_AT_ONCE: u64 = 16
+/// What the `gzip` command does too. More takes much longer, and hardly makes it smaller.
+const PACK_LEVEL: u8 = 6
+
+/// A piece of a layer, before and after.
+priv struct Part { raw: Vec<u8>, packed: Vec<u8> }
+
+priv fn pack_all(mut parts: [Part]) {
+    for p in mut parts {
+        let packed = std.mem.take(mut p.packed)
+        packed.clear()
+        let _ = std.compress.gzip.compress_level_into(p.raw, PACK_LEVEL, mut packed)
+        p.packed = packed
+    }
+}
+
+@derive(std.Json)
+priv struct Refusals {
+    @std.Json(omit_empty: true)
+    errors: Vec<Refusal>
+}
+
+@derive(std.Json)
+priv struct Refusal {
+    @std.Json(omit_empty: true)
+    code: str
+    @std.Json(omit_empty: true)
+    message: str
+}
+
+/// Why the registry didn't do something, in its own words if it has any.
+fn Registry.refusal(r: Registry, status: u16, said: [u8]) -> Problem {
+    if status == 401 { return r.denied() }
+    let is_final = status < 500 && status != 404 && status != 408 && status != 429
+    let why = "${host_of(r.url)} answered with $status"
+    if (try oci.read_json<Refusals>(said)) is .Ok(list) && !list.errors.is_empty() {
+        let first = list.errors[0]
+        if !first.message.is_empty() { why = "${http1.lower(first.code)}: ${first.message}" }
+    }
+    problem(if is_final { HOPELESS } else { 500 }, why)
+}

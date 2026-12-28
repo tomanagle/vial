@@ -1,0 +1,172 @@
+namespace engine
+
+// The agent is a program of its own that joins the containers' networks to the Mac's. We tell it who
+// is where. See `guest/agent`.
+
+struct Agent {
+    pid: i32
+    talk: Watched
+    ready: bool
+    /// What it hasn't taken yet.
+    output: std.bytes.Bytes
+    /// The number of the last table that we sent, and of the last one that it knows.
+    table: u64
+    heard: u64
+    /// What it said, until the line ends.
+    line: std.bytes.Bytes
+}
+
+fn Agent.new() -> Agent { Agent { pid: 0, talk: CLOSED, ready: false, output: std.bytes.Bytes.new(), table: 0, heard: 0, line: std.bytes.Bytes.new() } }
+
+fn Engine.start_agent(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    let (ours, theirs) = linux.talk() ?? return
+    e.agent = Agent.new()
+    e.agent.talk.fd = ours
+    e.agent.pid = linux.start_program(["/bin/agent"], [], [theirs, 2, 2]) ?? 0
+    let _ = linux.Sys.close(theirs)
+    if e.agent.pid == 0 { std.sys.Stdio.eprintln("engine: could not start the agent") }
+}
+
+/// Containers with a network can only start once the agent looks after it. That's a matter of
+/// milliseconds after the VM started.
+fn Engine.wait_for_agent(mut e: Engine) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if e.agent.ready { return }
+    if e.agent.pid == 0 { e.start_agent() }
+    let word: [u8; 16] = [0; 16]
+    let size = linux.Sys.read(e.agent.talk.fd, mut word) ?? 0
+    if size <= 0 { fail problem(500, "the VM's network doesn't work") }
+    linux.never_wait(e.agent.talk.fd) ?? fail problem(500, "could not talk to the VM's network")
+    e.agent.ready = true
+}
+
+/// Reads what the agent said, or that it's gone.
+fn Engine.agent_ready(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    let part: [u8; 4096] = [0; 4096]
+    loop {
+        let got = try linux.Sys.read(e.agent.talk.fd, mut part)
+        match got {
+            .Ok(0) => break
+            .Ok(size) => e.agent.line.push_bytes(part[0..size.to_u64()])
+            .Err(_) => {
+                e.hear_agent()
+                return
+            }
+        }
+    }
+    e.agent.talk = e.drop_watched(e.agent.talk)
+}
+
+/// Does what there is to do about each line, in the order that they came in.
+priv fn Engine.hear_agent(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    let said = std.mem.take(mut e.agent.line)
+    let from: u64 = 0
+    for at in 0..said.len() {
+        if said.byte(at) != '\n' { continue }
+        let whole = std.text.from_utf8_lossy(said.view_range(from, at))
+        from = at + 1
+        let line = whole.split_once(" ") ?? continue
+        let number = std.num.parse_u64(line.after) ?? continue
+        match line.before {
+            "ok" => {
+                e.agent.heard = number
+                for p in 0..e.projects.len() { e.fall_asleep(p) }
+            }
+            // It couldn't tell us if something reached them now.
+            "failed" => for p in 0..e.projects.len() { if e.projects[p].rest != .Awake { e.need_project(p) } }
+            "used" => e.reached(number.to_u32())
+            _ => {}
+        }
+    }
+    e.agent.line.push_bytes(said.view_range(from, said.len()))
+}
+
+/// Starts the agent again when it ended by accident. The connections it had are lost.
+fn Engine.agent_over(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    std.sys.Stdio.eprintln("engine: the agent ended; starting it again")
+    let was_ready = e.agent.ready
+    // Nobody would tell us that something reached them.
+    for p in 0..e.projects.len() { if e.projects[p].rest != .Awake { e.need_project(p) } }
+    let _ = e.drop_watched(e.agent.talk)
+    e.agent = Agent.new()
+    // One that can't even start won't do better the next time. A container that needs it tries again.
+    if !was_ready || e.stopping { return }
+    e.start_agent()
+    if (try e.wait_for_agent()) is .Ok(_) { e.tell_agent() }
+}
+
+// What the agent hears about networks.
+
+@derive(std.Json)
+struct Report {
+    networks: Vec<NetworkReport>
+    members: Vec<MemberReport>
+    /// Where the network of containers with `--network host` is, once there is one.
+    host: str
+    number: u64
+    sleepers: Vec<SleeperReport>
+}
+
+/// A project that sleeps, or would. All of its links have the same group.
+@derive(std.Json)
+struct SleeperReport { group: u32, containers: Vec<u64>, asleep: bool }
+
+/// Among a project's containers, this stands for the network of those with `--network host`.
+const ON_HOST: u64 = 0xfffffffe
+
+@derive(std.Json)
+struct NetworkReport { name: str, subnet: str, gateway: str, internal: bool }
+
+@derive(std.Json)
+struct MemberReport { container: u64, network: u64, ip: str, names: Vec<str>, asks_others: bool, links: Vec<LinkReport>, inside: str }
+
+/// What only this container calls another one.
+@derive(std.Json)
+struct LinkReport { name: str, ip: str }
+
+/// Tells the agent about all networks and who is on them. It hears this before anything that a
+/// container which starts after this sends.
+fn Engine.tell_agent(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    if !e.agent.ready { return }
+    e.agent.table += 1
+    let report = Report { networks: [], members: [], number: e.agent.table, sleepers: e.sleepers(), host: e.network_path(e.host_net) }
+    for n in 0..e.networks.len() {
+        if e.networks[n].gone || e.networks[n].link == 0 { continue }
+        let s = e.networks[n].saved
+        let at = report.networks.len()
+        report.networks.push(NetworkReport { name: s.name.clone(), subnet: s.subnet.clone(), gateway: s.gateway.clone(), internal: s.internal })
+        for (c, i) in e.members_of(n) {
+            let p = e.containers[c].saved.endpoints[i]
+            let names = if s.name == DEFAULT { [] } else { e.containers[c].names_on(p) }
+            let links: Vec<LinkReport> = []
+            for (name, _, ip) in e.linked(c, i) { links.push(LinkReport { name: name.clone(), ip: linux.show_ip(ip) }) }
+            report.members.push(MemberReport { container: c, network: at, ip: linux.show_ip(p.ip), names, asks_others: !e.containers[c].terms.dns.is_empty(), links, inside: if e.containers[c].saved.machine { e.network_path(e.containers[c].net) } else { "" } })
+        }
+    }
+    e.agent.output.push_str(std.json.encode(report))
+    e.agent.output.push_byte('\n')
+    e.feed_agent()
+}
+
+/// Where others find a network that we have open.
+priv fn Engine.network_path(_: Engine, net: i32) -> str needs { linux.Sys } { if net < 0 { "" } else { "/proc/${linux.Sys.getpid()}/fd/$net" } }
+
+/// Everything that others on the network can call a container.
+fn Container.names_on(c: Container, p: Endpoint) -> Vec<str> {
+    let out: Vec<str> = [c.saved.name.clone()]
+    for name in p.aliases {
+        if !out.contains(name) { out.push(name.clone()) }
+    }
+    let short = c.saved.id[0..12].clone()
+    if !out.contains(short) { out.push(short) }
+    out
+}
+
+fn Engine.feed_agent(mut e: Engine) needs { linux.Sys } {
+    while e.agent.ready && !e.agent.output.is_empty() {
+        let got = try linux.Sys.write(e.agent.talk.fd, e.agent.output.view_of())
+        match got {
+            .Ok(size) => e.agent.output.consume(size.to_u64())
+            .Err(_) => return
+        }
+    }
+}

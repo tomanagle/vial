@@ -1,0 +1,52 @@
+namespace engine
+
+test "durations read like Docker's" {
+    let all = ""
+    for s in [0i64, 1, 59, 60, 119, 120, 3599, 5399, 5400, 172799, 604800, 1209600, 5184000, 63072000] { all.push("${duration_words(s)}, ") }
+    assert all == "Less than a second, 1 second, 59 seconds, About a minute, About a minute, 2 minutes, 59 minutes, About an hour, 2 hours, 2 days, 7 days, 2 weeks, 2 months, 2 years, "
+}
+
+test "commands are quoted where it matters" {
+    assert command_words(["sh", "-c", "echo 'a b'", ""]) == "sh -c 'echo '\\''a b'\\''' ''"
+}
+
+test "times" {
+    assert time_words(0) == "0001-01-01T00:00:00Z"
+    assert time_words(1798005924284733483) == "2026-12-23T06:05:24.284733483Z"
+    assert read_time("1798005924.28") == .Some(1798005924280000000) && read_time("7") == .Some(7000000000)
+    for text in ["", "x", "1.x", "1.12345678é", "1.é", "99999999999999999", "99999999999999999999"] { assert read_time(text) is .None }
+}
+
+test "signals have names and numbers" {
+    assert signal_number("SIGTERM") == .Some(15) && signal_number("kill") == .Some(9) && signal_number("15") == .Some(15)
+    assert signal_number("SIGSYS") == .Some(31) && signal_number("0") is .None && signal_number("SIGX") is .None
+    assert signal_number("SIGRTMIN+3") == .Some(37) && signal_number("rtmin") == .Some(34) && signal_number("RTMIN+15") == .Some(49)
+    assert signal_number("SIGRTMAX-14") == .Some(50) && signal_number("SIGRTMAX") == .Some(64) && signal_number("SIGCLD") == .Some(17)
+    assert signal_number("RTMIN+16") is .None && signal_number("RTMAX-15") is .None && signal_number("RTMIN+") is .None && signal_number("RTMIN+-3") is .None
+}
+
+test "log lines come back with their stream and time" {
+    let written = std.bytes.Bytes.new()
+    push_record(mut written, .Output, "one\n", 1798005924284733483)
+    push_record(mut written, .Errors, "two\n", 1798005925000000000)
+    push_record(mut written, .Output, "end", 1798005926000000000)
+    let r = LogReader { fd: -1, at: 0, end: 0, over: false, output: true, errors: true, times: false, follow: false, since: 0, until: 0 }
+    assert shown(mut r, written, false) == "one\ntwo\nend"
+    assert shown(mut r, written, true) == "\u{1}\0\0\0\0\0\0\u{4}one\n\u{2}\0\0\0\0\0\0\u{4}two\n\u{1}\0\0\0\0\0\0\u{3}end"
+    r.errors = false
+    r.times = true
+    r.until = 1798005925000000000
+    assert shown(mut r, written, false) == "2026-12-23T06:05:24.284733483Z one\n"
+    r.since = 1798005925000000000
+    r.until = 0
+    assert shown(mut r, written, false).ends_with("Z end")
+    // A record that isn't all there yet waits.
+    let out = std.bytes.Bytes.new()
+    assert r.show(written.view_range(0, 30), false, mut out) == 24
+}
+
+fn shown(mut r: LogReader, written: std.bytes.Bytes, framed: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = r.show(written.view_of(), framed, mut out)
+    out.into_str_lossy()
+}

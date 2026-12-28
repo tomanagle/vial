@@ -1,0 +1,149 @@
+namespace engine
+
+/// A download that's going on, in a process of its own.
+struct Pull {
+    busy: bool
+    /// Who asked for it, or `NOBODY` when it's for us.
+    client: u64
+    pid: i32
+    from: Watched
+    said: std.bytes.Bytes
+    /// The name as people write it.
+    name: str
+    /// Whether the client got the start of its answer.
+    answered: bool
+}
+
+/// Starts a download for client `n`, or for us.
+fn Engine.start_pull(mut e: Engine, n: u64, name: str, platform: str, move login: Login) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let parsed = try oci.Reference.parse(name)
+    let r = match parsed {
+        .Ok(r) => r.clone()
+        .Err(why) => fail problem(400, why.why)
+    }
+    let job = PullJob { name: r.full(), platform: read_platform(platform)?, login }
+    let (input, ours) = linux.pipe() ?? fail problem(500, "could not make a pipe")
+    let (from, output) = linux.pipe() ?? {
+        for fd in [input, ours] { let _ = linux.Sys.close(fd) }
+        fail problem(500, "could not make a pipe")
+    }
+    let got = try {
+        linux.never_wait(from)?
+        let pid = linux.start_program([SELF, "pull"], [], [input, output, 2])?
+        // A pipe holds far more than this.
+        linux.write_all(ours, std.json.encode(job))?
+        pid
+    }
+    for fd in [input, ours, output] { let _ = linux.Sys.close(fd) }
+    let pid = match got {
+        .Ok(pid) => pid
+        .Err(_) => {
+            let _ = linux.Sys.close(from)
+            fail problem(500, "could not start a download")
+        }
+    }
+    let p = Pull { busy: true, client: n, pid, from: Watched { fd: from, watching: 0 }, said: std.bytes.Bytes.new(), name: r.short(), answered: false }
+    let at = e.pulls.len()
+    for i in 0..e.pulls.len() {
+        if !e.pulls[i].busy { at = i }
+    }
+    if at == e.pulls.len() { e.pulls.push(p) } else { e.pulls[at] = p }
+    if n == NOBODY { return }
+    e.clients[n].doing = .Pull
+    e.clients[n].pull = at
+}
+
+/// Reads how a download is going. The client gets the lines as they are.
+fn Engine.pull_ready(mut e: Engine, at: u64) needs { std.sys.Host, linux.Sys } {
+    if at >= e.pulls.len() || !e.pulls[at].busy { return }
+    let fd = e.pulls[at].from.fd
+    let part: [u8; 16384] = [0; 16384]
+    loop {
+        let got = try linux.Sys.read(fd, mut part)
+        let size = match got {
+            .Ok(size) => size.to_u64()
+            .Err(why) => {
+                if why.code == linux.EAGAIN { return }
+                0
+            }
+        }
+        if size == 0 {
+            e.end_pull(at, "failed 500 the download ended unexpectedly")
+            return
+        }
+        e.pulls[at].said.push_bytes(part[0..size])
+        while next_line(mut e.pulls[at].said) is .Some(line) {
+            if line.starts_with("{") {
+                e.tell_puller(at, line)
+            } else {
+                e.end_pull(at, line)
+                return
+            }
+        }
+    }
+}
+
+priv fn Engine.tell_puller(mut e: Engine, at: u64, line: str) {
+    let n = e.pulls[at].client
+    if n == NOBODY { return }
+    if !e.pulls[at].answered {
+        e.respond_slowly(n, "application/json", .Pull)
+        e.pulls[at].answered = true
+    }
+    http1.push_piece(mut e.clients[n].output, "$line\r\n")
+}
+
+/// Takes the last line: `done` and the image, or `failed`, a status and why.
+priv fn Engine.end_pull(mut e: Engine, at: u64, line: str) needs { std.sys.Host, linux.Sys } {
+    let n = e.pulls[at].client
+    let name = e.pulls[at].name.clone()
+    if n == NOBODY {
+        let image = try read_result(line)
+        e.builder_fetched(image)
+        e.forget_pull(at)
+        return
+    }
+    let got = try {
+        let image = read_result(line)?
+        let digest = image.id.clone()
+        let known = e.add_image(image) ?? fail problem(500, "could not write to the disk")
+        e.event("image", "pull", name, [("name", name[0..name.rfind(":") ?? name.len()].clone())])
+        e.tell_puller(at, "{\"status\":\"Digest: $digest\"}")
+        e.tell_puller(at, "{\"status\":\"Status: ${if known { "Image is up to date for" } else { "Downloaded newer image for" }} $name\"}")
+    }
+    if got is .Err(p) {
+        if e.pulls[at].answered {
+            let why = std.json.encode(p.why)
+            e.tell_puller(at, "{\"errorDetail\":{\"message\":$why},\"error\":$why}")
+        } else {
+            e.refuse(n, p)
+        }
+    }
+    if e.pulls[at].answered { e.finish_response(n) }
+    e.forget_pull(at)
+}
+
+/// The image that a download brought.
+priv fn read_result(line: str) -> Image fails { Problem } {
+    let json = line.strip_prefix("done ") ?? {
+        let rest = (line.strip_prefix("failed ") ?? line.clone()).split_once(" ") ?? fail problem(500, "the download ended unexpectedly")
+        fail problem(std.num.parse_u16(rest.before) ?? 500, rest.after)
+    }
+    std.json.decode<Image>(json) ?? fail problem(500, "the download ended unexpectedly")
+}
+
+priv fn Engine.forget_pull(mut e: Engine, at: u64) needs { std.sys.Host, linux.Sys } {
+    let _ = e.drop_watched(e.pulls[at].from)
+    e.pulls[at].busy = false
+    // A failed one leaves layers behind.
+    e.unused = true
+}
+
+/// Ends a download that nobody waits for any more. Its own processes end with it.
+fn Engine.cancel_pull(mut e: Engine, at: u64) needs { std.sys.Host, linux.Sys } {
+    if !e.pulls[at].busy { return }
+    let _ = linux.Sys.kill(e.pulls[at].pid, linux.SIGKILL)
+    let _ = e.drop_watched(e.pulls[at].from)
+    e.pulls[at].busy = false
+    e.unused = true
+}

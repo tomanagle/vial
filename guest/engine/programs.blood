@@ -1,0 +1,340 @@
+namespace engine
+
+/// A program in a container, from the moment that the runtime starts it until everything it wrote has
+/// been read.
+struct Program {
+    /// Whether this entry is in use.
+    busy: bool
+    container: u64
+    /// -1 when it's the container's own program.
+    exec: i64
+    /// The runtime, until it ends.
+    helper: i32
+    /// The program itself, once the runtime said so.
+    pid: i32
+    control: Watched
+    input: Watched
+    /// With a terminal, this is where its input goes too.
+    output: Watched
+    errors: Watched
+    /// What the runtime said, up to the last whole line.
+    said: std.bytes.Bytes
+    /// Why it didn't start, with the exit status that stands for that.
+    failure: Option<(i64, str)>
+    started: bool
+    /// How the process ended.
+    ended: Option<i32>
+    terminal: bool
+    /// Which of its files controls the terminal, until we have taken it.
+    offers: Option<i32>
+    /// No program has the terminal open any more, so there's nothing to read.
+    unused: bool
+    /// Input that the program hasn't taken yet.
+    waiting: std.bytes.Bytes
+    /// No more input is coming.
+    input_ends: bool
+}
+
+/// An open file that the event loop may wait for. -1 when it's closed.
+@derive(Copy)
+struct Watched { fd: i32, watching: u8 }
+
+const CLOSED: Watched = Watched { fd: -1, watching: 0 }
+
+priv fn Program.new() -> Program {
+    Program {
+        busy: false, container: 0, exec: -1, helper: 0, pid: 0, control: CLOSED, input: CLOSED, output: CLOSED, errors: CLOSED
+        said: std.bytes.Bytes.new(), failure: .None, started: false, ended: .None, terminal: false, offers: .None, unused: false, waiting: std.bytes.Bytes.new(), input_ends: false
+    }
+}
+
+const RUNTIME: str = "/bin/runtime"
+
+/// How a program is connected to the outside.
+@derive(Copy)
+struct Streams { terminal: bool, input: bool }
+
+/// Has the runtime start a program, and returns where it is in `programs`.
+fn Engine.launch(mut e: Engine, container: u64, exec: i64, command: [str], how: Streams) -> u64 needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let p = Program.new()
+    p.busy = true
+    p.container = container
+    p.exec = exec
+    p.terminal = how.terminal
+    // The ends that the runtime gets. It passes the first three on.
+    let theirs: Vec<i32> = []
+    let got = try {
+        let null = linux.open("/dev/null", linux.O_RDWR)?
+        theirs.push(null)
+        if how.terminal {
+            theirs.push(linux.Sys.file_control(null, 1030, 0)?)
+            theirs.push(linux.Sys.file_control(null, 1030, 0)?)
+        } else {
+            if how.input {
+                let (read, write) = linux.pipe()?
+                p.input.fd = write
+                let _ = linux.Sys.close(null)
+                theirs[0] = read
+            }
+            let (output, output_end) = linux.pipe()?
+            p.output.fd = output
+            theirs.push(output_end)
+            let (errors, errors_end) = linux.pipe()?
+            p.errors.fd = errors
+            theirs.push(errors_end)
+        }
+        let (control, control_end) = linux.talk()?
+        p.control.fd = control
+        theirs.push(control_end)
+        for w in [p.input, p.output, p.errors, p.control] {
+            if w.fd >= 0 { linux.never_wait(w.fd)? }
+        }
+        p.helper = linux.start_program(command, [], theirs)?
+    }
+    for fd in theirs { let _ = linux.Sys.close(fd) }
+    if got is .Err(why) {
+        for w in [p.input, p.output, p.errors, p.control] {
+            if w.fd >= 0 { let _ = linux.Sys.close(w.fd) }
+        }
+        fail problem(500, "could not start the runtime: ${std.sys.io_of(why.code, "").kind.message()}")
+    }
+    for n in 0..e.programs.len() {
+        if !e.programs[n].busy {
+            e.programs[n] = p
+            return n
+        }
+    }
+    e.programs.push(p)
+    e.programs.len() - 1
+}
+
+fn Engine.drop_watched(mut e: Engine, w: Watched) -> Watched needs { std.sys.Host, linux.Sys } {
+    e.drop_file(w.fd, w.watching)
+    CLOSED
+}
+
+/// Reads what the runtime says about a program. See `start_container` in the runtime.
+fn Engine.control_ready(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    let fd = e.programs[n].control.fd
+    if fd < 0 { return }
+    let part: [u8; 4096] = [0; 4096]
+    loop {
+        let got = try linux.Sys.receive(fd, mut part, 0)
+        let size = match got {
+            .Ok(size) => size.to_u64()
+            .Err(why) => {
+                if why.code == linux.EAGAIN { return }
+                0
+            }
+        }
+        if size == 0 { break }
+        e.programs[n].said.push_bytes(part[0..size])
+        while next_line(mut e.programs[n].said) is .Some(line) { e.hear(n, line) }
+    }
+    e.programs[n].control = e.drop_watched(e.programs[n].control)
+    if e.programs[n].failure is .None {
+        if e.programs[n].pid == 0 {
+            e.programs[n].failure = .Some((125, "the runtime ended unexpectedly"))
+        } else {
+            e.programs[n].started = true
+            e.program_started(n)
+        }
+    }
+    e.finish_program(n)
+}
+
+/// Takes the first line out of `bytes`, once all of it is there.
+fn next_line(mut bytes: std.bytes.Bytes) -> Option<str> {
+    let end = std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), '\n')
+    if end == bytes.len() { return .None }
+    let line = std.text.from_utf8_lossy(bytes.view_range(0, end))
+    bytes.consume(end + 1)
+    .Some(line)
+}
+
+priv fn Engine.hear(mut e: Engine, n: u64, line: str) needs { std.sys.Host, linux.Sys } {
+    let words = line.split_once(" ") ?? return
+    match words.before {
+        "pid" => {
+            let pid = std.num.parse_i32(words.after) ?? return
+            e.programs[n].pid = pid
+            e.programs[n].ended = e.take_stranger(pid)
+            e.take_terminal(n)
+        }
+        "terminal" => {
+            e.programs[n].offers = .Some(std.num.parse_i32(words.after) ?? -1)
+            e.take_terminal(n)
+        }
+        "failed" => {
+            let parts = words.after.split_once(" ") ?? return
+            e.fail_program(n, std.num.parse_i64(parts.before) ?? 125, parts.after)
+        }
+        _ => {}
+    }
+}
+
+priv fn Engine.fail_program(mut e: Engine, n: u64, status: i64, why: str) needs { linux.Sys } {
+    e.programs[n].failure = .Some((status, why.clone()))
+    if e.programs[n].pid > 0 && e.programs[n].ended is .None { let _ = linux.Sys.kill(e.programs[n].pid, linux.SIGKILL) }
+}
+
+/// Takes the terminal that a new process offers, once it's known which process that is. The process says the one and its
+/// parent the other, so either can come first.
+priv fn Engine.take_terminal(mut e: Engine, n: u64) needs { linux.Sys } {
+    if e.programs[n].offers is .None || e.programs[n].pid == 0 { return }
+    let theirs = std.mem.replace(mut e.programs[n].offers, .None) ?? return
+    let got = try e.take_file_of(n, theirs)
+    // The program doesn't start without an answer. It isn't one that anyone can use.
+    if got is .Err(_) { e.fail_program(n, 125, "could not take the container's terminal") }
+}
+
+/// Gets hold of the terminal that the runtime made inside the container, and lets the program start.
+priv fn Engine.take_file_of(mut e: Engine, n: u64, theirs: i32) needs { linux.Sys } fails { std.os.Errno } {
+    let process = linux.open_process(e.programs[n].pid)?
+    let taken = try linux.take_file(process, theirs)
+    let _ = linux.Sys.close(process)
+    let fd = match taken {
+        .Ok(fd) => fd
+        .Err(why) => fail why
+    }
+    e.programs[n].output.fd = fd
+    linux.never_wait(fd)?
+    let (rows, columns) = e.size_of(n)
+    if rows > 0 && columns > 0 { linux.resize_terminal(fd, rows, columns)? }
+    linux.write_all(e.programs[n].control.fd, "\n")?
+}
+
+/// Takes in how the process ended.
+fn Engine.program_ended(mut e: Engine, n: u64, status: i32) needs { std.sys.Host, linux.Sys } {
+    e.programs[n].ended = .Some(status)
+    e.finish_program(n)
+}
+
+/// Wraps a program up once there's nothing more to hear about it.
+fn Engine.finish_program(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    if !e.programs[n].busy || e.programs[n].control.fd >= 0 || e.programs[n].helper != 0 { return }
+    if e.programs[n].pid != 0 && e.programs[n].ended is .None { return }
+    // What it wrote last is still in the pipes.
+    for stream in [Stream.Output, Stream.Errors] {
+        for _ in 0..DRAIN {
+            if !e.read_output(n, stream) { break }
+        }
+    }
+    let p = std.mem.replace(mut e.programs[n], Program.new())
+    for w in [p.input, p.output, p.errors] { let _ = e.drop_watched(w) }
+    if p.exec < 0 { e.container_over(p) } else { e.exec_over(p) }
+}
+
+/// More than a pipe can hold, in parts of `PART`. Something else may still be writing to it.
+const DRAIN: u64 = 32
+const PART: u64 = 65536
+
+fn Engine.output_ready(mut e: Engine, n: u64, stream: Stream) needs { std.sys.Host, linux.Sys } { let _ = e.read_output(n, stream) }
+
+/// Reads some of what a program wrote, for whoever is watching and for the log. Returns false when
+/// there's nothing more for now.
+priv fn Engine.read_output(mut e: Engine, n: u64, stream: Stream) -> bool needs { std.sys.Host, linux.Sys } {
+    let w = if stream == .Output { e.programs[n].output } else { e.programs[n].errors }
+    if w.fd < 0 { return false }
+    let part: [u8; 65536] = [0; 65536]
+    let got = try linux.Sys.read(w.fd, mut part)
+    let size = match got {
+        .Ok(size) => size.to_u64()
+        .Err(why) => {
+            if why.code == linux.EAGAIN || why.code == linux.EINTR { return false }
+            // A terminal says this once no program has it open.
+            0
+        }
+    }
+    if size == 0 {
+        // Closing a terminal ends the programs that belong to it, even if they don't have it open.
+        if e.programs[n].terminal {
+            e.programs[n].unused = true
+            return false
+        }
+        let _ = e.drop_watched(w)
+        if stream == .Output { e.programs[n].output = CLOSED } else { e.programs[n].errors = CLOSED }
+        return false
+    }
+    let x = e.programs[n].exec
+    e.show(e.programs[n].container, x, stream, part[0..size])
+    if x >= 0 && e.execs[x.cast_unsigned()].check {
+        let had = e.execs[x.cast_unsigned()].said.len()
+        if had < ANSWER_LONGEST { e.execs[x.cast_unsigned()].said.push_bytes(part[0..std.num.min(size, ANSWER_LONGEST - had)]) }
+    }
+    if e.programs[n].exec < 0 { e.containers[e.programs[n].container].log.add(stream, part[0..size], std.sys.Clock.wall().ns) }
+    true
+}
+
+/// Sends what a program wrote to everyone who's attached to it.
+priv fn Engine.show(mut e: Engine, container: u64, exec: i64, stream: Stream, bytes: [u8]) {
+    for n in 0..e.clients.len() {
+        if !e.clients[n].watches(container, exec) { continue }
+        let (output, errors) = e.clients[n].streams
+        if !(if stream == .Output { output } else { errors }) { continue }
+        if e.clients[n].framed { push_frame(mut e.clients[n].output, if stream == .Output { 1 } else { 2 }, bytes.len) }
+        e.clients[n].output.push_bytes(bytes)
+    }
+}
+
+/// Whether this client is attached to a program.
+fn Client.watches(c: Client, container: u64, exec: i64) -> bool {
+    c.fd >= 0 && c.doing == .Attached && !c.closing && c.container == container && c.exec == exec
+}
+
+/// Moves input from the clients to the program, as much as it takes.
+fn Engine.pass_input(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    if !e.programs[n].busy || !e.programs[n].started { return }
+    loop {
+        if e.programs[n].waiting.is_empty() { e.collect_input(n) }
+        if e.programs[n].waiting.is_empty() { break }
+        e.need(e.programs[n].container)
+        let fd = e.input_of(n)
+        let got = try linux.Sys.write(fd, e.programs[n].waiting.view_of())
+        match got {
+            .Ok(size) => e.programs[n].waiting.consume(size.to_u64())
+            .Err(why) => {
+                if why.code == linux.EAGAIN || why.code == linux.EINTR { return }
+                // It closed its input, so nobody will ever read this.
+                e.programs[n].waiting.clear()
+                e.programs[n].input = e.drop_watched(e.programs[n].input)
+            }
+        }
+    }
+    if e.programs[n].input_ends && !e.programs[n].terminal { e.programs[n].input = e.drop_watched(e.programs[n].input) }
+}
+
+fn Engine.input_of(e: Engine, n: u64) -> i32 { if e.programs[n].terminal { e.programs[n].output.fd } else { e.programs[n].input.fd } }
+
+/// Takes what clients sent for a program. When the one that gives the input is done, so is the input.
+priv fn Engine.collect_input(mut e: Engine, n: u64) {
+    let container = e.programs[n].container
+    let exec = e.programs[n].exec
+    let ends_with_client = exec >= 0 || e.containers[container].saved.setup.stdin_once
+    for c in 0..e.clients.len() {
+        if !e.clients[c].watches(container, exec) || !e.clients[c].sends_input { continue }
+        e.programs[n].waiting.push_bytes(e.clients[c].input.view_of())
+        e.clients[c].input.clear()
+        if e.clients[c].ended && ends_with_client { e.programs[n].input_ends = true }
+    }
+}
+
+/// Waits for what a program can do next. Nothing is read from it while someone who's watching is far
+/// behind.
+fn Engine.watch_program(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    if !e.programs[n].busy { return }
+    let full = false
+    for c in e.clients {
+        if c.watches(e.programs[n].container, e.programs[n].exec) && c.output.len() > FULL { full = true }
+    }
+    let waits = !e.programs[n].waiting.is_empty()
+    let w = e.programs[n].control
+    e.programs[n].control.watching = e.watch(w.fd, token(CONTROL, n), w.watching, Wish { read: true, write: false })
+    let w = e.programs[n].output
+    let live = !e.programs[n].unused
+    e.programs[n].output.watching = e.watch(w.fd, token(OUTPUT, n), w.watching, Wish { read: live && !full, write: e.programs[n].terminal && waits })
+    let w = e.programs[n].errors
+    e.programs[n].errors.watching = e.watch(w.fd, token(ERRORS, n), w.watching, Wish { read: !full, write: false })
+    let w = e.programs[n].input
+    e.programs[n].input.watching = e.watch(w.fd, token(INPUT, n), w.watching, Wish { read: false, write: waits })
+}

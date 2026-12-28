@@ -1,0 +1,183 @@
+namespace engine
+
+// Connects a client to BuildKit. Each connection has a process of its own for this, so a build with
+// gigabytes of files doesn't keep anyone else waiting.
+
+/// What the process has to do.
+@derive(std.Json)
+struct GateJob {
+    /// The connection is for BuildKit's questions, and not for the client's.
+    session: bool
+    /// The fields of the client's request.
+    about: Vec<Field>
+}
+
+@derive(std.Json)
+struct Field { name: str, value: str }
+
+/// What goes on between the two. Only one of the last two is in use.
+priv struct Passage {
+    session: bool
+    gate: buildkit.Gate
+    tunnel: buildkit.Tunnel
+    client: Side
+    builder: Side
+}
+
+@derive(Copy)
+priv struct Side { fd: i32, ended: bool, watching: u8 }
+
+/// How long BuildKit may take to start.
+const BUILDER_PATIENCE_MS: u64 = 60000
+/// When this much waits for one side, we stop listening to the other.
+const GATE_FULL: u64 = 1048576
+const GATE_CLIENT: u64 = 0
+const GATE_BUILDER: u64 = 1
+
+fn gate() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let (errand, early) = read_errand<BuilderErrand>()?
+    let job = errand.job<GateJob>()?
+    let builder = reach_builder(errand.builder)?
+    let hello = std.bytes.Bytes.new()
+    let fields = usual_fields()
+    fields.push(("Connection", "Upgrade"))
+    fields.push(("Upgrade", "h2c"))
+    http1.push_response(mut hello, 101, fields)
+    linux.send_all(LENT, hello.view_of()) ?? fail problem(CUT, "")
+    let about: Vec<(str, str)> = []
+    for f in job.about { about.push((f.name.clone(), f.value.clone())) }
+    let p = Passage {
+        session: job.session, gate: buildkit.Gate.new(buildkit.Depot { address: errand.depot.clone() }), tunnel: buildkit.Tunnel.new(about)
+        client: Side { fd: LENT, ended: false, watching: 0 }, builder: Side { fd: builder, ended: false, watching: 0 }
+    }
+    let got = try p.carry(early.view_of())
+    if got is .Err(e) && !e.why.is_empty() { std.sys.Stdio.eprintln("engine: a connection to BuildKit broke: ${e.why}") }
+    // There's no HTTP on this connection any more, so it ends here.
+    fail problem(CUT, "")
+}
+
+/// Waits until BuildKit answers.
+fn reach_builder(pid: i32) -> i32 needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let start = std.sys.Clock.now()
+    loop {
+        if (try linux.call_program("$BUILDER_RUN/buildkitd.sock")) is .Ok(fd) { return fd }
+        if !(std.sys.Fs.exists("/proc/$pid") ?? true) { fail problem(500, "BuildKit ended unexpectedly") }
+        if std.sys.Clock.now() - start > BUILDER_PATIENCE_MS * 1000000 { fail problem(500, "BuildKit doesn't answer") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Carries everything until one of the two has had enough.
+priv fn Passage.carry(mut p: Passage, early: [u8]) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    for fd in [p.client.fd, p.builder.fd] { linux.never_wait(fd) ?? fail problem(CUT, "") }
+    let poller = std.sys.Poll.open() ?? fail problem(500, "could not wait for events")
+    let events: Vec<std.sys.PollEvent> = []
+    let part = std.bytes.Bytes.zeroed(IN_ONE_GO)
+    p.hear_client(early)?
+    loop {
+        while p.gate.next_solve() is .Some((id, asked)) {
+            p.gate.send_solve(id, asked, servable_images(), random_hex(8)) ?? fail problem(500, "a request to build something isn't valid")
+        }
+        if p.session {
+            send_some(p.client.fd, mut p.tunnel.to_client)?
+            send_some(p.builder.fd, mut p.tunnel.talk.to_builder)?
+        } else {
+            send_some(p.client.fd, mut p.gate.to_client)?
+            send_some(p.builder.fd, mut p.gate.to_builder)?
+        }
+        let (for_client, for_builder) = p.waiting()
+        // Someone who builds and hangs up wants it to stop. A session only ends once BuildKit agrees.
+        if p.client.ended && !p.session || (p.builder.ended || p.tunnel.talk.over) && for_client == 0 { return }
+        p.client.watch(mut poller, GATE_CLIENT, Wish { read: for_builder < GATE_FULL, write: for_client > 0 })?
+        p.builder.watch(mut poller, GATE_BUILDER, Wish { read: for_client < GATE_FULL, write: for_builder > 0 })?
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None) ?? fail problem(500, "could not wait for events")
+        for v in events {
+            if !v.readable && !v.hangup && !v.error { continue }
+            let side = if v.token.raw == GATE_CLIENT { p.client } else { p.builder }
+            let got = try linux.Sys.receive(side.fd, mut part.slice_mut(0, IN_ONE_GO), 0)
+            let size = match got {
+                .Ok(size) => size.to_u64()
+                .Err(why) => {
+                    if why.code == linux.EAGAIN { continue }
+                    fail problem(CUT, "")
+                }
+            }
+            if v.token.raw == GATE_CLIENT {
+                p.client.ended = size == 0
+                if size > 0 { p.hear_client(part.view_range(0, size))? } else if p.session { p.tunnel.talk.finish() }
+            } else {
+                p.builder.ended = size == 0
+                p.hear_builder(part.view_range(0, size))?
+            }
+        }
+    }
+}
+
+priv fn Passage.hear_client(mut p: Passage, bytes: [u8]) fails { Problem } {
+    if p.session { p.tunnel.hear_client(bytes) } else { p.gate.hear_client(bytes) ?? fail problem(500, "the client doesn't speak HTTP/2") }
+}
+
+priv fn Passage.hear_builder(mut p: Passage, bytes: [u8]) fails { Problem } {
+    if p.session {
+        p.tunnel.hear_builder(bytes) ?? fail problem(500, "it doesn't speak HTTP/2")
+    } else {
+        p.gate.hear_builder(bytes) ?? fail problem(500, "it doesn't speak HTTP/2")
+    }
+}
+
+/// How much waits for each side.
+priv fn Passage.waiting(p: Passage) -> (u64, u64) {
+    if p.session { (p.tunnel.to_client.len(), p.tunnel.talk.unsent()) } else { (p.gate.to_client.len(), p.gate.to_builder.len()) }
+}
+
+/// Sends as much as the connection takes.
+priv fn send_some(fd: i32, mut output: std.bytes.Bytes) needs { linux.Sys } fails { Problem } {
+    let sent: u64 = 0
+    while sent < output.len() {
+        let got = try linux.Sys.send(fd, output.view_range(sent, output.len()), linux.MSG_NOSIGNAL)
+        match got {
+            .Ok(size) => sent += size.to_u64()
+            .Err(why) => {
+                if why.code == linux.EAGAIN { break }
+                fail problem(CUT, "")
+            }
+        }
+    }
+    if sent > 0 { output.consume(sent) }
+}
+
+priv fn Side.watch(mut s: Side, mut poller: std.sys.Poller, id: u64, wish: Wish) needs { std.sys.Host } fails { Problem } {
+    let now: u8 = (if wish.read && !s.ended { 1 } else { 0 }) | (if wish.write { 2 } else { 0 })
+    if now == s.watching { return }
+    let interest = std.sys.Interest.empty()
+    if now & 1 != 0 { interest = interest.with(.Readable) }
+    if now & 2 != 0 { interest = interest.with(.Writable) }
+    let t = std.sys.Token { raw: id }
+    let got = try {
+        if now == 0 {
+            std.sys.Poll.deregister(mut poller, s.fd)?
+        } else if s.watching == 0 {
+            std.sys.Poll.register(mut poller, s.fd, t, interest)?
+        } else {
+            std.sys.Poll.modify(mut poller, s.fd, t, interest)?
+        }
+    }
+    if got is .Err(_) { fail problem(500, "could not wait for events") }
+    s.watching = now
+}
+
+/// The images that the depot can hand out.
+priv fn servable_images() -> Vec<buildkit.Local> needs { std.sys.Fs, std.sys.Stdio, linux.Sys } {
+    let out: Vec<buildkit.Local> = []
+    for i in saved_images() {
+        let whole = !i.names.is_empty()
+        for diff_id in i.all_layers() { whole = whole && is_whole(diff_id) }
+        if !whole { continue }
+        let origin = if i.built { "" } else { i.digests.get(0) ?? "" }
+        let platforms: Vec<oci.Platform> = []
+        for v in i.versions() { platforms.push(v.platform.clone()) }
+        for name in i.names { out.push(buildkit.Local { name: name.clone(), origin: origin.clone(), platforms: platforms.clone(), digest: i.plain.clone() }) }
+    }
+    out
+}

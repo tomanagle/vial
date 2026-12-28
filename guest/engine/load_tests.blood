@@ -1,0 +1,22 @@
+namespace engine
+
+test "what an archive of an image has in it" {
+    let tar = std.bytes.Bytes.new()
+    oci.push_entry(mut tar, plain_entry("a/b", 0, 0o644))
+    assert is_archive(tar.view_of()) && is_archive(b"\x1f\x8b\x08") && is_archive(b"\x28\xb5\x2f\xfd\x00")
+    let zeros: [u8; 512] = [0; 512]
+    assert is_archive(zeros) && !is_archive(zeros[0..100])
+    assert !is_archive(b"{\"a\":1}") && !is_archive(b"1.0") && !is_archive(b"")
+}
+
+fn an_image(id: str) -> Image { Image { id: id.clone(), config: "sha256:cc", ..std.Default.default() } }
+
+test "an image with several names is saved once" {
+    let job = SaveJob { images: [] }
+    job.add(an_image("sha256:aa"), "docker.io/library/x:1")
+    job.add(an_image("sha256:bb"), "")
+    job.add(an_image("sha256:aa"), "docker.io/library/x:2")
+    job.add(an_image("sha256:aa"), "docker.io/library/x:2")
+    assert job.images.len() == 2 && job.images[0].names == ["docker.io/library/x:1", "docker.io/library/x:2"] && job.images[1].names.is_empty()
+    assert is_number_of(an_image("sha256:aabb"), "aab") && is_number_of(an_image("sha256:aabb"), "sha256:cc") && !is_number_of(an_image("sha256:aabb"), "bb")
+}

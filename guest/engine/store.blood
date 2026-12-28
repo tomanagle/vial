@@ -1,0 +1,124 @@
+namespace engine
+
+// Everything we keep is on the VM's data disk. Files are written next to where they go and then
+// renamed, so there's never half of one.
+
+const DATA: str = "/data"
+
+/// A link to it, for those who look where Docker has its files.
+const DOCKER_ROOT: str = "/var/lib/docker"
+/// What images are made of besides layers: indexes, manifests and configs, by checksum.
+const DOCUMENTS: str = "/data/images/documents"
+/// One file for each image we have.
+const IMAGES: str = "/data/images"
+/// Unpacked layers, by the checksum of their contents. Images share them.
+const LAYERS: str = "/data/layers"
+/// For every archive that a layer came in, by its checksum, the checksum of its contents.
+const BLOBS: str = "/data/images/blobs"
+const CONTAINERS: str = "/data/containers"
+/// What's here gets deleted in the background.
+const TRASH: str = "/data/trash"
+
+/// An image that's ready to use.
+@derive(std.Json, Default)
+struct Image {
+    /// The checksum of what its name stood for in the registry, which is often an index.
+    id: str
+    /// In full and with their tag, such as `docker.io/library/alpine:latest`.
+    names: Vec<str>
+    /// In full and with their checksum, such as `docker.io/library/alpine@sha256:…`.
+    digests: Vec<str>
+    /// The kind of computer that the following is for.
+    @std.Json(default: true)
+    platform: oci.Platform
+    manifest: str
+    config: str
+    /// The checksums of the unpacked layers. The bottom one comes first.
+    layers: Vec<str>
+    /// Bytes to download, and bytes in files after that.
+    download: u64
+    unpacked: u64
+    /// The same image for other kinds of computer.
+    @std.Json(omit_empty: true)
+    more: Vec<Version>
+    /// Checksums of what else belongs to it, such as what's said about how it was built.
+    @std.Json(omit_empty: true)
+    others: Vec<str>
+    /// It was built here, so perhaps nobody else has it.
+    @std.Json(default: true)
+    built: bool
+    /// The checksum of what builds get when they start from it.
+    @std.Json(omit_empty: true)
+    plain: str
+}
+
+/// The part of a checksum that names a file.
+fn hex_of(digest: str) -> str { digest[digest.find(":") ?? 0..digest.len()].clone().replace(":", "") }
+
+fn layer_folder(diff_id: str) -> str { "$LAYERS/${hex_of(diff_id)}" }
+
+/// The folders with the files of some layers, from the top down. Linux takes each folder only once, and
+/// when a layer comes twice, the one below makes no difference.
+fn stack(layers: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in 0..layers.len {
+        let path = "${layer_folder(layers[layers.len - 1 - n])}/$FILES"
+        if !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+fn Image.path(i: Image) -> str { "$IMAGES/${hex_of(i.id)}.json" }
+
+/// Writes a file so that it's either all there or not at all, even if the VM is cut off. Several processes
+/// may write the same one at once.
+fn save(path: str, bytes: [u8]) needs { linux.Sys } fails { std.os.Errno } { linux.rename(write_next(path, bytes)?, path)? }
+
+/// Writes what will take the place of a file, and returns its name for now.
+fn write_next(path: str, bytes: [u8]) -> str needs { linux.Sys } fails { std.os.Errno } {
+    let next = "$path.${linux.Sys.getpid()}.new"
+    let at = linux.open(std.path.parent(next) ?? "/", linux.O_PATH | linux.O_DIRECTORY)?
+    defer { let _ = linux.Sys.close(at) }
+    let name = std.path.file_name(next) ?? ""
+    let _ = (try linux.remove_file(at, name)).ok()
+    let fd = linux.create_file(at, name, 0o600)?
+    let got = try {
+        linux.write_all(fd, bytes)?
+        linux.write_out(fd)?
+    }
+    let _ = linux.Sys.close(fd)
+    if got is .Err(e) { fail e }
+    next
+}
+
+fn read_document(digest: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.bytes.Bytes.from_vec(std.sys.Fs.read("$DOCUMENTS/${hex_of(digest)}")?)
+}
+
+/// Moves a folder away at once, for `sweep` to delete.
+fn discard(path: str) needs { linux.Sys, std.sys.Random } {
+    let name = random_hex(16)
+    let _ = (try linux.rename(path, "$TRASH/$name")).ok()
+}
+
+/// Linux always has random numbers once it's up, so failing isn't worth handling everywhere.
+fn random_hex(bytes: u64) -> str needs { std.sys.Random } {
+    let got = std.sys.Random.bytes(bytes) ?? []
+    assert got.len() == bytes
+    std.enc.hex_str(got)
+}
+
+/// Deletes what's in the trash, and what's left of downloads that were cut off. There can be a million
+/// files in it.
+fn sweep() needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(LAYERS) ?? [] {
+        let process = e.name.strip_prefix("new-") ?? continue
+        if (std.sys.Fs.exists("/proc/$process") ?? true) { continue }
+        let _ = (try std.sys.Fs.rename("$LAYERS/${e.name}", "$TRASH/${e.name}")).ok()
+    }
+    for e in std.sys.Fs.list(BLOBS) ?? [] {
+        let diff_id = std.sys.Fs.read_text("$BLOBS/${e.name}") ?? continue
+        if !(std.sys.Fs.exists(layer_folder(diff_id)) ?? true) { let _ = (try std.sys.Fs.remove("$BLOBS/${e.name}")).ok() }
+    }
+    for e in std.sys.Fs.list(TRASH) ?? [] { let _ = (try std.sys.Fs.remove_tree("$TRASH/${e.name}")).ok() }
+}

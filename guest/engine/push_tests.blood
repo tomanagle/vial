@@ -1,0 +1,51 @@
+namespace engine
+
+test "the address of a registry" {
+    for name in ["", "https://index.docker.io/v1/", "docker.io", "registry-1.docker.io"] {
+        assert registry_at(name) == "https://registry-1.docker.io"
+    }
+    assert registry_at("ghcr.io") == "https://ghcr.io"
+    assert registry_at("https://my.example:8443/v2/") == "https://my.example:8443"
+    assert registry_at("localhost:5000") == "http://localhost:5000"
+    assert registry_at("http://127.0.0.1:5000/") == "http://127.0.0.1:5000"
+}
+
+priv fn part(n: u64, kind: str) -> oci.Descriptor {
+    oci.Descriptor { media_type: kind.clone(), digest: "sha256:$n", size: n, annotations: Map.new(), platform: .None }
+}
+
+test "a manifest with other archives" {
+    let old = oci.Manifest { media_type: oci.DOCKER_MANIFEST, config: part(1, "application/vnd.docker.container.image.v1+json"), layers: [part(2, ""), part(3, "")], annotations: Map.new() }
+    let _ = old.annotations.put("a", "b")
+    let text = new_manifest(old, [part(4, "application/vnd.docker.image.rootfs.diff.tar.gzip"), part(5, oci.PACKED_LAYER)])
+    let new = oci.read_json<oci.Manifest>(std.bytes.of_str(text))?
+    assert text.starts_with("{\"schemaVersion\":2,")
+    assert !text.contains("platform")
+    assert new.media_type == oci.MANIFEST
+    assert new.config.media_type == oci.CONFIG
+    assert new.config.digest == old.config.digest
+    assert new.layers.len() == 2
+    assert new.layers[0].media_type == oci.PACKED_LAYER
+    assert new.layers[1].size == 5
+    assert new.annotations.lookup("a") == .Some("b")
+}
+
+test "another repository that has a layer" {
+    let r = Registry { url: "", path: "", login: std.Default.default(), scopes: [], pass: "" }
+    let plan = Plan { registry: r, domain: "ghcr.io", place: "ghcr.io/me/app", layers: [], known: [] }
+    assert plan.source(Packed { part: part(1, ""), places: ["docker.io/library/alpine", "ghcr.io/me/app"] }) is .None
+    assert plan.source(Packed { part: part(1, ""), places: ["ghcr.io.evil/x", "ghcr.io/me/app", "ghcr.io/you/base"] }) == .Some("you/base")
+}
+
+test "what a registry says about a refusal" {
+    let r = Registry { url: "https://ghcr.io/v2/me/app", path: "me/app", login: std.Default.default(), scopes: ["repository:me/app:pull,push"], pass: "" }
+    let denied = r.refusal(403, b"{\"errors\":[{\"code\":\"DENIED\",\"message\":\"requested access to the resource is denied\"}]}\n")
+    assert denied.why == "denied: requested access to the resource is denied"
+    assert denied.status == HOPELESS
+    let busy = r.refusal(503, b"<html>")
+    assert busy.why == "ghcr.io answered with 503"
+    assert busy.status == 500
+    assert r.refusal(401, b"").why.starts_with("push access denied for me/app")
+    // Its session ran out, so another try gets a new one.
+    assert r.refusal(404, b"{\"errors\":[]}").status == 500
+}

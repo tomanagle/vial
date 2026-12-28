@@ -1,0 +1,24 @@
+namespace engine
+
+fn nap(text: str) -> u64 fails { Problem } {
+    let labels = std.Map.new<str, str>()
+    labels.insert("vial.sleep", text.clone())
+    read_nap(labels)?
+}
+
+test "how long a project may be idle" {
+    assert read_nap(std.Map.new<str, str>())? == 0
+    for never in ["", "0", "never"] { assert nap(never)? == 0 }
+    let minute: u64 = 60000000000
+    assert nap("15m")? == 15 * minute && nap("1h30m")? == 90 * minute && nap("10s")? == minute / 6
+    for bad in ["15", "soon", "9s", "-15m", "1ms"] { assert (try nap(bad)) is .Err(_) }
+}
+
+test "where the memory of sleeping programs goes" {
+    // What `mkswap` writes: a version, the number of the last page, and a mark at the end.
+    let page = store_header(1000)
+    assert page.len() == 4096
+    assert std.bytes.load_u32_le(page.view_of(), 1024) == 1 && std.bytes.load_u32_le(page.view_of(), 1028) == 999
+    assert page.view_range(4086, 4096) == b"SWAPSPACE2"
+    for n in 0..1024 { assert page.byte(n) == 0 }
+}

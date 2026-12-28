@@ -1,0 +1,179 @@
+namespace engine
+
+/// What a `pull` process has to do.
+@derive(std.Json)
+struct PullJob {
+    /// The image as someone wrote it.
+    name: str
+    /// Without one, it's what runs best here.
+    platform: Option<oci.Platform>
+    @std.Json(default: true)
+    login: Login
+}
+
+/// The most layers to download at once. Registries slow down those who ask for more.
+const AT_ONCE: u64 = 6
+
+/// Downloads an image: first what it's made of, and then its layers, each in a process of its own.
+/// Progress goes to the output as JSON for the `docker` command. The last line is `done` and the image.
+fn pull_image() needs { linux.Sys, std.sys.Fs } fails { Problem } {
+    let job = read_job<PullJob>()?
+    let r = oci.Reference.parse(job.name) ?? fail problem(400, "invalid reference format")
+    let registry = Registry.of(r, job.login)
+    let web = Web.new()
+
+    let top = get_manifest(mut registry, mut web, r, r.wanted())?
+    if !r.digest.is_empty() && top.digest != r.digest { fail problem(500, "the registry sent something else for ${r.digest}") }
+    let variant = ""
+    let manifest = if top.is_index() {
+        let index = oci.read_json<oci.Index>(top.bytes.view_of()) ?? fail problem(500, "the image's index isn't valid")
+        let wanted = job.platform.clone() ?? oci.Platform.ours()
+        let chosen = index.pick(wanted) ?? fail problem(404, "no matching manifest for ${wanted.show()} in the manifest list entries: no match for platform in manifest: not found")
+        variant = (chosen.platform ?? std.Default.default()).variant.clone()
+        if !oci.is_digest(chosen.digest) { fail problem(500, "the image's index isn't valid") }
+        get_manifest(mut registry, mut web, r, chosen.digest)?
+    } else {
+        top.clone()
+    }
+    let parts = oci.read_json<oci.Manifest>(manifest.bytes.view_of()) ?? fail problem(500, "the image's manifest isn't valid")
+    if !oci.is_digest(parts.config.digest) { fail problem(500, "the image's manifest isn't valid") }
+    let config = get_config(mut registry, mut web, parts.config)?
+    web.close()
+    let described = oci.read_json<oci.ImageConfig>(config.view_of()) ?? fail problem(500, "the image's config isn't valid")
+    let platform = platform_of(described)
+    if platform.variant.is_empty() { platform.variant = variant }
+    if job.platform is .Some(p) && !p.takes(platform) {
+        fail problem(404, "image with reference ${r.short()} was found but its platform (${platform.show()}) does not match the specified platform (${p.show()})")
+    }
+    let layers = described.rootfs.diff_ids
+    if layers.len() != parts.layers.len() { fail problem(500, "the image's config and manifest disagree") }
+    for n in 0..layers.len() {
+        if !oci.is_digest(layers[n]) || !oci.is_digest(parts.layers[n].digest) { fail problem(500, "the image's manifest isn't valid") }
+    }
+
+    tell("{\"status\":\"Pulling from ${r.path}\",\"id\":\"${r.wanted()}\"}")
+    pull_layers(registry, parts, layers)?
+    for n in 0..layers.len() { note_packed(layers[n], parts.layers[n], "${r.domain}/${r.path}") }
+
+    save_document(top.digest, top.bytes)?
+    save_document(manifest.digest, manifest.bytes)?
+    save_document(parts.config.digest, config)?
+    let image = Image {
+        id: top.digest.clone(), digests: ["${r.domain}/${r.path}@${top.digest}"], platform, manifest: manifest.digest.clone(), config: parts.config.digest.clone()
+        layers: layers.clone(), unpacked: size_of(layers), ..std.Default.default()
+    }
+    if !r.tag.is_empty() { image.names.push("${r.domain}/${r.path}:${r.tag}") }
+    for l in parts.layers { image.download += l.size }
+    // Later, nothing would notice that a layer is only half there.
+    let disk = linux.open(DATA, linux.O_DIRECTORY) ?? fail problem(500, "could not open $DATA")
+    linux.Sys.sync_disk(disk) ?? fail problem(500, "could not write to the disk")
+    tell("done ${std.json.encode(image)}")
+}
+
+/// How many bytes are in the files of some layers.
+fn size_of(layers: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for n in 0..layers.len() {
+        if is_repeat(layers, n) { continue }
+        sum += layer_size(layers[n])
+    }
+    sum
+}
+
+fn layer_size(diff_id: str) -> u64 needs { std.sys.Fs } { std.num.parse_u64(std.sys.Fs.read_text("${layer_folder(diff_id)}/size") ?? "") ?? 0 }
+
+fn save_document(digest: str, bytes: std.bytes.Bytes) needs { linux.Sys } fails { Problem } {
+    save("$DOCUMENTS/${hex_of(digest)}", bytes.view_of()) ?? fail problem(500, "could not write to the disk")
+}
+
+/// Whether an earlier one is the same. Images often have the empty layer several times.
+fn is_repeat(list: [str], n: u64) -> bool {
+    for i in 0..n {
+        if list[i] == list[n] { return true }
+    }
+    false
+}
+
+struct Document { digest: str, bytes: std.bytes.Bytes, media_type: str }
+
+/// Whether it lists the same image for several kinds of computer. The type is in the document itself,
+/// or in the answer that brought it.
+fn Document.is_index(d: Document) -> bool {
+    if d.media_type == oci.INDEX || d.media_type == oci.DOCKER_INDEX { return true }
+    if d.media_type == oci.MANIFEST || d.media_type == oci.DOCKER_MANIFEST { return false }
+    (try oci.read_json<oci.Index>(d.bytes.view_of())) is .Ok(_)
+}
+
+/// Registries turn what we don't take into something older.
+const ANY_MANIFEST: str = "${oci.INDEX}, ${oci.DOCKER_INDEX}, ${oci.MANIFEST}, ${oci.DOCKER_MANIFEST}"
+
+fn get_manifest(mut registry: Registry, mut web: Web, r: oci.Reference, wanted: str) -> Document
+    needs { linux.Sys }
+    fails { Problem }
+{
+    let reply = registry.get(mut web, "manifests/$wanted", [("accept", ANY_MANIFEST)])?
+    let bytes = web.read_all(mut reply)?
+    match reply.status {
+        200 => {}
+        401 | 403 => fail registry.denied()
+        404 => fail problem(404, "failed to resolve reference \"${r.full()}\": ${r.full()}: not found")
+        429 => fail problem(429, "toomanyrequests: ${host_of(registry.url)} limits how often you can pull. Signing in with 'docker login' raises the limit")
+        _ => fail problem(500, "${host_of(registry.url)} answered with ${reply.status} to a request for ${r.full()}")
+    }
+    let digest = oci.digest_of(bytes.view_of())
+    if oci.is_digest(wanted) && digest != wanted { fail problem(500, "the registry sent something else for $wanted") }
+    let kind = reply.fields.get("content-type") ?? ""
+    Document { digest, bytes, media_type: kind[0..kind.find(";") ?? kind.len()].trim() }
+}
+
+fn get_config(mut registry: Registry, mut web: Web, d: oci.Descriptor) -> std.bytes.Bytes needs { linux.Sys, std.sys.Fs } fails { Problem } {
+    let kept = try read_document(d.digest)
+    if kept is .Ok(bytes) && oci.digest_of(bytes.view_of()) == d.digest { return bytes.clone() }
+    let reply = registry.get(mut web, "blobs/${d.digest}", [])?
+    let bytes = web.read_all(mut reply)?
+    if reply.status != 200 || oci.digest_of(bytes.view_of()) != d.digest { fail problem(500, "could not get the image's config") }
+    bytes
+}
+
+/// Gets the layers we don't have. The first problem ends it.
+priv fn pull_layers(registry: Registry, parts: oci.Manifest, diff_ids: Vec<str>) needs { linux.Sys } fails { Problem } {
+    let missing: Vec<u64> = []
+    for n in 0..diff_ids.len() {
+        if is_repeat(diff_ids, n) { continue }
+        let there = is_whole(diff_ids[n])
+        show(if there { "Already exists" } else { "Pulling fs layer" }, "{}", short_id(parts.layers[n].digest))
+        if !there { missing.push(n) } else {
+            // It may have come in another archive.
+            save("$BLOBS/${hex_of(parts.layers[n].digest)}", diff_ids[n]) ?? fail problem(500, DISK_FAILED)
+        }
+    }
+    let running: u64 = 0
+    let next: u64 = 0
+    while next < missing.len() || running > 0 {
+        if next < missing.len() && running < AT_ONCE {
+            let n = missing[next]
+            start_layer(registry, parts.layers[n], diff_ids[n])?
+            next += 1
+            running += 1
+            continue
+        }
+        let status = linux.wait_for(-1) ?? fail problem(500, "could not wait for a layer")
+        // It has said what went wrong. The others end with this process.
+        if status != 0 { linux.Sys.exit(1) }
+        running -= 1
+    }
+}
+
+priv fn start_layer(registry: Registry, layer: oci.Descriptor, diff_id: str) needs { linux.Sys } fails { Problem } {
+    let job = LayerJob { registry: registry.clone(), layer: layer.clone(), diff_id: diff_id.clone() }
+    let (input, ours) = linux.pipe() ?? fail problem(500, "could not make a pipe")
+    let started = try linux.start_program([SELF, "layer"], [], [input, 1, 2])
+    let _ = linux.Sys.close(input)
+    // A pipe holds far more than this.
+    let told = try linux.write_all(ours, std.json.encode(job))
+    let _ = linux.Sys.close(ours)
+    if started is .Err(_) || told is .Err(_) { fail problem(500, "could not start a download") }
+}
+
+/// This program's own file.
+const SELF: str = "/proc/self/exe"

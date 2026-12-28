@@ -1,0 +1,190 @@
+namespace engine
+
+/// How to sign in, as the `docker` command sends it.
+@derive(std.Json, Default)
+pub struct Login {
+    @std.Json(omit_empty: true)
+    username: str
+    @std.Json(omit_empty: true)
+    password: str
+    /// Stands in for a password, when signing in went through a browser.
+    @std.Json(omit_empty: true, rename: "identitytoken")
+    identity_token: str
+    @std.Json(omit_empty: true, rename: "registrytoken")
+    registry_token: str
+}
+
+/// Reads the `X-Registry-Auth` field: JSON in base64.
+fn Login.read(field: str) -> Login fails { Problem } {
+    if field.is_empty() { return std.Default.default() }
+    let bytes = std.enc.base64_decode_vec_with(field, .Url, .Lenient) ?? fail problem(400, "X-Registry-Auth isn't base64")
+    oci.read_json<Login>(bytes) ?? fail problem(400, "X-Registry-Auth isn't valid")
+}
+
+/// One repository in a registry, and permission to use it.
+@derive(std.Json)
+struct Registry {
+    /// Such as `https://registry-1.docker.io/v2/library/alpine`.
+    url: str
+    /// What permission is for, such as `library/alpine`.
+    path: str
+    login: Login
+    /// What we need permission for, such as `repository:me/app:pull,push`. With nothing here, it's reading.
+    @std.Json(omit_empty: true)
+    scopes: Vec<str>
+    /// The `Authorization` field, once there is one.
+    @std.Json(omit_empty: true)
+    pass: str
+}
+
+fn Registry.of(r: oci.Reference, login: Login) -> Registry {
+    Registry { url: r.registry(), path: r.path.clone(), login: login.clone(), scopes: [], pass: "" }
+}
+
+/// Asks for a file of the repository, and follows it to where the registry keeps it.
+fn Registry.get(mut r: Registry, mut web: Web, file: str, fields: [(str, str)]) -> Reply needs { linux.Sys } fails { Problem } {
+    r.ask(mut web, "GET", "${r.url}/$file", fields, [])?
+}
+
+/// Sends a request, after signing in if that's needed.
+fn Registry.ask(mut r: Registry, mut web: Web, method: str, address: str, fields: [(str, str)], body: [u8]) -> Reply needs { linux.Sys } fails { Problem } {
+    // Docker Hub always wants a token, so there's no need to ask first.
+    if r.pass.is_empty() && r.url.starts_with("https://registry-1.docker.io/") {
+        r.sign_in(mut web, Challenge { basic: false, realm: "https://auth.docker.io/token", service: "registry.docker.io", scope: "" })?
+    }
+    let signed_in = false
+    let url = address.clone()
+    for _ in 0..8 {
+        let reply = web.ask(method, url, r.with_pass(url, fields), body)?
+        match reply.status {
+            401 => {
+                let asks = Challenge.parse(reply.fields.get("www-authenticate") ?? "")
+                if signed_in || asks is .None { return reply }
+                let _ = web.read_all(mut reply)?
+                if asks is .Some(c) { r.sign_in(mut web, c)? }
+                signed_in = true
+            }
+            301 | 302 | 303 | 307 | 308 if method == "GET" => {
+                let to = reply.fields.get("location") ?? fail problem(500, "the registry points nowhere")
+                let _ = web.read_all(mut reply)?
+                url = resolve(url, to)
+            }
+            _ => return reply
+        }
+    }
+    fail problem(500, "the registry keeps pointing somewhere else")
+}
+
+/// Adds what lets us in.
+fn Registry.with_pass(r: Registry, url: str, fields: [(str, str)]) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for (name, value) in fields { all.push((name.clone(), value.clone())) }
+    // The storage that registries point at has its own servers, which mustn't see it.
+    if !r.pass.is_empty() && host_of(url) == host_of(r.url) { all.push(("authorization", r.pass.clone())) }
+    all
+}
+
+/// How a registry wants people to sign in.
+@derive(Eq)
+struct Challenge {
+    /// With the name and password each time, instead of a token.
+    basic: bool
+    realm: str
+    service: str
+    scope: str
+}
+
+/// Reads a field such as `Bearer realm="https://…",service="…",scope="…"`.
+fn Challenge.parse(field: str) -> Option<Challenge> {
+    let space = field.find(" ") ?? field.len()
+    let basic = match http1.lower(field[0..space].clone()) {
+        "basic" => true
+        "bearer" => false
+        _ => return .None
+    }
+    let out = Challenge { basic, realm: "", service: "", scope: "" }
+    let rest = field[space..field.len()].clone()
+    loop {
+        let equals = rest.find("=") ?? break
+        let name = http1.lower(rest[0..equals].clone().replace(",", " ").trim())
+        rest = rest[equals + 1..rest.len()].clone()
+        let (from, to) = if rest.starts_with("\"") {
+            (1u64, std.text.find_byte_from(rest, 1) { c => c == '"' } ?? rest.len())
+        } else {
+            (0u64, rest.find(",") ?? rest.len())
+        }
+        let value = rest[from..to].clone()
+        match name {
+            "realm" => out.realm = value
+            "service" => out.service = value
+            "scope" => out.scope = value
+            _ => {}
+        }
+        rest = rest[std.num.min(to + from, rest.len())..rest.len()].clone()
+    }
+    if basic || !out.realm.is_empty() { .Some(out) } else { .None }
+}
+
+@derive(std.Json)
+priv struct Token {
+    @std.Json(omit_empty: true)
+    token: str
+    @std.Json(omit_empty: true)
+    access_token: str
+}
+
+/// Gets permission to use the repository.
+fn Registry.sign_in(mut r: Registry, mut web: Web, c: Challenge) needs { linux.Sys } fails { Problem } {
+    let l = r.login
+    if !l.registry_token.is_empty() {
+        r.pass = "Bearer ${l.registry_token}"
+        return
+    }
+    let password = if l.username.is_empty() { "" } else { "Basic ${std.enc.base64_str("${l.username}:${l.password}", .Standard)}" }
+    if c.basic {
+        if password.is_empty() { fail r.denied() }
+        r.pass = password
+        return
+    }
+    let scopes: Vec<str> = if !r.scopes.is_empty() { r.scopes.clone() } else if !c.scope.is_empty() { [c.scope.clone()] } else if r.path.is_empty() { [] } else { ["repository:${r.path}:pull"] }
+    let form = "&service="
+    std.enc.push_percent(mut form, c.service, .Component)
+    // The two ways to ask want several of them in different forms.
+    if !l.identity_token.is_empty() { scopes = [std.text.join(scopes, " ")] }
+    for scope in scopes {
+        form.push("&scope=")
+        std.enc.push_percent(mut form, scope, .Component)
+    }
+    let reply = if l.identity_token.is_empty() {
+        let mark = if c.realm.contains("?") { "&" } else { "?" }
+        let fields: Vec<(str, str)> = if password.is_empty() { [] } else { [("authorization", password)] }
+        web.ask("GET", "${c.realm}$mark${form[1..form.len()]}", fields, [])?
+    } else {
+        form.push("&grant_type=refresh_token&client_id=vial&refresh_token=")
+        std.enc.push_percent(mut form, l.identity_token, .Component)
+        web.ask("POST", c.realm, [("content-type", "application/x-www-form-urlencoded")], form[1..form.len()])?
+    }
+    let body = web.read_all(mut reply)?
+    match reply.status {
+        200 => {}
+        401 | 403 => fail r.denied()
+        _ => fail problem(500, "${host_of(c.realm)} answered with ${reply.status} to a request for a token")
+    }
+    let got = oci.read_json<Token>(body.view_of()) ?? fail problem(500, "${host_of(c.realm)} gave no token")
+    r.pass = "Bearer ${if got.token.is_empty() { got.access_token } else { got.token }}"
+}
+
+/// Registries don't say which of the two it is, so that nobody can find out what's private.
+fn Registry.denied(r: Registry) -> Problem {
+    if r.path.is_empty() { return problem(401, "unauthorized: incorrect username or password") }
+    let name = r.path.strip_prefix("library/") ?? r.path.clone()
+    let what = if r.scopes.is_empty() { "pull" } else { "push" }
+    problem(404, "$what access denied for $name, repository does not exist or may require 'docker login'")
+}
+
+/// Where a link in an answer from `base` leads.
+fn resolve(base: str, link: str) -> str {
+    if link.contains("://") { return link.clone() }
+    let scheme = base[0..base.find("://") ?? 0].clone()
+    if link.starts_with("//") { "$scheme:$link" } else { "$scheme://${host_of(base)}$link" }
+}

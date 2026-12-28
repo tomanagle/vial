@@ -1,0 +1,322 @@
+namespace engine
+
+/// A connection from the Mac. It asks for one thing after another, over plain HTTP.
+struct Client {
+    /// -1 when this entry is free.
+    fd: i32
+    watching: u8
+    /// What arrived and hasn't been used.
+    input: std.bytes.Bytes
+    /// What we still have to send.
+    output: std.bytes.Bytes
+    /// The other side has said all it's going to.
+    ended: bool
+    /// Close once everything is sent.
+    closing: bool
+    /// It won't ask for anything after this.
+    last: bool
+    doing: Doing
+
+    request: Option<http1.Request>
+    /// The program that should talk to BuildKit for it, and what that has to know.
+    for_builder: (str, str)
+    /// What the client calls the build that it waits for.
+    build: str
+    /// Where the files are that it wants to build from, before a process takes over.
+    files: str
+    body: http1.Body
+    content: std.bytes.Bytes
+    /// It only wants to know what the answer would say about itself.
+    brief: bool
+    /// The answer is already out, but the rest of the request is still coming.
+    skipping: bool
+
+    /// The container that it's waiting for or attached to, and the program in there. -1 is the
+    /// container's own.
+    container: u64
+    exec: i64
+    /// Wait until the container is gone, not just until it ends.
+    removed: bool
+    /// Whether what it sends goes to the program.
+    sends_input: bool
+    streams: (bool, bool)
+    /// Both streams share the connection, so each part says which it is from.
+    framed: bool
+    log: LogReader
+    events: EventsWanted
+    stats: StatsWanted
+    pull: u64
+    /// The project that should sleep.
+    project: u64
+}
+
+@derive(Copy, Eq)
+enum Doing {
+    /// Reading the next request.
+    Request
+    Body
+    /// Waiting for a container to start, to end, to end and start again, or to be gone.
+    Start
+    Stop
+    Restart
+    Remove
+    /// `docker wait`
+    Wait
+    Attached
+    Logs
+    /// `docker events`
+    Events
+    /// `docker stats`
+    Stats
+    Pull
+    /// Waiting for BuildKit to start.
+    Build
+    /// Waiting for one of our own processes.
+    Job
+    /// The same, and that process has the connection.
+    Lent
+    /// Waiting for a project to sleep.
+    Sleep
+    /// The VM is stopping, and this client asked for it.
+    Shutdown
+}
+
+/// When this much waits to be sent, whatever makes more has to pause.
+const FULL: u64 = 1048576
+/// The largest request that isn't a stream.
+const CONTENT_MAX: u64 = 8388608
+
+priv fn Client.new() -> Client {
+    Client {
+        fd: -1, watching: 0, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), ended: false, closing: false, last: false
+        doing: .Request, request: .None, for_builder: ("", ""), build: "", files: "", body: .Rest, content: std.bytes.Bytes.new(), brief: false, skipping: false, container: 0, exec: -1, removed: false
+        sends_input: false, streams: (false, false), framed: false
+        log: LogReader { fd: -1, at: 0, end: 0, over: false, output: false, errors: false, times: false, follow: false, since: 0, until: 0 }, events: std.Default.default(), stats: std.Default.default(), pull: 0, project: 0
+    }
+}
+
+fn Engine.add_client(mut e: Engine, fd: i32) -> u64 {
+    let c = Client.new()
+    c.fd = fd
+    for n in 0..e.clients.len() {
+        if e.clients[n].fd < 0 {
+            e.clients[n] = c
+            return n
+        }
+    }
+    e.clients.push(c)
+    e.clients.len() - 1
+}
+
+/// Reads what a client sent.
+fn Engine.client_ready(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    let fd = e.clients[n].fd
+    if fd < 0 || e.clients[n].doing == .Lent { return }
+    let part: [u8; 65536] = [0; 65536]
+    while !e.clients[n].ended && e.clients[n].input.len() < 65536 {
+        let got = try linux.Sys.receive(fd, mut part, 0)
+        match got {
+            .Ok(0) => e.clients[n].ended = true
+            .Ok(size) => e.clients[n].input.push_bytes(part[0..size.to_u64()])
+            .Err(why) => {
+                if why.code == linux.EAGAIN { return }
+                e.drop_client(n)
+                return
+            }
+        }
+    }
+}
+
+/// Ends the connection, and what only this client was waiting for.
+fn Engine.drop_client(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    let c = std.mem.replace(mut e.clients[n], Client.new())
+    if c.log.fd >= 0 { let _ = linux.Sys.close(c.log.fd) }
+    if c.doing == .Pull { e.cancel_pull(c.pull) }
+    if c.doing is .Job | .Lent { e.leave_job(n) }
+    e.drop_file(c.fd, c.watching)
+}
+
+/// Takes a client as far as it can go without waiting.
+fn Engine.settle_client(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    loop {
+        if e.clients[n].fd < 0 || !e.flush(n) { return }
+        let more = match e.clients[n].doing {
+            .Request | .Body => !e.clients[n].closing && e.next_request(n)
+            .Logs => e.send_log(n)
+            _ => false
+        }
+        if !more { break }
+    }
+    if !e.flush(n) { return }
+    let c_ended = e.clients[n].ended
+    let attached = e.clients[n].doing == .Attached
+    // Most people hang up when they lose interest. Someone who's attached may just have no more input.
+    if e.clients[n].output.is_empty() && (e.clients[n].closing || c_ended && !attached) {
+        e.drop_client(n)
+        return
+    }
+}
+
+/// Waits for what a client can do next.
+fn Engine.watch_client(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    if e.clients[n].fd < 0 || e.clients[n].doing == .Lent { return }
+    let read = !e.clients[n].ended && e.clients[n].input.len() < 65536
+    let write = !e.clients[n].output.is_empty()
+    e.clients[n].watching = e.watch(e.clients[n].fd, token(CLIENT, n), e.clients[n].watching, Wish { read, write })
+}
+
+/// Sends as much as the connection takes. Returns false when it's gone.
+priv fn Engine.flush(mut e: Engine, n: u64) -> bool needs { std.sys.Host, linux.Sys } {
+    let sent: u64 = 0
+    let gone = false
+    while sent < e.clients[n].output.len() {
+        let got = try linux.Sys.send(e.clients[n].fd, e.clients[n].output.view_of()[sent..], linux.MSG_NOSIGNAL)
+        match got {
+            .Ok(size) => sent += size.to_u64()
+            .Err(why) => {
+                gone = why.code != linux.EAGAIN
+                break
+            }
+        }
+    }
+    if gone {
+        e.drop_client(n)
+        return false
+    }
+    if sent > 0 { e.clients[n].output.consume(sent) }
+    true
+}
+
+/// Reads and answers the next request, if all of it is there.
+priv fn Engine.next_request(mut e: Engine, n: u64) -> bool needs { std.sys.Host, linux.Sys } {
+    if e.clients[n].doing == .Request {
+        // Whoever gets the connection could otherwise be faster than an earlier answer.
+        if !e.clients[n].output.is_empty() { return false }
+        let size = http1.head_size(e.clients[n].input.view_of()) ?? {
+            if e.clients[n].input.len() > http1.HEAD_MAX { e.refuse_connection(n) }
+            return false
+        }
+        let got = try {
+            let r = http1.Request.parse(e.clients[n].input.view_range(0, size))?
+            e.clients[n].body = r.body()?
+            e.clients[n].request = .Some(r)
+        }
+        if got is .Err(_) {
+            e.refuse_connection(n)
+            return false
+        }
+        e.clients[n].input.consume(size)
+        e.clients[n].content.clear()
+        e.clients[n].skipping = false
+        if e.clients[n].request is .Some(r) && is_stream(r) {
+            let request = r.clone()
+            e.clients[n].last = request.fields.lists("connection", "close")
+            e.clients[n].brief = false
+            let got = try e.answer(n, request, std.bytes.Bytes.new())
+            if got is .Ok(_) { return true }
+            if got is .Err(p) { e.refuse(n, p) }
+            e.clients[n].skipping = true
+        }
+        e.clients[n].doing = .Body
+    }
+    let used = {
+        let input = std.mem.take(mut e.clients[n].input)
+        let taken = try e.clients[n].body.take(input.view_of(), mut e.clients[n].content)
+        if taken is .Ok(size) { input.consume(size) }
+        e.clients[n].input = input
+        taken
+    }
+    if e.clients[n].skipping { e.clients[n].content.clear() }
+    if used is .Err(_) || e.clients[n].content.len() > CONTENT_MAX {
+        e.refuse_connection(n)
+        return false
+    }
+    if !e.clients[n].body.is_done() { return false }
+    e.clients[n].doing = .Request
+    if e.clients[n].skipping { return true }
+    let request = std.mem.replace(mut e.clients[n].request, .None) ?? return false
+    let content = std.mem.take(mut e.clients[n].content)
+    e.clients[n].last = request.fields.lists("connection", "close")
+    e.clients[n].brief = request.method == "HEAD"
+    linux.look_again(e.mac)
+    let got = try e.answer(n, request, content)
+    if got is .Err(p) { e.refuse(n, p) }
+    true
+}
+
+/// What came isn't HTTP that we understand, so there's no telling where the next request starts.
+priv fn Engine.refuse_connection(mut e: Engine, n: u64) {
+    e.refuse(n, problem(400, "that isn't a valid request"))
+    e.clients[n].closing = true
+}
+
+fn Engine.refuse(mut e: Engine, n: u64, p: Problem) {
+    e.respond(n, p.status, std.json.encode(Message { message: p.why.clone() }))
+}
+
+@derive(std.Json)
+priv struct Message { message: str }
+
+/// The fields that Docker sends with every answer.
+fn usual_fields() -> Vec<(str, str)> {
+    [("Api-Version", API_VERSION), ("Docker-Experimental", "false"), ("Ostype", "linux"), ("Server", "Vial/$VERSION (linux)")]
+}
+
+const VERSION: str = "0.1.0"
+const API_VERSION: str = "1.56"
+const OLDEST_VERSION: str = "1.40"
+
+/// Sends a whole answer. An empty text is an answer without a body.
+fn Engine.respond(mut e: Engine, n: u64, status: u16, json: str) {
+    let fields = usual_fields()
+    if !json.is_empty() { fields.push(("Content-Type", "application/json")) }
+    fields.push(("Content-Length", "${json.len()}"))
+    http1.push_response(mut e.clients[n].output, status, fields)
+    if !e.clients[n].brief { e.clients[n].output.push_str(json) }
+    e.answered(n)
+}
+
+/// Starts an answer that comes in pieces.
+fn Engine.respond_slowly(mut e: Engine, n: u64, kind: str, doing: Doing) {
+    let fields = usual_fields()
+    fields.push(("Content-Type", kind.clone()))
+    fields.push(("Transfer-Encoding", "chunked"))
+    http1.push_response(mut e.clients[n].output, 200, fields)
+    e.clients[n].doing = doing
+}
+
+fn Engine.finish_response(mut e: Engine, n: u64) {
+    http1.push_last_piece(mut e.clients[n].output)
+    e.answered(n)
+}
+
+/// Gets ready for the next request, if there will be one.
+fn Engine.answered(mut e: Engine, n: u64) {
+    e.clients[n].doing = .Request
+    if e.clients[n].last { e.clients[n].closing = true }
+}
+
+/// Turns the connection into a stream to and from a program.
+fn Engine.attach(mut e: Engine, n: u64, upgrade: bool) {
+    let kind = if e.clients[n].framed { "application/vnd.docker.multiplexed-stream" } else { "application/vnd.docker.raw-stream" }
+    if upgrade {
+        http1.push_response(mut e.clients[n].output, 101, [("Content-Type", kind), ("Connection", "Upgrade"), ("Upgrade", "tcp")])
+    } else {
+        http1.push_response(mut e.clients[n].output, 200, [("Content-Type", kind)])
+    }
+    e.clients[n].doing = .Attached
+}
+
+/// Sends more of a log, unless enough is waiting already.
+priv fn Engine.send_log(mut e: Engine, n: u64) -> bool needs { std.sys.Host, linux.Sys } {
+    if e.clients[n].output.len() > FULL { return false }
+    let part = std.bytes.Bytes.new()
+    let more = e.clients[n].log.next(e.clients[n].framed, mut part)
+    http1.push_piece(mut e.clients[n].output, part.view_of())
+    if more { return true }
+    if e.clients[n].log.follow && !e.clients[n].log.over { return false }
+    if e.clients[n].log.fd >= 0 { let _ = linux.Sys.close(e.clients[n].log.fd) }
+    e.clients[n].log.fd = -1
+    e.finish_response(n)
+    true
+}

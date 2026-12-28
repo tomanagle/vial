@@ -1,0 +1,41 @@
+namespace engine
+
+// Layers travel packed, but we only keep what's in them. We do remember which archives there were, and which
+// repositories have them. A registry that has the archive already doesn't need it again.
+
+/// An archive with a layer in it.
+@derive(std.Json)
+struct Packed {
+    part: oci.Descriptor
+    /// Repositories that have it, such as `docker.io/library/alpine`.
+    places: Vec<str>
+}
+
+/// The list of them, next to the layer's files.
+const PACKED: str = "packed.json"
+
+fn read_packed(diff_id: str) -> Vec<Packed> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("${layer_folder(diff_id)}/$PACKED") ?? return []
+    std.json.decode_bytes<Vec<Packed>>(bytes) ?? []
+}
+
+/// Remembers that a repository has a layer in this form. It's only to save time, so nothing depends on it.
+fn note_packed(diff_id: str, part: oci.Descriptor, place: str) needs { linux.Sys, std.sys.Fs } {
+    let list = read_packed(diff_id)
+    // The latest comes first, since it's the likeliest to be of use.
+    let next: Vec<Packed> = [Packed { part: part.clone(), places: [place.clone()] }]
+    for p in list {
+        if p.part.digest != part.digest {
+            if next.len() < PLACES_MAX { next.push(p.clone()) }
+            continue
+        }
+        if p.places.len() > 0 && p.places[0] == place { return }
+        for other in p.places {
+            if other != place && next[0].places.len() < PLACES_MAX { next[0].places.push(other.clone()) }
+        }
+    }
+    let _ = (try save("${layer_folder(diff_id)}/$PACKED", std.json.encode(next))).ok()
+}
+
+/// Everybody builds on the same few images, so this could go on forever.
+const PLACES_MAX: u64 = 16

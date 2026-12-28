@@ -1,0 +1,92 @@
+namespace engine
+
+// Moves the memory of programs that sleep to the VM's disk. Linux does the work, as it would when memory
+// runs out. Nobody else's memory goes there: all other containers have a limit of 0 for that.
+//
+// It's a process of its own that can be ended at any time. What it hasn't moved by then stays where it is.
+
+/// Where the memory goes. It's made when it's first needed after a start, since nothing in there is of use
+/// to the next one.
+const STORE: str = "/data/swap"
+
+/// Starts to store the memory of a project that sleeps.
+fn Engine.press_project(mut e: Engine, p: u64) needs { std.sys.Host, linux.Sys } {
+    let command: Vec<str> = [SELF, "press"]
+    for c in e.crew(p) { command.push(e.containers[c].group()) }
+    let null = linux.open("/dev/null", linux.O_RDWR) ?? return
+    let pid = linux.start_program(command, [], [null, 2, 2]) ?? 0
+    let _ = linux.Sys.close(null)
+    if pid > 0 { e.presser = (pid, p) }
+}
+
+/// It ended, one way or the other.
+fn Engine.pressed(mut e: Engine, status: i32) needs { std.sys.Clock } {
+    let p = e.presser.1
+    e.presser = (0, 0)
+    // If it didn't work this time, it wouldn't the next. But we may have ended it, because the project woke up.
+    let by_signal = status & 127 != 0
+    if e.projects[p].rest == .Asleep && !by_signal { e.projects[p].stored = true }
+    // Another one may be waiting for this.
+    e.next_look = std.sys.Clock.now()
+}
+
+fn press(groups: Vec<str>) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let ready = try open_store()
+    if ready is .Err(why) { fail problem(500, "could not make $STORE: ${std.sys.io_of(why.code, "").kind.message()}") }
+    for group in groups {
+        let least = std.u64.MAX
+        let idle_rounds: u64 = 0
+        // Some of it can't go. But when a round moved nothing, that may be because Linux is still writing.
+        while idle_rounds < 3 {
+            let size = read_count("$group/memory.current")
+            if size == 0 { break }
+            if size.saturating_add(WORTH_A_ROUND) > least {
+                idle_rounds += 1
+                std.sys.Clock.sleep(std.time.millis(50))
+            } else {
+                idle_rounds = 0
+                least = size
+            }
+            // Linux decides what to move by counts that are seconds old, unless someone wants to know them.
+            let _ = linux.read_setting(linux.HERE, "$group/memory.stat") ?? ""
+            // First what programs have, and then what Linux keeps of files. Each fails when it couldn't move
+            // that much, which is always.
+            for how in [" swappiness=max", ""] { let _ = (try linux.write_setting(linux.HERE, "$group/memory.reclaim", "$size$how")).ok() }
+        }
+    }
+}
+
+const WORTH_A_ROUND: u64 = 1048576
+const PAGE: u64 = 4096
+
+/// Makes the file, and has Linux use it.
+priv fn open_store() needs { std.sys.Host, linux.Sys } fails { std.os.Errno } {
+    if linux.read_setting(linux.HERE, "/proc/swaps")?.contains("$STORE ") { return }
+    let _ = (try linux.remove_file(linux.HERE, STORE)).ok()
+    // Only for programs that sleep.
+    linux.write_setting(linux.HERE, "/proc/sys/vm/swappiness", "0")?
+    let size = memory_size() / PAGE * PAGE
+    linux.write_file(STORE, [], 0o600)?
+    let fd = linux.open(STORE, linux.O_RDWR)?
+    let got = try {
+        // This takes no space on the Mac until something is there.
+        let _ = linux.Sys.allocate(fd, 0, 0, size.cast_signed())?
+        linux.write_all(fd, store_header(size / PAGE).view_of())?
+    }
+    let _ = linux.Sys.close(fd)
+    if got is .Err(e) { fail e }
+    // Linux says which parts it doesn't need any more, so that the Mac gets them back.
+    let (discard, discard_pages): (i32, i32) = (0x10000, 0x40000)
+    let _ = linux.Sys.swap_on(linux.text(STORE)?.view_of(), discard | discard_pages)?
+}
+
+/// The first page of the file says what it is.
+fn store_header(pages: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.zeroed(PAGE)
+    let version: u32 = 1
+    out.put_u32_le(1024, version)
+    out.put_u32_le(1028, (pages - 1).to_u32())
+    let mark = "SWAPSPACE2"
+    for n in 0..mark.len() { out.set(PAGE - 10 + n, mark.byte(n)) }
+    out
+}

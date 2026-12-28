@@ -1,0 +1,398 @@
+namespace engine
+
+/// What we remember about a container. It's a file next to the container's changes.
+@derive(std.Json)
+struct Saved {
+    id: str
+    name: str
+    created: i64
+    /// The image it was made from, which may have another name by now, or be gone.
+    image: str
+    manifest: str
+    /// The checksum of the image's config. Containers from before we kept it have none here.
+    @std.Json(omit_empty: true)
+    config: str
+    layers: Vec<str>
+    setup: Setup
+    /// The terms as they were sent, because people look at them.
+    @std.Json(raw: true)
+    terms: str
+    /// The program and its arguments.
+    command: Vec<str>
+
+    @std.Json(default: true)
+    started: i64
+    @std.Json(default: true)
+    finished: i64
+    @std.Json(default: true)
+    exit_code: i64
+    @std.Json(default: true)
+    error: str
+    @std.Json(default: true)
+    out_of_memory: bool
+    /// Whether it ran when this was written.
+    @std.Json(default: true)
+    running: bool
+    /// Someone stopped it, so `unless-stopped` doesn't start it again.
+    @std.Json(default: true)
+    stopped: bool
+    @std.Json(default: true)
+    restarts: i64
+    @std.Json(default: true)
+    endpoints: Vec<Endpoint>
+    @std.Json(default: true)
+    mounts: Vec<Mounted>
+    /// It's there for us, and people don't see it.
+    @std.Json(default: true)
+    ours: bool
+    /// It's a Linux machine. See `machines.blood`.
+    @std.Json(default: true)
+    machine: bool
+}
+
+/// Whether Docker's commands are about it.
+fn Saved.is_docker(s: Saved) -> bool { !s.ours && !s.machine }
+
+/// The folder with what a running container needs, which goes away with the VM.
+fn run_folder(id: str) -> str { "$RUN/$id" }
+fn container_folder(id: str) -> str { "$CONTAINERS/$id" }
+fn cgroup_of(id: str) -> str { "vial/$id" }
+
+const RUN: str = "/run/vial"
+/// Each container mounts its files here, where only that container sees them.
+const ROOT: str = "/run/vial/root"
+
+/// Fills in what the request left out with what the image says.
+fn Setup.complete(mut s: Setup, image: oci.Defaults) {
+    // Docker's way to say that the image's entrypoint shouldn't be used either.
+    let none = s.entrypoint.len() == 1 && s.entrypoint[0].is_empty()
+    if s.entrypoint.is_empty() {
+        if s.cmd.is_empty() { s.cmd = image.cmd.clone() }
+        s.entrypoint = image.entrypoint.clone()
+    }
+    if none { s.entrypoint = [] }
+    if s.user.is_empty() { s.user = image.user.clone() }
+    if s.working_dir.is_empty() { s.working_dir = if image.working_dir.is_empty() { "/" } else { image.working_dir.clone() } }
+    if s.stop_signal.is_empty() { s.stop_signal = image.stop_signal.clone() }
+    for e in image.env {
+        if !has_variable(s.env, name_of(e)) { s.env.push(e.clone()) }
+    }
+    for name in image.labels.keys() {
+        if !s.labels.contains(name) { let _ = s.labels.put(name.clone(), image.labels.get(name) ?? "") }
+    }
+    for name in image.exposed_ports.keys() { let _ = s.exposed_ports.put(name.clone(), oci.Nothing {}) }
+    for name in image.volumes.keys() { let _ = s.volumes.put(name.clone(), oci.Nothing {}) }
+}
+
+/// The name of an environment variable in `NAME=value`.
+fn name_of(variable: str) -> str { variable[0..variable.find("=") ?? variable.len()].clone() }
+
+fn has_variable(all: [str], name: str) -> bool {
+    for e in all {
+        if name_of(e) == name { return true }
+    }
+    false
+}
+
+/// A device of the VM that a container gets, and what it may do with it, in letters from `rwm`.
+struct Lent { device: oci.Device, access: str }
+
+/// What a container gets from outside.
+struct Surroundings {
+    devices: Vec<Lent>
+    /// The file that stands for its network. Empty means a new one, which leads nowhere.
+    network: str
+    /// The host name, and the folder with the files that say who it is and who it can reach. They may
+    /// be another container's.
+    hostname: str
+    files: str
+    /// Where the sources of its mounts are, in the same order.
+    sources: Vec<str>
+    shares: Shares
+}
+
+/// Works out what the runtime has to do for a container.
+fn recipe(c: Saved, terms: Terms, profile: oci.Profile, around: Surroundings) -> oci.Spec fails { Problem } {
+    let s = c.setup
+    let out = oci.Spec.usual()
+    out.root = root_of(c)
+    out.root.readonly = terms.readonly_rootfs
+    // It's deleted when it ends, and `load` deletes what a crash leaves behind.
+    out.root.passing = terms.auto_remove
+    out.linux.cgroups_path = cgroup_of(c.id)
+    out.linux.resources = limits(terms, out.linux.resources.devices)?
+    out.hostname = around.hostname.clone()
+    out.domainname = s.domainname.clone()
+
+    let minded = terms.init ?? false
+    if minded { out.process.args = [MINDER_INSIDE, "--"] }
+    out.process.args.append_cloned(c.command)
+    out.process.env = environment(s, around.hostname)
+    out.process.cwd = s.working_dir.clone()
+    out.process.terminal = s.tty
+    out.process.user.username = if s.user.is_empty() { "0" } else { s.user.clone() }
+    for g in terms.group_add {
+        out.process.user.additional_gids.push(std.num.parse_u32(g) ?? fail problem(501, "groups by name (--group-add $g) aren't supported yet; use a number"))
+    }
+    out.process.oom_score_adj = .Some(terms.oom_score_adj)
+    for u in terms.ulimits { out.process.rlimits.push(read_ulimit(u)?) }
+
+    let rights = capabilities(terms)?
+    out.process.capabilities.bounding = rights.clone()
+    out.process.capabilities.effective = rights.clone()
+    out.process.capabilities.permitted = rights.clone()
+    out.linux.seccomp = if terms.privileged { .None } else { .Some(profile.pick(rights)) }
+    for option in terms.security_opt {
+        let (name, value) = split_option(option)
+        match name {
+            "no-new-privileges" => out.process.no_new_privileges = value != "false"
+            "seccomp" => out.linux.seccomp = match value {
+                "unconfined" => .None
+                "builtin" => .Some(profile.pick(rights))
+                _ => .Some((oci.read_json<oci.Profile>(value) ?? fail problem(400, "the seccomp profile isn't valid")).pick(rights))
+            }
+            // Linux in our VM has neither of these.
+            "apparmor" | "label" => {}
+            _ => fail problem(400, "invalid --security-opt: $option")
+        }
+    }
+    if terms.masked_paths is .Some(paths) { out.linux.masked_paths = paths.clone() }
+    if terms.readonly_paths is .Some(paths) { out.linux.readonly_paths = paths.clone() }
+    if terms.privileged { unlock(mut out) }
+    for n in 0..out.linux.namespaces.len() {
+        if out.linux.namespaces[n].kind == "network" { out.linux.namespaces[n].path = around.network.clone() }
+    }
+    if terms.mode() is .Joined | .Alone {
+        // In a network of their own, programs needn't be root to use low ports or to ping.
+        for (name, value) in [("net.ipv4.ip_unprivileged_port_start", "0"), ("net.ipv4.ping_group_range", "0 2147483647")] {
+            out.linux.sysctl.insert(name.clone(), value.clone())
+        }
+    }
+    for name in terms.sysctls.keys() { let _ = out.linux.sysctl.put(name.clone(), terms.sysctls.get(name) ?? "") }
+
+    if around.shares.memory is .Some(folder) {
+        let shm = oci.new_mount("/dev/shm", "bind", folder)
+        shm.options = ["rbind", "rprivate"]
+        out.mounts.push(shm)
+    } else if terms.ipc_mode != "none" {
+        let shm = oci.new_mount("/dev/shm", "tmpfs", "shm")
+        shm.options = ["nosuid", "noexec", "nodev", "mode=1777", "size=${terms.memory_size()}"]
+        out.mounts.push(shm)
+    }
+    if minded {
+        let m = oci.new_mount(MINDER_INSIDE, "bind", MINDER)
+        m.options = ["bind", "ro"]
+        out.mounts.push(m)
+    }
+    // A machine has files of its own there, which programs in it can replace.
+    let files: Vec<str> = if c.machine { [] } else { ["resolv.conf", "hostname", "hosts"] }
+    for name in files {
+        let m = oci.new_mount("/etc/$name", "bind", "${around.files}/$name")
+        m.options = ["rbind", "rprivate"]
+        out.mounts.push(m)
+    }
+    let own: Vec<oci.Mount> = []
+    for at in terms.tmpfs.keys() {
+        let m = Mounted.new("tmpfs", at)
+        for option in (terms.tmpfs.get(at) ?? "").split(",") {
+            if !option.is_empty() { m.options.push(option.clone()) }
+        }
+        own.push(m.order(""))
+    }
+    for n in 0..c.mounts.len() { own.push(c.mounts[n].order(around.sources[n])) }
+    out.mounts = merge_mounts(out.mounts, own)
+    for d in around.devices {
+        out.linux.resources.devices.push(oci.DeviceRule {
+            allow: true, kind: d.device.kind.clone(), major: .Some(d.device.major.to_i64()), minor: .Some(d.device.minor.to_i64()), access: d.access.clone()
+        })
+        out.linux.devices.push(d.device.clone())
+    }
+    if has_graphics(around.devices) {
+        for e in FOR_GRAPHICS { if !has_variable(s.env, name_of(e)) { out.process.env.push(e.clone()) } }
+    }
+    around.shares.apply(mut out)
+    if c.machine { open_machine(mut out) }
+    out
+}
+
+/// The program that `--init` puts in front of the container's own, here and where Docker has it.
+const MINDER: str = "/bin/minder"
+const MINDER_INSIDE: str = "/sbin/docker-init"
+
+/// What the runtime has to do so that a program of ours sees the files of a container that doesn't run.
+/// `alone` leaves out what's mounted on them.
+fn view_recipe(c: Saved, sources: Vec<str>, program: Vec<str>, alone: bool) -> oci.Spec {
+    let out = oci.Spec.usual()
+    out.root = root_of(c)
+    out.process.args = program.clone()
+    if c.setup.working_dir.starts_with("/") { out.process.cwd = c.setup.working_dir.clone() }
+    let own: Vec<oci.Mount> = []
+    for n in 0..c.mounts.len() {
+        // What's only in memory is gone, or will be there later.
+        if !alone && c.mounts[n].kind != "tmpfs" { own.push(c.mounts[n].order(sources[n])) }
+    }
+    out.mounts = merge_mounts([], own)
+    out
+}
+
+/// An image's layers with the container's changes on top, or a machine's own folder.
+priv fn root_of(c: Saved) -> oci.Root {
+    if c.machine { return oci.Root { path: machine_root(c.id), readonly: false, layers: [], upper: "", work: "", passing: false } }
+    oci.Root { path: ROOT, readonly: false, layers: stack(c.layers), upper: "${container_folder(c.id)}/upper", work: "${container_folder(c.id)}/work", passing: false }
+}
+
+/// What programs find in their environment, before what the image and the request add.
+priv fn environment(s: Setup, hostname: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let usual: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOSTNAME=$hostname"]
+    if s.tty { usual.push("TERM=xterm") }
+    for e in usual {
+        if !has_variable(s.env, name_of(e)) { out.push(e.clone()) }
+    }
+    for e in s.env {
+        // One without a value takes the variable away.
+        if e.contains("=") { out.push(e.clone()) }
+    }
+    out
+}
+
+/// `name=value` or `name:value`.
+priv fn split_option(option: str) -> (str, str) {
+    let at = std.text.find_byte_from(option, 0) { c => c == '=' || c == ':' } ?? return (option.clone(), "")
+    (option[0..at].clone(), option[at + 1..option.len()].clone())
+}
+
+/// The usual rights, with more or fewer.
+fn capabilities(t: Terms) -> Vec<str> fails { Problem } {
+    if t.privileged { return every_right() }
+    let add = read_capabilities("CapAdd", t.cap_add)?
+    let drop = read_capabilities("CapDrop", t.cap_drop)?
+    let out: Vec<str> = []
+    for c in oci.ALL_CAPABILITIES {
+        let usual = false
+        for u in oci.USUAL_CAPABILITIES { usual = usual || u == c }
+        let wanted = add.contains(c) || add.contains("ALL") && !drop.contains(c)
+        if wanted || usual && !drop.contains(c) && !drop.contains("ALL") { out.push(c.clone()) }
+    }
+    out
+}
+
+fn every_right() -> Vec<str> {
+    let out: Vec<str> = []
+    for c in oci.ALL_CAPABILITIES { out.push(c.clone()) }
+    out
+}
+
+priv fn read_capabilities(what: str, names: [str]) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    for name in names {
+        let small = http1.lower(name)
+        let short = small.strip_prefix("cap_") ?? small.clone()
+        if short == "all" {
+            out.push("ALL")
+            continue
+        }
+        let found = false
+        for c in oci.ALL_CAPABILITIES {
+            if http1.lower(c) == "cap_$short" {
+                out.push(c.clone())
+                found = true
+            }
+        }
+        if !found { fail problem(400, "invalid $what: unknown capability: \"$name\"") }
+    }
+    out
+}
+
+fn limits(t: Terms, move rules: Vec<oci.DeviceRule>) -> oci.Resources fails { Problem } {
+    let out: oci.Resources = std.Default.default()
+    out.devices = rules
+    if t.memory > 0 {
+        if t.memory < 6291456 { fail problem(400, "Minimum memory limit allowed is 6MB") }
+        out.memory.limit = .Some(t.memory)
+        if t.memory_swap > 0 && t.memory_swap < t.memory {
+            fail problem(400, "Minimum memoryswap limit should be larger than memory limit, see usage")
+        }
+        // We don't pass on how much swap it could have. Only containers that sleep have any.
+    } else if t.memory_swap > 0 {
+        fail problem(400, "You should always set the Memory limit when using Memoryswap limit, see usage")
+    }
+    if t.memory_reservation > 0 { out.memory.reservation = .Some(t.memory_reservation) }
+    if t.cpu_shares > 0 { out.cpu.shares = .Some(t.cpu_shares.cast_unsigned()) }
+    if t.nano_cpus > 0 {
+        out.cpu.quota = .Some(t.nano_cpus / 10000)
+        out.cpu.period = .Some(100000)
+    }
+    if t.cpu_quota > 0 { out.cpu.quota = .Some(t.cpu_quota) }
+    if t.cpu_period > 0 { out.cpu.period = .Some(t.cpu_period.cast_unsigned()) }
+    out.cpu.cpus = t.cpuset_cpus.clone()
+    out.cpu.mems = t.cpuset_mems.clone()
+    if t.pids_limit > 0 { out.pids.limit = .Some(t.pids_limit) }
+    out
+}
+
+const ULIMITS: [(str, str); 15] = [
+    ("core", "RLIMIT_CORE"), ("cpu", "RLIMIT_CPU"), ("data", "RLIMIT_DATA"), ("fsize", "RLIMIT_FSIZE"), ("locks", "RLIMIT_LOCKS")
+    ("memlock", "RLIMIT_MEMLOCK"), ("msgqueue", "RLIMIT_MSGQUEUE"), ("nice", "RLIMIT_NICE"), ("nofile", "RLIMIT_NOFILE")
+    ("nproc", "RLIMIT_NPROC"), ("rss", "RLIMIT_RSS"), ("rtprio", "RLIMIT_RTPRIO"), ("rttime", "RLIMIT_RTTIME")
+    ("sigpending", "RLIMIT_SIGPENDING"), ("stack", "RLIMIT_STACK")
+]
+
+priv fn read_ulimit(u: Ulimit) -> oci.Rlimit fails { Problem } {
+    for (name, kind) in ULIMITS {
+        // -1, which stands for no limit, is also what Linux uses for that.
+        if name == u.name { return oci.Rlimit { kind: kind.clone(), hard: u.hard.cast_unsigned(), soft: u.soft.cast_unsigned() } }
+    }
+    fail problem(400, "invalid ulimit type: ${u.name}")
+}
+
+/// The files in `/etc` that say who the container is and who it can reach. `links` are lines for the first.
+fn hosts_file(t: Terms, c: Saved, links: str) -> str {
+    let out = """
+        127.0.0.1\tlocalhost
+        ::1\tlocalhost ip6-localhost ip6-loopback
+        fe00::\tip6-localnet
+        ff00::\tip6-mcastprefix
+        ff02::1\tip6-allnodes
+        ff02::2\tip6-allrouters
+
+        """
+    for h in t.extra_hosts {
+        // name:address, or name=address, where the address may have colons of its own.
+        let (name, address) = split_option(h)
+        out.push("${if address == "host-gateway" { linux.show_ip(ports.MAC) } else { address }}\t$name\n")
+    }
+    out.push(links)
+    let s = c.setup
+    let names = if s.domainname.is_empty() { s.hostname.clone() } else { "${s.hostname}.${s.domainname} ${s.hostname}" }
+    for p in c.endpoints {
+        if p.ip != 0 { out.push("${linux.show_ip(p.ip)}\t$names\n") }
+    }
+    out
+}
+
+/// On networks that people made, programs expect the name server that knows the other containers at
+/// Docker's address. Elsewhere, they get the real one, which also works for containers in containers.
+/// Servers that someone asked for come after the first, which leaves other names to them.
+fn resolv_file(t: Terms) -> str {
+    let named = t.mode() is .Joined && t.main_network() != DEFAULT
+    let out = ""
+    if named { out.push("nameserver ${linux.show_ip(ports.NAMES_IN_CONTAINERS)}\n") }
+    for server in t.dns { out.push("nameserver $server\n") }
+    if !named && t.dns.is_empty() { out.push("nameserver ${linux.show_ip(ports.NAMES)}\n") }
+    out.push(list_line("search", t.dns_search))
+    let options = t.dns_options.clone()
+    let dots = false
+    for o in options { dots = dots || o.starts_with("ndots:") }
+    // Names of containers have no dots, and still are whole.
+    if named && !dots { options.push("ndots:0") }
+    out.push(list_line("options", options))
+    out
+}
+
+priv fn list_line(name: str, words: [str]) -> str {
+    if words.len == 0 { return "" }
+    let out = name.clone()
+    for w in words { out.push(" $w") }
+    "$out\n"
+}

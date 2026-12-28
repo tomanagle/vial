@@ -1,0 +1,403 @@
+namespace engine
+
+// Projects that sleep. A Compose project, or a container that isn't part of one, can ask for this with the
+// label `vial.sleep`, such as `15m`: when nothing needed it for that long, Linux stops all of its programs at
+// once, and `press` moves their memory to the disk. People can have a project sleep as well. The agent says
+// when something reaches it, and then its programs go on as if nothing had happened.
+//
+// `docker` still shows its containers as running, so that nobody starts them again.
+
+/// Containers that sleep and wake together.
+struct Project {
+    /// What Compose calls it, or the number of the only container in it. Empty when this entry is free.
+    key: str
+    rest: Rest
+    /// When something last needed it.
+    used: u64
+    /// When we last looked at how much its programs do.
+    looked: u64
+    /// The agent has to know this table before the project can sleep.
+    table: u64
+    /// Its memory is on the disk.
+    stored: bool
+}
+
+@derive(Copy, Eq)
+enum Rest {
+    Awake
+    /// It sleeps as soon as the agent knows, and no health check is in the middle of something.
+    Settling
+    Asleep
+}
+
+const LABEL: str = "vial.sleep"
+const COMPOSE_LABEL: str = "com.docker.compose.project"
+const MILLISECOND: u64 = 1000000
+const SHORTEST_NAP: i64 = 10000000000
+/// What's asleep for this long probably stays asleep for a while.
+const STORE_AFTER: u64 = 5000 * MILLISECOND
+
+/// How long a project may be idle before it sleeps, in nanoseconds. 0 means forever.
+fn read_nap(labels: Map<str, str>) -> u64 fails { Problem } {
+    let text = labels.get(LABEL) ?? return 0
+    if text is "" | "0" | "never" { return 0 }
+    let time = read_duration(text) ?? fail problem(400, "invalid label $LABEL: '$text' isn't a time such as 15m")
+    if time < SHORTEST_NAP { fail problem(400, "invalid label $LABEL: a project can't sleep after less than 10 seconds") }
+    time.cast_unsigned()
+}
+
+/// What tells a container's project from others.
+fn Container.project_key(c: Container) -> str {
+    let name = c.saved.setup.labels.get(COMPOSE_LABEL) ?? ""
+    if name.is_empty() { c.saved.id.clone() } else { name }
+}
+
+/// The containers of a project that run, or are about to.
+fn Engine.crew(e: Engine, p: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0..e.containers.len() {
+        if !e.containers[c].gone && e.containers[c].project == p { out.push(c) }
+    }
+    out
+}
+
+/// The longest time that one of a project's containers asks for counts.
+priv fn Engine.nap_of(e: Engine, p: u64) -> u64 {
+    let most: u64 = 0
+    for c in e.crew(p) { most = std.num.max(most, read_nap(e.containers[c].saved.setup.labels) ?? 0) }
+    most
+}
+
+/// A container is about to start. This comes before its links are made, because they say whose it is.
+fn Engine.enter_project(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    let key = e.containers[c].project_key()
+    let at = e.projects.len()
+    for p in 0..e.projects.len() {
+        if e.projects[p].key.is_empty() && at == e.projects.len() { at = p }
+    }
+    for p in 0..e.projects.len() {
+        if e.projects[p].key == key { at = p }
+    }
+    if at == e.projects.len() || e.projects[at].key.is_empty() {
+        let now = std.sys.Clock.now()
+        let new = Project { key, rest: .Awake, used: now, looked: now, table: 0, stored: false }
+        if at == e.projects.len() { e.projects.push(new) } else { e.projects[at] = new }
+    }
+    e.containers[c].project = at
+    e.containers[c].worked = 0
+    e.need_project(at)
+    // Something that shares its network, for example, could reach a project without anyone noticing.
+    for p in 0..e.projects.len() {
+        if e.projects[p].rest != .Awake && !e.what_prevents(p).is_empty() { e.need_project(p) }
+    }
+    e.look_soon(0)
+}
+
+/// A container has ended.
+fn Engine.leave_project(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    let p = e.containers[c].project
+    if p == NOWHERE { return }
+    e.containers[c].project = NOWHERE
+    e.containers[c].health.held = false
+    if !e.crew(p).is_empty() {
+        e.fall_asleep(p)
+        return
+    }
+    e.wake(p)
+    e.projects[p].key = ""
+}
+
+/// Something needs a container, so its project mustn't sleep.
+fn Engine.need(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    if e.containers[c].project != NOWHERE { e.need_project(e.containers[c].project) }
+}
+
+fn Engine.need_project(mut e: Engine, p: u64) needs { std.sys.Host, linux.Sys } {
+    e.projects[p].used = std.sys.Clock.now()
+    e.wake(p)
+}
+
+/// The agent says that something reached the containers whose links have this group.
+fn Engine.reached(mut e: Engine, group: u32) needs { std.sys.Host, linux.Sys } {
+    if group < ports.PROJECT_GROUPS { return }
+    let p = (group - ports.PROJECT_GROUPS).to_u64()
+    if p < e.projects.len() && !e.projects[p].key.is_empty() { e.need_project(p) }
+}
+
+/// The group of a container's links. Those of our own containers belong to nobody.
+fn Container.link_group(c: Container) -> u32 { if c.project == NOWHERE { 0 } else { ports.PROJECT_GROUPS + c.project.to_u32() } }
+
+/// What the agent has to know about projects.
+fn Engine.sleepers(e: Engine) -> Vec<SleeperReport> {
+    let out: Vec<SleeperReport> = []
+    for p in 0..e.projects.len() {
+        if e.projects[p].key.is_empty() || e.projects[p].rest == .Awake && e.nap_of(p) == 0 { continue }
+        let containers = e.crew(p)
+        let on_host = false
+        for c in containers { on_host = on_host || e.containers[c].terms.mode() is .Host }
+        if on_host { containers.push(ON_HOST) }
+        out.push(SleeperReport { group: ports.PROJECT_GROUPS + p.to_u32(), containers, asleep: e.projects[p].rest != .Awake })
+    }
+    out
+}
+
+/// Starts to put a project to sleep. From when the agent has heard of it, whatever reaches the project
+/// stops that again, so nothing comes too late to be noticed.
+priv fn Engine.put_to_sleep(mut e: Engine, p: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    // One without any network could be the first that needs it.
+    e.wait_for_agent()?
+    e.projects[p].rest = .Settling
+    e.tell_agent()
+    e.projects[p].table = e.agent.table
+}
+
+/// Stops a project's programs, once everything is ready for that.
+fn Engine.fall_asleep(mut e: Engine, p: u64) needs { std.sys.Host, linux.Sys } {
+    if e.projects[p].rest != .Settling || e.agent.heard < e.projects[p].table { return }
+    let crew = e.crew(p)
+    for c in crew {
+        // The check has a limit of its own, and we hear when it's over.
+        if e.containers[c].health.exec >= 0 { return }
+    }
+    for c in crew {
+        let group = e.containers[c].group()
+        let _ = (try linux.write_setting(linux.HERE, "$group/memory.swap.max", "max")).ok()
+        if !e.containers[c].paused { let _ = (try linux.write_setting(linux.HERE, "$group/cgroup.freeze", "1")).ok() }
+    }
+    e.projects[p].rest = .Asleep
+    e.projects[p].stored = false
+    e.projects[p].looked = std.sys.Clock.now()
+    e.look_soon(STORE_AFTER)
+    for n in e.waiting_for_sleep(p) { e.respond(n, 200, std.json.encode(e.project_facts(e.projects[p].key))) }
+}
+
+/// Lets a project's programs go on.
+fn Engine.wake(mut e: Engine, p: u64) needs { std.sys.Host, linux.Sys } {
+    let was = e.projects[p].rest
+    if was == .Awake { return }
+    e.projects[p].rest = .Awake
+    if e.presser.0 > 0 && e.presser.1 == p { let _ = linux.Sys.kill(e.presser.0, linux.SIGKILL) }
+    for c in e.crew(p) {
+        let group = e.containers[c].group()
+        if was == .Asleep && !e.containers[c].paused { let _ = (try linux.write_setting(linux.HERE, "$group/cgroup.freeze", "0")).ok() }
+        // What's on the disk comes back when a program uses it. Nothing more goes there.
+        let _ = (try linux.write_setting(linux.HERE, "$group/memory.swap.max", "0")).ok()
+        if e.containers[c].health.held {
+            e.containers[c].health.held = false
+            e.next_check(c)
+        }
+    }
+    e.projects[p].looked = std.sys.Clock.now()
+    e.tell_agent()
+    e.look_soon(0)
+    for n in e.waiting_for_sleep(p) { e.refuse(n, problem(409, "something needed ${e.project_name(p)}, so it didn't sleep")) }
+}
+
+fn Container.group(c: Container) -> str { "/sys/fs/cgroup/${cgroup_of(c.saved.id)}" }
+
+/// Whether a container's programs are stopped, or are about to be. Nothing should start in it meanwhile.
+fn Engine.is_resting(e: Engine, c: u64) -> bool { e.containers[c].project != NOWHERE && e.projects[e.containers[c].project].rest != .Awake }
+
+priv fn Engine.waiting_for_sleep(e: Engine, p: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..e.clients.len() {
+        if e.clients[n].fd >= 0 && e.clients[n].doing == .Sleep && e.clients[n].project == p { out.push(n) }
+    }
+    out
+}
+
+/// Has us look at projects after this time, or earlier.
+priv fn Engine.look_soon(mut e: Engine, after: u64) needs { std.sys.Clock } {
+    let at = std.sys.Clock.now() + after
+    if e.next_look == 0 || e.next_look > at { e.next_look = at }
+}
+
+/// Puts projects to sleep that nothing has needed for long enough, and stores the memory of those that sleep.
+fn Engine.look_at_projects(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    let now = std.sys.Clock.now()
+    if e.next_look == 0 || now < e.next_look { return }
+    e.next_look = 0
+    for p in 0..e.projects.len() {
+        if e.projects[p].key.is_empty() { continue }
+        match e.projects[p].rest {
+            .Settling => {}
+            .Asleep => {
+                let at = e.projects[p].looked + STORE_AFTER
+                if e.projects[p].stored || e.presser.0 > 0 { continue }
+                if now < at { e.look_soon(at - now) } else { e.press_project(p) }
+            }
+            .Awake => {
+                let nap = e.nap_of(p)
+                if nap == 0 { continue }
+                let every = std.num.clamp(nap / 10, 1000 * MILLISECOND, 60000 * MILLISECOND)
+                let at = e.projects[p].looked + every
+                if now < at {
+                    e.look_soon(at - now)
+                    continue
+                }
+                let works = e.is_working(p, now - e.projects[p].looked)
+                e.projects[p].looked = now
+                if works || !e.what_needs(p).is_empty() { e.projects[p].used = now }
+                if now - e.projects[p].used >= nap && e.what_prevents(p).is_empty() && (try e.put_to_sleep(p)) is .Ok(_) { continue }
+                e.look_soon(every)
+            }
+        }
+    }
+}
+
+/// Whether one of the project's containers used more than a twentieth of a processor since we last looked.
+priv fn Engine.is_working(mut e: Engine, p: u64, time: u64) -> bool needs { std.sys.Fs } {
+    let busy = false
+    for c in e.crew(p) {
+        let worked = count(read_counts("${e.containers[c].group()}/cpu.stat"), "usage_usec") * 1000
+        // The first time, there's nothing to compare it with.
+        if e.containers[c].worked > 0 && worked.saturating_sub(e.containers[c].worked) > time / 20 { busy = true }
+        e.containers[c].worked = std.num.max(worked, 1)
+    }
+    busy
+}
+
+/// Why a project shouldn't sleep right now, although nothing was sent to it, or an empty text.
+priv fn Engine.what_needs(e: Engine, p: u64) -> str {
+    for c in e.crew(p) {
+        let name = e.containers[c].saved.name
+        if e.containers[c].state != .Running { return "$name is starting" }
+        if e.containers[c].health.word == .Starting { return "$name isn't healthy yet" }
+        if e.containers[c].visits > 0 { return "someone copies files of $name" }
+        for i in e.clients {
+            if i.fd < 0 || i.doing != .Attached || i.container != c { continue }
+            if i.exec >= 0 { return "someone runs a program in $name" }
+            if i.sends_input { return "someone is attached to $name" }
+        }
+    }
+    ""
+}
+
+/// Why a project can't sleep at all, or an empty text. Some things that containers share would let others
+/// reach it without anyone noticing, or have them wait for it.
+priv fn Engine.what_prevents(e: Engine, p: u64) -> str {
+    let crew = e.crew(p)
+    for c in crew {
+        if e.containers[c].state == .Starting { return "${e.containers[c].saved.name} is starting" }
+    }
+    for o in 0..e.containers.len() {
+        let other = e.containers[o]
+        // One that's about to start is part of a project already.
+        if other.gone || !other.state.is_live() && other.project == NOWHERE || other.project == p { continue }
+        for c in crew {
+            let mine = e.containers[c]
+            let shared = if mine.terms.mode() is .Host && other.terms.mode() is .Host {
+                "the host's network"
+            } else if e.is_partner_of(mine, o) || e.is_partner_of(other, c) {
+                "its network or processes"
+            } else {
+                shared_volume(mine, other)
+            }
+            if !shared.is_empty() { return "${mine.saved.name} shares $shared with ${other.saved.name}, which isn't part of it" }
+        }
+    }
+    ""
+}
+
+/// Whether a container asked for something of another one's, such as its network.
+priv fn Engine.is_partner_of(e: Engine, c: Container, other: u64) -> bool {
+    for name in c.terms.partners() {
+        if (e.find_container(name) ?? NOWHERE) == other { return true }
+    }
+    false
+}
+
+priv fn shared_volume(a: Container, b: Container) -> str {
+    for m in a.saved.mounts {
+        for n in b.saved.mounts {
+            if !m.name.is_empty() && m.name == n.name { return "the volume ${m.name}" }
+        }
+    }
+    ""
+}
+
+// What people and `vial` can ask for.
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ProjectFacts {
+    name: str
+    /// `running`, `asleep` or `stopped`.
+    state: str
+    /// The names of its containers.
+    containers: Vec<str>
+    /// After how many idle seconds it sleeps, or 0.
+    sleeps_after: u64
+    /// For how many seconds nothing has needed it.
+    idle: u64
+    /// Why it can't sleep, if something is in the way.
+    needed: str
+}
+
+priv fn Engine.project_name(e: Engine, p: u64) -> str {
+    for c in e.crew(p) {
+        if e.containers[c].saved.id == e.projects[p].key { return e.containers[c].saved.name.clone() }
+    }
+    e.projects[p].key.clone()
+}
+
+fn Engine.project_facts(e: Engine, key: str) -> ProjectFacts needs { std.sys.Clock } {
+    let out = ProjectFacts { name: key.clone(), state: "stopped", containers: [], sleeps_after: 0, idle: 0, needed: "" }
+    for c in e.containers {
+        if !c.is_visible() || c.project_key() != key { continue }
+        out.containers.push(c.saved.name.clone())
+        if c.saved.id == key { out.name = c.saved.name.clone() }
+    }
+    std.slice.sort(mut out.containers)
+    for p in 0..e.projects.len() {
+        if e.projects[p].key != key { continue }
+        out.state = if e.projects[p].rest == .Asleep { "asleep" } else { "running" }
+        out.sleeps_after = e.nap_of(p) / (1000 * MILLISECOND)
+        out.idle = (std.sys.Clock.now() - e.projects[p].used) / (1000 * MILLISECOND)
+        if e.projects[p].rest == .Awake { out.needed = first_text(e.what_prevents(p), e.what_needs(p)) }
+    }
+    out
+}
+
+priv fn first_text(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+fn Engine.list_projects(e: Engine) -> Vec<ProjectFacts> needs { std.sys.Clock } {
+    let keys: Vec<str> = []
+    for c in e.containers {
+        if c.is_visible() && !keys.contains(c.project_key()) { keys.push(c.project_key()) }
+    }
+    let out: Vec<ProjectFacts> = []
+    for key in keys { out.push(e.project_facts(key)) }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Finds a project that runs by its name, or by one of its containers.
+priv fn Engine.find_project(e: Engine, name: str) -> u64 fails { Problem } {
+    for p in 0..e.projects.len() {
+        if e.projects[p].key == name { return p }
+    }
+    let c = e.find_container(name) ?? fail problem(404, "No such project or container: $name")
+    if e.containers[c].project == NOWHERE { fail problem(409, "$name isn't running") }
+    e.containers[c].project
+}
+
+/// Answers `/vial/projects`, and `/vial/projects/NAME/sleep` or `wake`.
+fn Engine.answer_about_projects(mut e: Engine, n: u64, method: str, path: Vec<str>) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if path.is_empty() && method == "GET" {
+        e.respond(n, 200, std.json.encode(e.list_projects()))
+        return
+    }
+    if path.len() != 2 || method != "POST" || !(path[1] is "sleep" | "wake") { fail problem(404, "page not found") }
+    let p = e.find_project(path[0])?
+    if path[1] == "wake" { e.need_project(p) }
+    if path[1] == "wake" || e.projects[p].rest == .Asleep {
+        e.respond(n, 200, std.json.encode(e.project_facts(e.projects[p].key)))
+        return
+    }
+    let why = e.what_prevents(p)
+    if !why.is_empty() { fail problem(409, "${e.project_name(p)} can't sleep: $why") }
+    e.clients[n].doing = .Sleep
+    e.clients[n].project = p
+    if e.projects[p].rest == .Awake { e.put_to_sleep(p)? }
+}

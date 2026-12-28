@@ -1,0 +1,187 @@
+namespace engine
+
+// What happens to containers, images, networks and volumes, for those who want to hear about it.
+// `docker events` shows it, and Compose uses it to follow its containers.
+
+struct Event {
+    /// Nanoseconds since 1970.
+    at: i64
+    /// Such as `container`.
+    kind: str
+    /// Such as `start`.
+    action: str
+    id: str
+    facts: Map<str, str>
+    /// All of that as Docker sends it.
+    line: str
+}
+
+/// Which events a client wants.
+@derive(Default)
+struct EventsWanted {
+    filters: Vec<(str, Vec<str>)>
+    /// 0 when it wants to hear about them until it hangs up.
+    until: i64
+}
+
+/// How many past events people can still ask for.
+const EVENTS_KEPT: u64 = 256
+
+/// A client that doesn't read what we send gets cut off at some point.
+const EVENTS_WAITING_MAX: u64 = 16777216
+
+@derive(std.Json)
+priv struct EventLine {
+    // Docker sends the most important things about containers and images twice.
+    @std.Json(omit_empty: true)
+    status: str
+    @std.Json(omit_empty: true)
+    id: str
+    @std.Json(omit_empty: true)
+    from: str
+    @std.Json(rename: "Type")
+    kind: str
+    @std.Json(rename: "Action")
+    action: str
+    @std.Json(rename: "Actor")
+    actor: Actor
+    scope: str
+    time: i64
+    @std.Json(rename: "timeNano")
+    time_nano: i64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Actor {
+    @std.Json(rename: "ID")
+    id: str
+    attributes: Map<str, str>
+}
+
+/// Tells everyone who wants to know, and remembers it for those who ask later.
+fn Engine.happened(mut e: Engine, kind: str, action: str, id: str, move facts: Map<str, str>) needs { std.sys.Clock } {
+    if action is "start" | "die" | "rename" | "connect" | "disconnect" { e.look_at_names() }
+    let at = std.sys.Clock.wall().ns
+    let twice = kind is "container" | "image"
+    let line = EventLine {
+        status: if twice { action.clone() } else { "" }, id: if twice { id.clone() } else { "" }, from: if kind == "container" { facts.get("image") ?? "" } else { "" }
+        kind: kind.clone(), action: action.clone(), actor: Actor { id: id.clone(), attributes: facts.clone() }, scope: "local", time: at / 1000000000, time_nano: at
+    }
+    let v = Event { at, kind: kind.clone(), action: action.clone(), id: id.clone(), facts, line: "${std.json.encode(line)}\n" }
+    for n in 0..e.clients.len() {
+        if e.clients[n].fd < 0 || e.clients[n].doing != .Events || !v.fits(e.clients[n].events.filters) { continue }
+        http1.push_piece(mut e.clients[n].output, v.line)
+        if e.clients[n].output.len() > EVENTS_WAITING_MAX { e.clients[n].closing = true }
+    }
+    if e.events.len() >= EVENTS_KEPT { let _ = e.events.pop_front() }
+    e.events.push_back(v)
+}
+
+/// The same for something that happened to a container.
+fn Engine.container_event(mut e: Engine, c: u64, action: str, more: [(str, str)]) needs { std.sys.Clock } {
+    let saved = e.containers[c].saved
+    if !saved.is_docker() {
+        // Docker's clients don't hear about machines, but they have names for a browser.
+        e.look_at_names()
+        return
+    }
+    let facts = saved.setup.labels.clone()
+    let _ = facts.put("image", saved.setup.image.clone())
+    let _ = facts.put("name", saved.name.clone())
+    for (name, value) in more { let _ = facts.put(name.clone(), value.clone()) }
+    let id = saved.id.clone()
+    e.happened("container", action, id, facts)
+}
+
+/// The same for something else, with a few facts.
+fn Engine.event(mut e: Engine, kind: str, action: str, id: str, more: [(str, str)]) needs { std.sys.Clock } {
+    let facts: Map<str, str> = Map.new()
+    for (name, value) in more { let _ = facts.put(name.clone(), value.clone()) }
+    e.happened(kind, action, id, facts)
+}
+
+/// The same for a container that joins a network or leaves it.
+fn Engine.network_event(mut e: Engine, action: str, c: u64, i: u64) needs { std.sys.Clock } {
+    if !e.containers[c].saved.is_docker() { return }
+    let p = e.containers[c].saved.endpoints[i].clone()
+    let container = e.containers[c].saved.id.clone()
+    let kind = match p.network {
+        "host" => "host"
+        "none" => "null"
+        _ => "bridge"
+    }
+    e.event("network", action, p.network_id, [("container", container), ("name", p.network.clone()), ("type", kind)])
+}
+
+/// The same for the volumes that a container begins or stops to use.
+fn Engine.volume_events(mut e: Engine, c: u64, action: str) needs { std.sys.Clock } {
+    let id = e.containers[c].saved.id.clone()
+    for m in e.containers[c].saved.mounts.clone() {
+        if m.kind != "volume" { continue }
+        let facts: Vec<(str, str)> = [("container", id.clone()), ("driver", "local")]
+        if action == "mount" { facts.append_move([("destination", m.at.clone()), ("propagation", ""), ("read/write", "${m.writable}")]) }
+        e.event("volume", action, m.name, facts)
+    }
+}
+
+/// Whether someone wants to hear about it. One value of each filter has to fit, except that all labels do.
+fn Event.fits(v: Event, filters: Vec<(str, Vec<str>)>) -> bool {
+    for (name, values) in filters {
+        let fits = values.is_empty()
+        for wanted in values {
+            fits = match name {
+                "type" => v.kind == wanted
+                // `exec_create: ls` is an `exec_create`.
+                "event" => v.action == wanted || v.action.starts_with("$wanted:")
+                "label" => has_label(v.facts, wanted)
+                "scope" => wanted == "local"
+                "image" => is_image(v.id, wanted) || is_image(v.facts.get(if v.kind == "image" { "name" } else { "image" }) ?? "", wanted)
+                _ => v.kind == name && (v.id.starts_with(wanted) || (v.facts.get("name") ?? "") == wanted)
+            }
+            if fits != (name == "label") { break }
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Whether an image is the one that's wanted, with a tag or without.
+priv fn is_image(image: str, wanted: str) -> bool {
+    if image == wanted { return true }
+    let rest = image.strip_prefix(wanted) ?? return false
+    rest.starts_with(":") || rest.starts_with("@")
+}
+
+/// Sends what a client wants to know, and what happens from now on.
+fn Engine.start_events(mut e: Engine, n: u64, t: http1.Target) needs { std.sys.Host } fails { Problem } {
+    let filters = read_filters(t.value("filters"))?
+    for (name, _) in filters {
+        if !(name is "type" | "event" | "label" | "scope" | "image" | "container" | "network" | "volume" | "daemon" | "plugin" | "service" | "node" | "secret" | "config") {
+            fail problem(400, "invalid filter '$name'")
+        }
+    }
+    let since = read_age(t.value("since"))
+    let until = read_age(t.value("until")) ?? 0
+    if since is .None && !(t.value("since") is "" | "0") { fail problem(400, "invalid time: ${t.value("since")}") }
+    e.respond_slowly(n, "application/json", .Events)
+    if since is .Some(_) || until != 0 {
+        let from = since ?? 0
+        for i in 0..e.events.len() {
+            let v = e.events.get(i) ?? break
+            if v.at >= from && (until == 0 || v.at <= until) && v.fits(filters) { http1.push_piece(mut e.clients[n].output, v.line) }
+        }
+    }
+    e.clients[n].events = EventsWanted { filters, until }
+    e.end_events()
+}
+
+/// Lets clients go that have heard all they wanted.
+fn Engine.end_events(mut e: Engine) needs { std.sys.Clock } {
+    let now: i64 = 0
+    for n in 0..e.clients.len() {
+        if e.clients[n].fd < 0 || e.clients[n].doing != .Events || e.clients[n].events.until == 0 { continue }
+        if now == 0 { now = std.sys.Clock.wall().ns }
+        if e.clients[n].events.until <= now { e.finish_response(n) }
+    }
+}

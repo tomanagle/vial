@@ -1,0 +1,189 @@
+namespace engine
+
+// What processes need that have a client's connection: the rest of its request, and a way to answer.
+
+/// The client's connection. `serve` leaves it alone until this process ends.
+const LENT: i32 = 3
+
+/// The status of a failure after the answer began, when all that's left to do is to hang up.
+const CUT: u16 = 1
+
+/// Reads what this process should do, and what had arrived of the request's body already.
+fn read_errand<T: std.Json>() -> (T, std.bytes.Bytes) needs { linux.Sys } fails { Problem } {
+    let all = linux.read_all(0) ?? fail problem(500, "could not read what to do")
+    let end = std.bytes.find_byte(all.view_of(), 0, all.len(), '\n')
+    let what = std.json.decode_bytes<T>(all.view_range(0, end)) ?? fail problem(500, "could not read what to do")
+    linux.may_wait(LENT) ?? fail problem(CUT, "")
+    all.consume(std.num.min(end + 1, all.len()))
+    (what, all)
+}
+
+/// The body of the request.
+struct Incoming {
+    body: http1.Body
+    /// What arrived and hasn't been used.
+    raw: std.bytes.Bytes
+}
+
+/// `size` is `.None` when the body comes in pieces.
+fn Incoming.new(size: Option<u64>, move raw: std.bytes.Bytes) -> Incoming {
+    let body: http1.Body = match size {
+        .Some(left) => .Sized { left }
+        .None => .Pieces { left: 0, at: .Size }
+    }
+    Incoming { body, raw }
+}
+
+/// Adds the next part to `out`. Returns false at the end.
+fn Incoming.next(mut i: Incoming, mut out: std.bytes.Bytes) -> bool needs { linux.Sys } fails { Problem } {
+    while !i.body.is_done() {
+        if i.raw.is_empty() { i.receive()? }
+        let before = out.len()
+        let used = i.body.take(i.raw.view_of(), mut out) ?? fail problem(400, "that isn't a valid request")
+        i.raw.consume(used)
+        if out.len() > before { return true }
+        // The size of a piece may have arrived halfway.
+        if used == 0 && !i.body.is_done() { i.receive()? }
+    }
+    false
+}
+
+priv fn Incoming.receive(mut i: Incoming) needs { linux.Sys } fails { Problem } {
+    let before = i.raw.len()
+    i.raw.resize(before + IN_ONE_GO, 0)
+    let size = (linux.Sys.receive(LENT, mut i.raw.slice_mut(before, before + IN_ONE_GO), 0) ?? fail problem(CUT, "")).to_u64()
+    if size == 0 { fail problem(CUT, "") }
+    i.raw.truncate(before + size)
+}
+
+/// Reads what's left and forgets it. The client may only listen once it has sent everything.
+fn Incoming.skip(mut i: Incoming) needs { linux.Sys } fails { Problem } {
+    let rest = std.bytes.Bytes.new()
+    while i.next(mut rest)? { rest.clear() }
+}
+
+/// An archive in the body of a request, without its compression.
+struct Unwrapped {
+    input: Incoming
+    opener: Opener
+    part: std.bytes.Bytes
+    /// How much of the part was used, and whether there's more to get out of it.
+    at: u64
+    more: bool
+    open: Vec<u8>
+}
+
+fn Unwrapped.new(move input: Incoming) -> Unwrapped { Unwrapped { input, opener: Opener.new(), part: std.bytes.Bytes.new(), at: 0, more: false, open: [] } }
+
+/// Gets the next bytes ready. Returns false at the end.
+fn Unwrapped.next(mut u: Unwrapped) -> bool needs { linux.Sys } fails { Problem } {
+    u.open.clear()
+    while u.more {
+        u.more = u.opener.open(u.part.view_of(), mut u.at, mut u.open)?
+        if !u.open.is_empty() { return true }
+    }
+    u.part.clear()
+    while u.input.next(mut u.part)? {
+        if u.opener.is_plain(u.part.view_of())? { return true }
+        u.at = 0
+        loop {
+            u.more = u.opener.open(u.part.view_of(), mut u.at, mut u.open)?
+            if !u.open.is_empty() { return true }
+            if !u.more { break }
+        }
+        u.part.clear()
+    }
+    let _ = u.opener.finish(mut u.open)?
+    !u.open.is_empty()
+}
+
+fn Unwrapped.bytes(u: Unwrapped) -> [u8] { if u.opener.is_packed() { u.open } else { u.part.view_of() } }
+
+const IN_ONE_GO: u64 = 262144
+
+/// An archive or something else on its way out. The client gets it in pieces, unless there's a layer that it
+/// should become.
+struct Outgoing { part: std.bytes.Bytes, layer: Vec<Arrival> }
+
+fn Outgoing.start(move fields: Vec<(str, str)>, body: bool) -> Outgoing needs { linux.Sys } fails { Problem } {
+    if body { fields.push(("Transfer-Encoding", "chunked")) }
+    let head = std.bytes.Bytes.new()
+    http1.push_response(mut head, 200, fields)
+    linux.send_all(LENT, head.view_of()) ?? fail problem(CUT, "")
+    Outgoing { part: std.bytes.Bytes.new(), layer: [] }
+}
+
+/// Sends what's waiting, if that's enough to be worth it.
+fn Outgoing.settle(mut o: Outgoing) needs { linux.Sys } fails { std.os.Errno } {
+    if o.part.len() >= IN_ONE_GO { o.flush()? }
+}
+
+priv fn Outgoing.flush(mut o: Outgoing) needs { linux.Sys } fails { std.os.Errno } {
+    if o.part.is_empty() { return }
+    if !o.layer.is_empty() {
+        o.layer[0].take(o.part.view_of()) ?? fail std.os.Errno { code: linux.EIO }
+        o.part.clear()
+        return
+    }
+    let piece = std.bytes.Bytes.with_capacity(o.part.len() + 32)
+    http1.push_piece(mut piece, o.part.view_of())
+    o.part.clear()
+    linux.send_all(LENT, piece.view_of())?
+}
+
+fn Outgoing.finish(mut o: Outgoing) needs { linux.Sys } fails { std.os.Errno } {
+    oci.push_archive_end(mut o.part)
+    o.end()?
+}
+
+/// Ends the answer.
+fn Outgoing.end(mut o: Outgoing) needs { linux.Sys } fails { std.os.Errno } {
+    o.flush()?
+    if !o.layer.is_empty() { return }
+    let end = std.bytes.Bytes.new()
+    http1.push_last_piece(mut end)
+    linux.send_all(LENT, end.view_of())?
+}
+
+/// Sends a lot at once, without copying it.
+fn Outgoing.pass(mut o: Outgoing, bytes: [u8]) needs { linux.Sys } fails { std.os.Errno } {
+    if bytes.len == 0 { return }
+    o.flush()?
+    let size = std.bytes.Bytes.new()
+    size.push_hex(bytes.len, 1, .Lower)
+    size.push_str("\r\n")
+    linux.send_all(LENT, size.view_of())?
+    linux.send_all(LENT, bytes)?
+    linux.send_all(LENT, b"\r\n")?
+}
+
+/// Tells the client something right away, as a line of JSON.
+fn Outgoing.say(mut o: Outgoing, json: str) needs { linux.Sys } fails { Problem } {
+    o.part.push_str("$json\r\n")
+    o.flush() ?? fail problem(CUT, "")
+}
+
+/// Starts an answer that's made of such lines.
+fn start_lines() -> Outgoing needs { linux.Sys } fails { Problem } {
+    let fields = usual_fields()
+    fields.push(("Content-Type", "application/json"))
+    Outgoing.start(fields, true)?
+}
+
+/// The line that says what went wrong, once it's too late for a status that does.
+fn failure_line(why: str) -> str {
+    let text = std.json.encode(why)
+    "{\"errorDetail\":{\"message\":$text},\"error\":$text}"
+}
+
+/// Sends a whole answer from a process that has the client's connection.
+fn answer_client(status: u16, json: str) needs { linux.Sys } fails { Problem } {
+    linux.may_wait(LENT) ?? fail problem(CUT, "")
+    let fields = usual_fields()
+    fields.push(("Content-Type", "application/json"))
+    fields.push(("Content-Length", "${json.len()}"))
+    let out = std.bytes.Bytes.new()
+    http1.push_response(mut out, status, fields)
+    out.push_str(json)
+    linux.send_all(LENT, out.view_of()) ?? fail problem(CUT, "")
+}

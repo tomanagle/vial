@@ -1,0 +1,152 @@
+namespace engine
+
+/// How long something took or has been, in the words that `docker ps` uses.
+fn duration_words(seconds: i64) -> str {
+    let minutes = seconds / 60
+    let hours = (seconds + 1800) / 3600
+    if seconds < 1 { return "Less than a second" }
+    if seconds == 1 { return "1 second" }
+    if seconds < 60 { return "$seconds seconds" }
+    if minutes == 1 { return "About a minute" }
+    if minutes < 60 { return "$minutes minutes" }
+    if hours == 1 { return "About an hour" }
+    if hours < 48 { return "$hours hours" }
+    let days = hours / 24
+    if days < 14 { return "$days days" }
+    if days < 60 { return "${days / 7} weeks" }
+    if days < 730 { return "${days / 30} months" }
+    "${days / 365} years"
+}
+
+/// The same in short, such as `1m30s`.
+fn short_duration(ns: i64) -> str {
+    if ns < 1000000000 { return "${ns / 1000000}ms" }
+    let seconds = ns / 1000000000
+    let out = ""
+    if seconds >= 3600 { out.push("${seconds / 3600}h") }
+    if seconds >= 60 { out.push("${seconds / 60 % 60}m") }
+    out.push("${seconds % 60}s")
+    out
+}
+
+/// A command as someone would type it, more or less.
+fn command_words(words: [str]) -> str {
+    let out = ""
+    for w in words {
+        if !out.is_empty() { out.push(" ") }
+        let quotes = w.is_empty() || w.contains(" ") || w.contains("\t") || w.contains("\n") || w.contains("\"")
+        if quotes { out.push("'${w.replace("'", "'\\''")}'") } else { out.push(w) }
+    }
+    out
+}
+
+fn joined(words: [str], between: str) -> str {
+    let out = ""
+    for n in 0..words.len {
+        if n > 0 { out.push(between) }
+        out.push(words[n])
+    }
+    out
+}
+
+/// A time as Docker writes it. 0 stands for never.
+fn time_words(ns: i64) -> str {
+    if ns == 0 { "0001-01-01T00:00:00Z" } else { std.time.format_rfc3339(std.time.Timestamp { ns }) }
+}
+
+/// Reads a time in a query: seconds since 1970, with a fraction or without.
+fn read_time(text: str) -> Option<i64> {
+    if text.is_empty() || text == "0" { return .None }
+    let dot = text.find(".") ?? text.len()
+    let seconds = std.num.parse_i64(text[0..dot]) ?? return .None
+    let fraction = if dot < text.len() { text[dot + 1..text.len()].clone() } else { "" }
+    while fraction.len() < 9 { fraction.push("0") }
+    // Nanoseconds since 1970 reach from the year 1677 to 2262.
+    if seconds < -9000000000 || seconds > 9000000000 { return .None }
+    let start = std.text.get_view(fraction, 0, 9) ?? return .None
+    .Some(seconds * 1000000000 + (std.num.parse_i64(start) ?? return .None))
+}
+
+/// Reads a time that's either a point, or how long ago it was, such as `24h` or `1h30m`.
+fn read_age(text: str) -> Option<i64> needs { std.sys.Clock } {
+    if (try std.time.parse_rfc3339(text)) is .Ok(t) { return .Some(t.ns) }
+    if read_time(text) is .Some(at) { return .Some(at) }
+    .Some(std.sys.Clock.wall().ns - (read_duration(text) ?? return .None))
+}
+
+/// Reads how long something takes, such as `90s`, `1h30m` or `500ms`, in nanoseconds.
+fn read_duration(text: str) -> Option<i64> {
+    let sum: i64 = 0
+    let rest = text.clone()
+    if rest.is_empty() { return .None }
+    while !rest.is_empty() {
+        let end = std.text.find_byte_from(rest, 0) { c => c < '0' || c > '9' } ?? return .None
+        // That's more hours than there are in the years that we can count.
+        if end > 7 { return .None }
+        let n = std.num.parse_i64(rest[0..end].clone()) ?? return .None
+        let next = std.text.find_byte_from(rest, end) { c => c >= '0' && c <= '9' } ?? rest.len()
+        let unit: i64 = match rest[end..next].clone() {
+            "h" => 3600000000000
+            "m" => 60000000000
+            "s" => 1000000000
+            "ms" => 1000000
+            _ => return .None
+        }
+        sum = sum.saturating_add(n.saturating_mul(unit))
+        rest = rest[next..rest.len()].clone()
+    }
+    if sum >= 9000000000000000000 { .None } else { .Some(sum) }
+}
+
+/// A name for a container that wasn't given one.
+fn made_up_name(random: [u8]) -> str {
+    "${QUALITIES[random[0].to_u64() % QUALITIES.len]}_${THINGS[random[1].to_u64() % THINGS.len]}"
+}
+
+const QUALITIES: [str; 48] = [
+    "amber", "bold", "brave", "bright", "brisk", "calm", "clever", "cosy", "crisp", "curious", "daring", "eager"
+    "fair", "fleet", "fond", "gentle", "glad", "golden", "grand", "happy", "hardy", "honest", "jolly", "keen"
+    "kind", "lively", "lucky", "mellow", "merry", "mighty", "neat", "nimble", "patient", "plucky", "polite", "proud"
+    "quick", "quiet", "rapid", "rosy", "silver", "steady", "sunny", "swift", "tidy", "warm", "wise", "witty"
+]
+const THINGS: [str; 48] = [
+    "acorn", "badger", "beacon", "birch", "bridge", "canyon", "cedar", "comet", "coral", "crane", "delta", "ember"
+    "falcon", "fern", "finch", "fjord", "forest", "garnet", "glacier", "harbour", "heron", "island", "kestrel", "lagoon"
+    "lantern", "lynx", "maple", "meadow", "meteor", "orchid", "otter", "pebble", "pine", "planet", "prairie", "puffin"
+    "quartz", "raven", "river", "robin", "saffron", "sparrow", "summit", "thistle", "tundra", "valley", "willow", "wren"
+]
+
+/// The number of a signal by its name, such as `TERM`, `SIGTERM`, `SIGRTMIN+3` or `15`.
+fn signal_number(name: str) -> Option<i32> {
+    let n = std.num.parse_i32(name) ?? -1
+    if n >= 0 { return if n > 0 && n <= 64 { .Some(n) } else { .None } }
+    let small = http1.lower(name)
+    let short = small.strip_prefix("sig") ?? small.clone()
+    for n in 0..SIGNALS.len {
+        if SIGNALS[n] == short { return .Some(n.to_i32() + 1) }
+    }
+    match short {
+        "cld" => return .Some(17)
+        "iot" => return .Some(6)
+        "poll" => return .Some(29)
+        "rtmin" => return .Some(34)
+        "rtmax" => return .Some(64)
+        _ => {}
+    }
+    // The ones that a program gives a meaning itself. systemd shuts down when it gets RTMIN+3.
+    if (try short.strip_prefix("rtmin+")).ok() is .Some(rest) {
+        let n = std.num.parse_i32(rest) ?? return .None
+        return if n > 0 && n <= 15 { .Some(34 + n) } else { .None }
+    }
+    if (try short.strip_prefix("rtmax-")).ok() is .Some(rest) {
+        let n = std.num.parse_i32(rest) ?? return .None
+        return if n > 0 && n <= 14 { .Some(64 - n) } else { .None }
+    }
+    .None
+}
+
+/// In Linux's order, from 1.
+const SIGNALS: [str; 31] = [
+    "hup", "int", "quit", "ill", "trap", "abrt", "bus", "fpe", "kill", "usr1", "segv", "usr2", "pipe", "alrm", "term"
+    "stkflt", "chld", "cont", "stop", "tstp", "ttin", "ttou", "urg", "xcpu", "xfsz", "vtalrm", "prof", "winch", "io", "pwr", "sys"
+]

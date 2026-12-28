@@ -1,0 +1,61 @@
+namespace engine
+
+/// A line of `docker history`.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct HistoryLine {
+    id: str
+    created: i64
+    created_by: str
+    tags: Option<Vec<str>>
+    size: u64
+    comment: str
+}
+
+/// The part of an image's config about how it was made, with the first step first.
+@derive(std.Json)
+struct Past {
+    @std.Json(default: true)
+    history: Vec<PastStep>
+}
+
+@derive(std.Json, Default)
+struct PastStep {
+    @std.Json(omit_empty: true)
+    created: str
+    @std.Json(omit_empty: true)
+    created_by: str
+    @std.Json(omit_empty: true)
+    author: str
+    @std.Json(omit_empty: true)
+    comment: str
+    /// It changed no files.
+    @std.Json(default: true)
+    empty_layer: bool
+}
+
+/// How an image was made, the last step first.
+fn image_history(i: Image) -> Vec<HistoryLine> needs { std.sys.Fs } fails { Problem } {
+    let bytes = read_document(i.config) ?? fail problem(500, "could not read the config of ${i.id}")
+    let past = oci.read_json<Past>(bytes.view_of()) ?? fail problem(500, "the config of ${i.id} isn't valid")
+    let lines: Vec<HistoryLine> = []
+    let layer: u64 = 0
+    for step in past.history {
+        let size: u64 = 0
+        if !step.empty_layer {
+            if layer < i.layers.len() { size = layer_size(i.layers[layer]) }
+            layer += 1
+        }
+        lines.push(HistoryLine {
+            id: "<missing>", created: created_at(step.created) / 1000000000, created_by: step.created_by.clone(), tags: .None, size, comment: step.comment.clone()
+        })
+    }
+    let out: Vec<HistoryLine> = []
+    while (try lines.pop()) is .Ok(line) { out.push(line) }
+    // Of the steps before the last, we only have the files.
+    if !out.is_empty() {
+        out[0].id = i.id.clone()
+        if !i.names.is_empty() { out[0].tags = .Some(short_names(i.names)) }
+    }
+    out
+}

@@ -1,0 +1,45 @@
+namespace engine
+
+fn changed(lines: Vec<str>) -> oci.Defaults fails { Problem, std.json.Bad } {
+    let s = oci.read_json<oci.Defaults>(r#"{"Env":["PATH=/bin","A=1"],"Cmd":["old"],"WorkingDir":"/srv","Labels":{"a":"1"}}"#)?
+    apply_instructions(mut s, lines)?
+    s
+}
+
+fn refusal(line: str) -> str fails { std.json.Bad } {
+    let s = oci.read_json<oci.Defaults>("{}")?
+    if (try apply_instructions(mut s, [line.clone()])) is .Err(p) { p.why } else { "" }
+}
+
+test "lines of a Dockerfile change what an image runs" {
+    let s = changed([
+        "CMD [\"a\", \"b c\"]", "ENV A=2 B=\"3 4\"", "env C $$A and $${D:-none}", "LABEL b='$$A' \"c d\"=e", "EXPOSE 80 90-91/udp",
+        "VOLUME /one /two\nUSER me", "WORKDIR sub/../other", "STOPSIGNAL SIGINT", "ONBUILD RUN make", "# nothing"
+    ])?
+    assert s.cmd == ["a", "b c"] && s.env == ["PATH=/bin", "A=2", "B=3 4", "C=2 and none"]
+    assert s.labels.get("a")? == "1" && s.labels.get("b")? == "$$A" && s.labels.get("c d")? == "e"
+    assert s.exposed_ports.contains("80/tcp") && s.exposed_ports.contains("90/udp") && s.exposed_ports.contains("91/udp")
+    assert s.volumes.contains("/one") && s.volumes.contains("/two") && s.user == "me"
+    assert s.working_dir == "/srv/other" && s.stop_signal == "SIGINT" && s.on_build == ["RUN make"]
+}
+
+test "another entrypoint drops the command that came with the image" {
+    assert changed(["ENTRYPOINT [\"x\"]"])?.cmd.is_empty()
+    assert changed(["CMD y", "ENTRYPOINT [\"x\"]"])?.cmd == ["/bin/sh", "-c", "y"]
+}
+
+test "health checks are read from their line" {
+    let s = changed(["HEALTHCHECK --interval=5s --retries=2 CMD test -e /ok"])?
+    assert s.healthcheck.contains("\"Test\":[\"CMD-SHELL\",\"test -e /ok\"]") && s.healthcheck.contains("5000000000") && s.healthcheck.contains("\"Retries\":2")
+    assert changed(["HEALTHCHECK NONE"])?.healthcheck.contains("[\"NONE\"]")
+}
+
+test "lines that make no sense are refused" {
+    assert refusal("RUN make")? == "RUN is not a valid change command"
+    assert refusal("USER")? == "USER requires at least one argument"
+    assert refusal("ENV A")? == "ENV must have two arguments"
+    assert refusal("ENV A=\"b")?.contains("double-quote")
+    assert refusal("EXPOSE 90-80")? == "invalid containerPort: 90-80"
+    assert refusal("STOPSIGNAL never")? == "invalid signal: never"
+    assert refusal("ONBUILD FROM x")? == "FROM isn't allowed as an ONBUILD trigger"
+}

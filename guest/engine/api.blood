@@ -1,0 +1,312 @@
+namespace engine
+
+// What the `docker` command sends, in Docker's own words. Fields that it may leave out or set to null
+// are empty then.
+
+/// What to run, and how it looks from inside. Docker calls this the config.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct Setup {
+    @std.Json(default: true)
+    hostname: str
+    @std.Json(default: true)
+    domainname: str
+    @std.Json(default: true)
+    user: str
+    @std.Json(default: true)
+    attach_stdin: bool
+    @std.Json(default: true)
+    attach_stdout: bool
+    @std.Json(default: true)
+    attach_stderr: bool
+    @std.Json(omit_empty: true)
+    exposed_ports: Map<str, oci.Nothing>
+    @std.Json(default: true)
+    tty: bool
+    @std.Json(default: true)
+    open_stdin: bool
+    @std.Json(default: true)
+    stdin_once: bool
+    @std.Json(default: true)
+    env: Vec<str>
+    @std.Json(default: true)
+    cmd: Vec<str>
+    @std.Json(default: true)
+    image: str
+    @std.Json(default: true)
+    volumes: Map<str, oci.Nothing>
+    @std.Json(default: true)
+    working_dir: str
+    @std.Json(default: true)
+    entrypoint: Vec<str>
+    @std.Json(default: true)
+    labels: Map<str, str>
+    @std.Json(omit_empty: true)
+    stop_signal: str
+    stop_timeout: Option<i64>
+    @std.Json(raw: true, omit_empty: true)
+    healthcheck: str
+}
+
+/// What the container may use, and how it's tied to the rest. The raw fields are for things that we
+/// can't do yet; anything in them is an error.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct Terms {
+    @std.Json(default: true)
+    network_mode: str
+    @std.Json(default: true)
+    restart_policy: RestartPolicy
+    @std.Json(default: true)
+    auto_remove: bool
+    @std.Json(default: true)
+    console_size: Vec<u16>
+    @std.Json(default: true)
+    cap_add: Vec<str>
+    @std.Json(default: true)
+    cap_drop: Vec<str>
+    @std.Json(default: true)
+    dns: Vec<str>
+    @std.Json(default: true)
+    dns_options: Vec<str>
+    @std.Json(default: true)
+    dns_search: Vec<str>
+    @std.Json(default: true)
+    extra_hosts: Vec<str>
+    @std.Json(default: true)
+    group_add: Vec<str>
+    @std.Json(default: true)
+    oom_score_adj: i32
+    @std.Json(default: true)
+    readonly_rootfs: bool
+    @std.Json(default: true)
+    security_opt: Vec<str>
+    @std.Json(default: true)
+    tmpfs: Map<str, str>
+    @std.Json(default: true)
+    shm_size: i64
+    @std.Json(default: true)
+    sysctls: Map<str, str>
+    @std.Json(default: true)
+    ulimits: Vec<Ulimit>
+    @std.Json(default: true)
+    devices: Vec<HostDevice>
+    masked_paths: Option<Vec<str>>
+    readonly_paths: Option<Vec<str>>
+
+    @std.Json(default: true)
+    cpu_shares: i64
+    @std.Json(default: true)
+    memory: i64
+    @std.Json(default: true)
+    memory_reservation: i64
+    @std.Json(default: true)
+    memory_swap: i64
+    @std.Json(default: true)
+    nano_cpus: i64
+    @std.Json(default: true)
+    cpu_period: i64
+    @std.Json(default: true)
+    cpu_quota: i64
+    @std.Json(default: true)
+    cpuset_cpus: str
+    @std.Json(default: true)
+    cpuset_mems: str
+    @std.Json(default: true)
+    pids_limit: i64
+
+    @std.Json(default: true)
+    binds: Vec<str>
+    @std.Json(default: true)
+    mounts: Vec<MountSetup>
+    @std.Json(default: true)
+    port_bindings: Map<str, Vec<Binding>>
+    @std.Json(default: true)
+    publish_all_ports: bool
+    @std.Json(default: true)
+    volumes_from: Vec<str>
+    @std.Json(default: true)
+    volume_driver: str
+    @std.Json(default: true)
+    links: Vec<str>
+    @std.Json(default: true)
+    privileged: bool
+    init: Option<bool>
+    @std.Json(raw: true, omit_empty: true)
+    cgroup: str
+    @std.Json(raw: true, omit_empty: true)
+    cgroup_parent: str
+    @std.Json(raw: true, omit_empty: true)
+    device_cgroup_rules: str
+    device_requests: Option<Vec<DeviceRequest>>
+    @std.Json(raw: true, omit_empty: true)
+    storage_opt: str
+    @std.Json(raw: true, omit_empty: true)
+    blkio_weight: str
+    @std.Json(raw: true, omit_empty: true)
+    blkio_weight_device: str
+    @std.Json(raw: true, omit_empty: true)
+    blkio_device_read_bps: str
+    @std.Json(raw: true, omit_empty: true)
+    blkio_device_write_bps: str
+    @std.Json(raw: true, omit_empty: true, rename: "BlkioDeviceReadIOps")
+    blkio_device_read_iops: str
+    @std.Json(raw: true, omit_empty: true, rename: "BlkioDeviceWriteIOps")
+    blkio_device_write_iops: str
+    @std.Json(raw: true, omit_empty: true)
+    cpu_realtime_period: str
+    @std.Json(raw: true, omit_empty: true)
+    cpu_realtime_runtime: str
+    @std.Json(raw: true, omit_empty: true)
+    oom_kill_disable: str
+    /// These have a usual value that we do support.
+    @std.Json(default: true)
+    ipc_mode: str
+    @std.Json(default: true)
+    pid_mode: str
+    @std.Json(default: true, rename: "UTSMode")
+    uts_mode: str
+    @std.Json(default: true)
+    userns_mode: str
+    @std.Json(default: true)
+    cgroupns_mode: str
+    @std.Json(default: true)
+    runtime: str
+}
+
+/// The options that nobody should think are in effect, by the name people know them by.
+fn Terms.unsupported(move t: Terms) -> Option<str> {
+    for (name, json) in [
+        ("--cgroup-parent", t.cgroup_parent)
+        ("--device-cgroup-rule", t.device_cgroup_rules), ("--storage-opt", t.storage_opt)
+        ("--blkio-weight", t.blkio_weight), ("--blkio-weight-device", t.blkio_weight_device)
+        ("--device-read-bps", t.blkio_device_read_bps), ("--device-write-bps", t.blkio_device_write_bps)
+        ("--device-read-iops", t.blkio_device_read_iops), ("--device-write-iops", t.blkio_device_write_iops)
+        ("--cpu-rt-period", t.cpu_realtime_period), ("--cpu-rt-runtime", t.cpu_realtime_runtime)
+        ("--oom-kill-disable", t.oom_kill_disable), ("--cgroup", t.cgroup)
+    ] {
+        match json {
+            "" | "null" | "{}" | "[]" | "0" | "false" | "\"\"" => {}
+            _ => return .Some(name.clone())
+        }
+    }
+    for (name, value, usual) in [("--userns", t.userns_mode, "host"), ("--runtime", t.runtime, "runc")] {
+        if !value.is_empty() && value != usual { return .Some("$name $value") }
+    }
+    .None
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct RestartPolicy {
+    @std.Json(default: true)
+    name: str
+    @std.Json(default: true)
+    maximum_retry_count: i64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Ulimit { name: str, soft: i64, hard: i64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct HostDevice {
+    path_on_host: str
+    path_in_container: str
+    /// Letters from `rwm`. Nothing means all three.
+    @std.Json(default: true)
+    cgroup_permissions: str
+}
+
+/// What `--gpus` asks for: devices by what they can do instead of by path.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct DeviceRequest {
+    @std.Json(default: true)
+    driver: str
+    /// -1 for all.
+    @std.Json(default: true)
+    count: i64
+    @std.Json(rename: "DeviceIDs")
+    device_ids: Option<Vec<str>>
+    /// Any one of these lists will do, but all of it.
+    capabilities: Option<Vec<Vec<str>>>
+}
+
+/// The body of a request to create a container. It's the setup with the terms inside.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Extras {
+    @std.Json(raw: true, omit_empty: true)
+    host_config: str
+    @std.Json(default: true)
+    networking_config: NetworkingConfig
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct NetworkingConfig {
+    @std.Json(default: true)
+    endpoints_config: Map<str, EndpointSettings>
+}
+
+/// The body of a request to run another program in a container.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct ExecSetup {
+    @std.Json(default: true)
+    user: str
+    @std.Json(default: true)
+    privileged: bool
+    @std.Json(default: true)
+    tty: bool
+    @std.Json(default: true)
+    attach_stdin: bool
+    @std.Json(default: true)
+    attach_stderr: bool
+    @std.Json(default: true)
+    attach_stdout: bool
+    @std.Json(default: true)
+    detach_keys: str
+    @std.Json(default: true)
+    env: Vec<str>
+    @std.Json(default: true)
+    working_dir: str
+    @std.Json(default: true)
+    cmd: Vec<str>
+    @std.Json(default: true)
+    console_size: Vec<u16>
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct ExecStart {
+    @std.Json(default: true)
+    detach: bool
+    @std.Json(default: true)
+    tty: bool
+    @std.Json(default: true)
+    console_size: Vec<u16>
+}
+
+/// Filters from the query, such as `{"name":{"web":true}}`. Older clients send `{"name":["web"]}`.
+fn read_filters(json: str) -> Vec<(str, Vec<str>)> fails { Problem } {
+    let out: Vec<(str, Vec<str>)> = []
+    if json.trim().is_empty() { return out }
+    let sets = try oci.read_json<Map<str, Map<str, bool>>>(json)
+    if sets is .Ok(all) {
+        for name in all.keys() {
+            let values: Vec<str> = []
+            let set = all.get(name) ?? continue
+            for value in set.keys() {
+                if set.get(value) ?? false { values.push(value.clone()) }
+            }
+            out.push((name.clone(), values))
+        }
+        return out
+    }
+    let lists = oci.read_json<Map<str, Vec<str>>>(json) ?? fail problem(400, "invalid filter")
+    for name in lists.keys() { out.push((name.clone(), lists.get(name) ?? continue)) }
+    out
+}

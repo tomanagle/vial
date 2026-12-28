@@ -1,0 +1,178 @@
+namespace engine
+
+// Ports of containers that the Mac listens on. We ask for each on a connection of its own, and the Mac
+// listens for as long as that stays open. Whoever connects there gets to the agent, which knows the
+// way to the container.
+
+/// A port that's published.
+struct Published {
+    inside: u16
+    /// `tcp` or `udp`.
+    kind: str
+    /// Where the Mac listens.
+    address: str
+    port: u16
+    hold: Hold
+}
+
+/// A port that a container wants to have published.
+@derive(Eq)
+struct Wanted {
+    inside: u16
+    kind: str
+    /// Empty means every address of the Mac.
+    address: str
+    /// One of these will do. 0 stands for any.
+    first: u16
+    last: u16
+}
+
+/// Where ports come from when nobody says which. They're the ones that Docker uses.
+const FIRST_PORT: u16 = 32768
+const LAST_PORT: u16 = 60999
+
+/// Reads a port of a container, such as `80/tcp`.
+fn read_port(text: str) -> Option<(u16, str)> {
+    let slash = text.find("/") ?? text.len()
+    let port = std.num.parse_u16(text[0..slash]) ?? return .None
+    let kind = if slash < text.len() { http1.lower(text[slash + 1..text.len()]) } else { "tcp" }
+    if port == 0 { .None } else { .Some((port, kind)) }
+}
+
+/// The ports that a container wants to have published, the lowest first.
+fn wanted_ports(t: Terms, s: Setup) -> Vec<Wanted> fails { Problem } {
+    let names: Vec<str> = t.port_bindings.keys()
+    if t.publish_all_ports {
+        for name in s.exposed_ports.keys() {
+            if !t.port_bindings.contains(name) { names.push(name.clone()) }
+        }
+    }
+    let order: Vec<(u16, str, str)> = []
+    for name in names {
+        let (inside, kind) = read_port(name) ?? fail problem(400, "invalid port specification: \"$name\"")
+        if kind != "tcp" && kind != "udp" { fail problem(501, "Vial doesn't support publishing $kind ports yet") }
+        order.push((inside, kind, name.clone()))
+    }
+    std.slice.sort(mut order)
+    let out: Vec<Wanted> = []
+    for (inside, kind, name) in order {
+        let bindings = t.port_bindings.get(name) ?? []
+        if bindings.is_empty() && t.publish_all_ports { bindings.push(Binding { host_ip: "", host_port: "" }) }
+        for b in bindings {
+            if !b.host_ip.is_empty() && (try std.sys.IpAddr.parse(b.host_ip)) is .Err(_) { fail problem(400, "invalid JSON: ParseAddr(\"${b.host_ip}\"): unable to parse IP") }
+            let ends = b.host_port.split("-")
+            let first: u16 = 0
+            let last: u16 = 0
+            if !b.host_port.is_empty() {
+                first = std.num.parse_u16(ends[0]) ?? fail problem(400, "invalid port specification: \"${b.host_port}\"")
+                last = std.num.parse_u16(ends[ends.len() - 1]) ?? fail problem(400, "invalid port specification: \"${b.host_port}\"")
+                if ends.len() > 2 || last < first { fail problem(400, "invalid port specification: \"${b.host_port}\"") }
+            }
+            out.push(Wanted { inside, kind: kind.clone(), address: b.host_ip.clone(), first, last })
+        }
+    }
+    out
+}
+
+/// Has the Mac listen on every port that a container publishes.
+fn Engine.publish_all(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    // Someone who can't reach the outside can't be reached from there either.
+    let i = e.way_out(c) ?? return
+    let wanted = wanted_ports(e.containers[c].terms, e.containers[c].saved.setup)?
+    for w in wanted {
+        let got = try e.publish(c, i, w)
+        if got is .Err(p) {
+            let name = e.containers[c].saved.name
+            fail problem(500, "driver failed programming external connectivity on endpoint $name (${e.containers[c].saved.endpoints[i].id}): ${p.why}")
+        }
+    }
+}
+
+priv fn Engine.publish(mut e: Engine, c: u64, i: u64, w: Wanted) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let p = e.containers[c].saved.endpoints[i].clone()
+    let addresses: Vec<str> = [w.address.clone()]
+    if w.address.is_empty() {
+        let usual = e.networks[e.network_of(p)].saved.options.get(BINDING) ?? "0.0.0.0"
+        addresses = if usual == "0.0.0.0" { ["0.0.0.0", "::"] } else { [usual] }
+    }
+    let any = w.first == 0
+    let (first, last) = if any { (FIRST_PORT, LAST_PORT) } else { (w.first, w.last) }
+    let port = if any { e.next_port } else { first }
+    let why = ""
+    for _ in 0..(last - first).to_u64() + 1 {
+        why = ""
+        let open: Vec<Published> = []
+        for a in addresses {
+            e.take_from_machines(w.kind, port)
+            let taken = e.is_published(w.kind, a, port) || e.is_host_port(w.kind, port)
+            let got = try {
+                if taken { fail problem(500, "in-use") }
+                e.open_port(w.kind, a, port, p.ip, w.inside)?
+            }
+            match got {
+                .Ok(hold) => open.push(Published { inside: w.inside, kind: w.kind.clone(), address: a.clone(), port, hold })
+                .Err(answer) => if a != "::" || answer.why == "in-use" || addresses.len() == 1 {
+                    why = "$a ${answer.why}"
+                    break
+                }
+            }
+        }
+        if why.is_empty() {
+            e.containers[c].ports.append_move(open)
+            if any { e.next_port = if port == LAST_PORT { FIRST_PORT } else { port + 1 } }
+            return
+        }
+        for o in open { e.close_port(o.hold) }
+        if !why.ends_with(" in-use") { break }
+        port = if port == last { first } else { port + 1 }
+    }
+    let parts = why.split_once(" ") ?? fail problem(500, "could not publish the port")
+    let place = if parts.before.contains(":") { "[${parts.before}]:$port" } else { "${parts.before}:$port" }
+    match parts.after {
+        "in-use" => fail problem(500, "Bind for $place failed: port is already allocated")
+        "not-here" => fail problem(500, "failed to bind host port $place/${w.kind}: cannot assign requested address")
+        "denied" => fail problem(500, "failed to bind host port $place/${w.kind}: permission denied")
+        _ => fail problem(500, "failed to bind host port $place/${w.kind}: the Mac can't listen there")
+    }
+}
+
+/// Whether one of our containers has this port already. The Mac would let some of them share it.
+fn Engine.is_published(e: Engine, kind: str, address: str, port: u16) -> bool {
+    for c in e.containers {
+        for p in c.ports {
+            if p.port != port || p.kind != kind || p.address.contains(":") != address.contains(":") { continue }
+            if p.address == address || p.address is "0.0.0.0" | "::" || address is "0.0.0.0" | "::" { return true }
+        }
+    }
+    false
+}
+
+/// Asks the Mac to listen on a port. Returns the connection that keeps it open, or -1 and why not.
+fn ask_for_port(kind: str, address: str, port: u16, ip: u32, inside: u16) -> (i32, str) needs { linux.Sys } {
+    let fd = linux.call_host(ports.NETWORK) ?? return (-1, "unreachable")
+    let door = if kind == "udp" { ports.DELIVER_LETTERS } else { ports.DELIVER }
+    let answer = ""
+    if (try linux.write_all(fd, "listen $kind $address $port $door $kind ${linux.show_ip(ip)} $inside\n")) is .Ok(_) {
+        let part: [u8; 128] = [0; 128]
+        while !answer.contains("\n") && answer.len() < part.len {
+            let size = linux.Sys.read(fd, mut part) ?? break
+            if size == 0 { break }
+            answer.push(std.text.from_utf8_lossy(part[0..size.to_u64()]))
+        }
+    }
+    if answer.starts_with("ok ") { return (fd, "") }
+    let _ = linux.Sys.close(fd)
+    (-1, if (try answer.trim().strip_prefix("no ")) is .Ok(why) { why } else { "unreachable" })
+}
+
+/// Has the Mac stop listening for a container.
+fn Engine.unpublish(mut e: Engine, c: u64) needs { linux.Sys } {
+    for p in std.mem.replace(mut e.containers[c].ports, []) { e.close_port(p.hold) }
+}
+
+/// Publishes the ports of a container that has another address now.
+fn Engine.publish_again(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    e.unpublish(c)
+    let got = try e.publish_all(c)
+    if got is .Err(p) { std.sys.Stdio.eprintln("engine: ${p.why}") }
+}

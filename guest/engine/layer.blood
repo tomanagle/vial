@@ -1,0 +1,175 @@
+namespace engine
+
+/// What a `layer` process has to do.
+@derive(std.Json)
+struct LayerJob {
+    registry: Registry
+    layer: oci.Descriptor
+    /// The checksum that the layer should have once it's no longer compressed.
+    diff_id: str
+}
+
+/// Downloads a layer and unpacks it on the way, so nothing waits for the disk twice.
+fn pull_layer() needs { linux.Sys, std.sys.Clock } fails { Problem } {
+    linux.end_with_parent() ?? fail problem(500, "could not start a download")
+    let job = read_job<LayerJob>()?
+    let name = short_id(job.layer.digest)
+    let a = Arrival.new("$LAYERS/new-${linux.Sys.getpid()}")?
+    download(job, name, mut a)?
+    let got = a.finish()?
+    if got.digest != job.layer.digest || got.diff_id != job.diff_id { fail problem(500, "layer $name arrived damaged") }
+    got.keep()?
+    show("Pull complete", FINISHED, name)
+}
+
+const ENOTEMPTY: i32 = 39
+
+/// Prints how far something is, in the form that the `docker` command turns into bars.
+fn show(status: str, detail: str, id: str) needs { linux.Sys } {
+    tell("{\"status\":\"$status\",\"progressDetail\":$detail,\"id\":\"$id\"}")
+}
+
+const FINISHED: str = r#"{"hidecounts":true}"#
+
+/// Docker shows the first part of a layer's checksum.
+fn short_id(digest: str) -> str {
+    let hex = hex_of(digest)
+    hex[0..std.num.min(12u64, hex.len())].clone()
+}
+
+/// Gets the whole file, and goes on where it was when the connection breaks off.
+priv fn download(job: LayerJob, name: str, mut a: Arrival) needs { linux.Sys, std.sys.Clock } fails { Problem } {
+    let registry = job.registry.clone()
+    let web = Web.new()
+    let size = job.layer.size
+    let done: u64 = 0
+    let shown: u64 = 0
+    let part = std.bytes.Bytes.new()
+    for attempt in 1u64..6 {
+        let range: Vec<(str, str)> = if done == 0 { [] } else { [("range", "bytes=$done-")] }
+        let broken = try {
+            let reply = registry.get(mut web, "blobs/${job.layer.digest}", range)?
+            if reply.status != (if done == 0 { 200 } else { 206 }) {
+                fail problem(500, "the registry answered with ${reply.status} to a request for layer $name")
+            }
+            part.clear()
+            while web.read_body(mut reply, mut part)? {
+                done += part.len()
+                if done > size { break }
+                let got = try a.take(part.view_of())
+                if got is .Err(e) {
+                    // Trying again wouldn't help.
+                    fail Problem { status: DAMAGED, why: e.why.clone() }
+                }
+                part.clear()
+                let now = std.sys.Clock.now()
+                if now - shown > SHOW_EVERY {
+                    show("Downloading", "{\"current\":$done,\"total\":$size}", name)
+                    shown = now
+                }
+            }
+        }
+        match broken {
+            .Ok(_) => {
+                if done != size { fail problem(500, "layer $name isn't as long as it should be") }
+                show("Download complete", FINISHED, name)
+                web.close()
+                return
+            }
+            .Err(e) => {
+                if e.status == DAMAGED { fail problem(500, e.why) }
+                if attempt == 5 { fail e }
+                show("Retrying in $attempt seconds", "{}", name)
+                web.close()
+                std.sys.Clock.sleep(std.time.seconds(attempt.cast_signed()))
+            }
+        }
+    }
+}
+
+/// Marks a problem that isn't the network's.
+const DAMAGED: u16 = 1
+const SHOW_EVERY: u64 = 100000000
+
+/// A layer on its way in: its checksum, what's in it, that checksum, and the files.
+struct Arrival {
+    folder: str
+    opener: Opener
+    unpacked: Vec<u8>
+    files: Unpacker
+    tar: oci.Layer
+    outside: std.crypto.Sha256
+    inside: std.crypto.Sha256
+}
+
+/// A layer that's all there, but not in its place yet.
+struct Arrived { folder: str, digest: str, diff_id: str }
+
+/// Makes `folder` for the layer to be in until it's complete.
+fn Arrival.new(folder: str) -> Arrival needs { linux.Sys } fails { Problem } {
+    let files = "$folder/$FILES"
+    for path in [folder.clone(), files.clone()] {
+        linux.create_directory(linux.HERE, path) ?? fail problem(500, "could not make $path")
+    }
+    let a = Arrival {
+        folder: folder.clone(), opener: Opener.new(), unpacked: [], files: Unpacker.new(files)?, tar: oci.Layer.new()
+        outside: std.crypto.Sha256.new(), inside: std.crypto.Sha256.new()
+    }
+    a.files.skeleton = Skeleton.new(folder)?
+    a
+}
+
+fn Arrival.take(mut a: Arrival, part: [u8]) needs { linux.Sys } fails { Problem } {
+    if a.opener.is_plain(part)? {
+        a.inside.update(part)
+        a.files.take(mut a.tar, part)?
+        return
+    }
+    a.outside.update(part)
+    let at: u64 = 0
+    loop {
+        a.unpacked.clear()
+        let more = a.opener.open(part, mut at, mut a.unpacked)?
+        a.write_out()?
+        if !more { return }
+    }
+}
+
+priv fn Arrival.write_out(mut a: Arrival) needs { linux.Sys } fails { Problem } {
+    if a.unpacked.is_empty() { return }
+    a.inside.update(a.unpacked)
+    a.files.take(mut a.tar, a.unpacked)?
+}
+
+/// Unpacks the last part, and checks that nothing is missing.
+fn Arrival.finish(mut a: Arrival) -> Arrived needs { linux.Sys } fails { Problem } {
+    loop {
+        a.unpacked.clear()
+        let more = a.opener.finish(mut a.unpacked)?
+        a.write_out()?
+        if !more { break }
+    }
+    a.files.skeleton.finish()?
+    a.files.finish()
+    linux.write_file("${a.folder}/size", "${a.files.size}", 0o600) ?? fail problem(500, DISK_FAILED)
+    let diff_id = oci.finish_digest(mut a.inside)
+    // What isn't compressed is the same inside and out.
+    let outside = if a.opener.is_packed() { oci.finish_digest(mut a.outside) } else { diff_id.clone() }
+    Arrived { folder: a.folder.clone(), digest: outside, diff_id }
+}
+
+/// Puts the layer where images look for it.
+fn Arrived.keep(a: Arrived) needs { linux.Sys } fails { Problem } {
+    let place = layer_folder(a.diff_id)
+    let moved = try linux.rename(a.folder, place)
+    if moved is .Err(e) {
+        // Another download may have been first.
+        if e.code != linux.EEXIST && e.code != ENOTEMPTY { fail problem(500, "could not make $place") }
+        if !is_whole(a.diff_id) {
+            // Containers may be using the one that's there. It has the same files.
+            for part in [REPLACED, BONES, ARCHIVE] { let _ = (try linux.rename("${a.folder}/$part", "$place/$part")).ok() }
+        }
+    }
+    // Registries, and those who send us images, know it by the checksum it had while it was compressed.
+    save("$BLOBS/${hex_of(a.digest)}", a.diff_id) ?? fail problem(500, DISK_FAILED)
+}

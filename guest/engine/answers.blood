@@ -1,0 +1,505 @@
+namespace engine
+
+// What Docker sends back, in its own words.
+
+/// A line of `docker ps`.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ContainerLine {
+    id: str
+    names: Vec<str>
+    image: str
+    @std.Json(rename: "ImageID")
+    image_id: str
+    command: str
+    created: i64
+    ports: Vec<PortLine>
+    labels: Map<str, str>
+    state: str
+    status: str
+    host_config: NetworkChoice
+    health: HealthWord
+    network_settings: NetworksOnly
+    mounts: Vec<MountFacts>
+    /// What it wrote, and all of its files. Only for those who ask, since that takes a while.
+    @std.Json(omit_empty: true)
+    size_rw: Option<u64>
+    @std.Json(omit_empty: true)
+    size_root_fs: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NetworkChoice { network_mode: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct HealthWord { status: str, failing_streak: i64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NetworksOnly { networks: Map<str, EndpointFacts> }
+
+fn Engine.container_line(e: Engine, n: u64, now: i64) -> ContainerLine {
+    let c = e.containers[n]
+    let s = c.saved
+    ContainerLine {
+        id: s.id.clone(), names: ["/${s.name}"], image: s.setup.image.clone(), image_id: s.image.clone(), command: command_words(s.command)
+        created: s.created / 1000000000, ports: if s.machine { e.machine_ports(n) } else { c.port_lines() }, labels: s.setup.labels.clone(), state: c.word(), status: c.status_words(now)
+        host_config: NetworkChoice { network_mode: c.terms.main_network() }, health: HealthWord { status: c.health.word.word(), failing_streak: c.health.streak }
+        network_settings: NetworksOnly { networks: e.networks_of(c) }
+        mounts: mount_facts(s.mounts), size_rw: .None, size_root_fs: .None
+    }
+}
+
+/// What `docker ps` says about how a container is doing.
+fn Container.status_words(c: Container, now: i64) -> str {
+    let up = duration_words((now - c.saved.started) / 1000000000)
+    let since = duration_words((now - c.saved.finished) / 1000000000)
+    match c.state {
+        .Making | .Created | .Starting => "Created"
+        .Running => match c.health.word {
+            _ if c.paused => "Up $up (Paused)"
+            .Unknown => "Up $up"
+            .Starting => "Up $up (health: starting)"
+            f => "Up $up (${f.word()})"
+        }
+        .Restarting => "Restarting (${c.saved.exit_code}) $since ago"
+        .Exited => "Exited (${c.saved.exit_code}) $since ago"
+    }
+}
+
+/// What `docker inspect` shows.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ContainerFacts {
+    id: str
+    created: str
+    path: str
+    args: Vec<str>
+    state: StateFacts
+    image: str
+    resolv_conf_path: str
+    hostname_path: str
+    hosts_path: str
+    log_path: str
+    name: str
+    restart_count: i64
+    driver: str
+    platform: str
+    mount_label: str
+    process_label: str
+    app_armor_profile: str
+    @std.Json(rename: "ExecIDs")
+    exec_ids: Option<Vec<str>>
+    @std.Json(raw: true)
+    host_config: str
+    mounts: Vec<MountFacts>
+    config: Setup
+    network_settings: NetworkSettings
+    @std.Json(omit_empty: true)
+    size_rw: Option<u64>
+    @std.Json(omit_empty: true)
+    size_root_fs: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct StateFacts {
+    status: str
+    running: bool
+    paused: bool
+    restarting: bool
+    @std.Json(rename: "OOMKilled")
+    out_of_memory: bool
+    dead: bool
+    pid: i32
+    exit_code: i64
+    error: str
+    started_at: str
+    finished_at: str
+    @std.Json(omit_empty: true)
+    health: Option<HealthFacts>
+}
+
+fn Engine.container_facts(e: Engine, n: u64) -> ContainerFacts {
+    let c = e.containers[n]
+    let s = c.saved
+    let run = run_folder(s.id)
+    let args: Vec<str> = []
+    for i in 1..s.command.len() { args.push(s.command[i].clone()) }
+    let execs: Vec<str> = []
+    for x in e.execs {
+        if x.container == n && x.stage == .Running { execs.push(x.id.clone()) }
+    }
+    ContainerFacts {
+        id: s.id.clone(), created: time_words(s.created), path: s.command[0].clone(), args
+        state: StateFacts {
+            status: c.word(), running: c.state == .Running || c.state == .Restarting, paused: c.paused, restarting: c.state == .Restarting
+            out_of_memory: s.out_of_memory, dead: false, pid: if c.state == .Running { e.programs[c.program].pid } else { 0 }
+            exit_code: s.exit_code, error: s.error.clone(), started_at: time_words(s.started), finished_at: time_words(s.finished), health: c.health.facts()
+        }
+        image: s.image.clone(), resolv_conf_path: "$run/resolv.conf", hostname_path: "$run/hostname", hosts_path: "$run/hosts"
+        log_path: "${container_folder(s.id)}/log", name: "/${s.name}", restart_count: s.restarts, driver: "overlayfs", platform: "linux"
+        mount_label: "", process_label: "", app_armor_profile: "", exec_ids: if execs.is_empty() { .None } else { .Some(execs) }
+        host_config: whole_terms(s.terms, c.terms, s.name), mounts: mount_facts(s.mounts), config: s.setup.clone(), network_settings: e.network_settings(n)
+        size_rw: .None, size_root_fs: .None
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ExecFacts {
+    @std.Json(rename: "ID")
+    id: str
+    running: bool
+    exit_code: Option<i64>
+    process_config: ExecProgram
+    open_stdin: bool
+    open_stderr: bool
+    open_stdout: bool
+    can_remove: bool
+    @std.Json(rename: "ContainerID")
+    container_id: str
+    detach_keys: str
+    pid: i32
+}
+
+@derive(std.Json)
+struct ExecProgram { tty: bool, entrypoint: str, arguments: Vec<str>, privileged: bool }
+
+fn Engine.exec_facts(e: Engine, n: u64) -> ExecFacts {
+    let x = e.execs[n]
+    let arguments: Vec<str> = []
+    for i in 1..x.setup.cmd.len() { arguments.push(x.setup.cmd[i].clone()) }
+    ExecFacts {
+        id: x.id.clone(), running: x.stage == .Running, exit_code: x.exit_code
+        process_config: ExecProgram { tty: x.setup.tty, entrypoint: x.setup.cmd[0].clone(), arguments, privileged: false }
+        open_stdin: x.setup.attach_stdin, open_stderr: x.setup.attach_stderr, open_stdout: x.setup.attach_stdout, can_remove: false
+        container_id: e.containers[x.container].saved.id.clone(), detach_keys: x.setup.detach_keys.clone(), pid: x.pid
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ProcessTable { titles: Vec<str>, processes: Vec<Vec<str>> }
+
+/// Lists a container's processes the way `ps` does. The numbers are the VM's.
+fn process_table(cgroup: str) -> ProcessTable needs { std.sys.Fs } {
+    let out = ProcessTable { titles: ["UID", "PID", "PPID", "TIME", "CMD"], processes: [] }
+    for line in (std.sys.Fs.read_text("/sys/fs/cgroup/$cgroup/cgroup.procs") ?? "").split("\n") {
+        if line.is_empty() { continue }
+        let stat = std.sys.Fs.read_text("/proc/$line/stat") ?? continue
+        let status = std.sys.Fs.read_text("/proc/$line/status") ?? continue
+        let command = (std.sys.Fs.read_text("/proc/$line/cmdline") ?? "").replace("\0", " ").trim()
+        // The name in the second field can have spaces and brackets of its own.
+        let end = stat.rfind(")") ?? continue
+        let fields = stat[end + 1..stat.len()].trim().split(" ")
+        if fields.len() < 14 { continue }
+        let name = stat[(stat.find("(") ?? 0) + 1..end].clone()
+        let ticks = (std.num.parse_u64(fields[11]) ?? 0) + (std.num.parse_u64(fields[12]) ?? 0)
+        let seconds = ticks / 100
+        let uid = "0"
+        for l in status.split("\n") {
+            if (try l.strip_prefix("Uid:\t")) is .Ok(ids) { uid = ids[0..ids.find("\t") ?? ids.len()].clone() }
+        }
+        let time = "${two(seconds / 3600)}:${two(seconds / 60 % 60)}:${two(seconds % 60)}"
+        out.processes.push([uid, line.clone(), fields[1].clone(), time, if command.is_empty() { "[$name]" } else { command }])
+    }
+    out
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A line of `docker images`.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ImageLine {
+    containers: i64
+    created: i64
+    id: str
+    labels: Map<str, str>
+    parent_id: str
+    descriptor: Named
+    repo_digests: Vec<str>
+    repo_tags: Vec<str>
+    shared_size: i64
+    size: u64
+    @std.Json(omit_empty: true)
+    manifests: Vec<ManifestLine>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Named { media_type: str, digest: str, size: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ManifestLine {
+    @std.Json(rename: "ID")
+    id: str
+    descriptor: Named
+    available: bool
+    size: ManifestSize
+    kind: str
+    image_data: ManifestData
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "PascalCase")
+struct ManifestSize { content: u64, total: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ManifestData { platform: oci.Platform, size: UnpackedSize, containers: Vec<str> }
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "PascalCase")
+struct UnpackedSize { unpacked: u64 }
+
+priv fn describe(digest: str, kind: str) -> Named needs { std.sys.Fs } {
+    let size = (std.sys.Fs.stat("$DOCUMENTS/${hex_of(digest)}") ?? return Named { media_type: kind.clone(), digest: digest.clone(), size: 0 }).len
+    Named { media_type: kind.clone(), digest: digest.clone(), size }
+}
+
+fn Engine.image_line(e: Engine, i: Image, config: oci.ImageConfig, manifests: bool) -> ImageLine needs { std.sys.Fs } {
+    // Which version each of its containers has.
+    let users: Vec<(str, str)> = []
+    for c in e.containers {
+        if !c.gone && c.saved.is_docker() && c.saved.image == i.id { users.push((c.saved.id.clone(), c.saved.manifest.clone())) }
+    }
+    let (download, unpacked) = i.sizes()
+    let out = ImageLine {
+        containers: users.len().cast_signed(), created: created_at(config.created) / 1000000000, id: i.id.clone(), labels: config.config.labels.clone(), parent_id: ""
+        descriptor: describe(i.id, if i.id == i.manifest { oci.MANIFEST } else { oci.INDEX }), repo_digests: short_names(i.digests), repo_tags: short_names(i.names)
+        shared_size: -1, size: download + unpacked, manifests: []
+    }
+    for v in if manifests { i.versions() } else { [] } {
+        let own: Vec<str> = []
+        for (id, manifest) in users { if manifest == v.manifest { own.push(id.clone()) } }
+        out.manifests.push(ManifestLine {
+            id: v.manifest.clone(), descriptor: describe(v.manifest, oci.MANIFEST), available: true, size: ManifestSize { content: v.download, total: v.download + v.unpacked }, kind: "image"
+            image_data: ManifestData { platform: v.platform.clone(), size: UnpackedSize { unpacked: v.unpacked }, containers: own }
+        })
+    }
+    out
+}
+
+fn short_names(full: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in full { out.push(short_name(name)) }
+    out
+}
+
+/// When an image was made. Some don't say.
+fn created_at(text: str) -> i64 { (std.time.parse_rfc3339(text) ?? return 0).ns }
+
+/// What `docker image inspect` shows.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ImageFacts {
+    id: str
+    repo_tags: Vec<str>
+    repo_digests: Vec<str>
+    comment: str
+    created: str
+    author: str
+    @std.Json(raw: true)
+    config: str
+    architecture: str
+    variant: str
+    os: str
+    size: u64
+    @std.Json(rename: "RootFS")
+    root_fs: RootFacts
+    descriptor: Named
+    @std.Json(omit_empty: true)
+    manifests: Vec<ManifestLine>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RootFacts {
+    @std.Json(rename: "Type")
+    kind: str
+    layers: Vec<str>
+}
+
+/// The part of an image's config that people see as it is.
+@derive(std.Json)
+struct ConfigText {
+    @std.Json(raw: true, omit_empty: true)
+    config: str
+}
+
+fn image_facts(all: Image, platform: Option<oci.Platform>) -> ImageFacts needs { std.sys.Fs } fails { Problem } {
+    let i = all.choose(platform)?
+    let (download, unpacked) = if platform is .None { all.sizes() } else { i.sizes() }
+    let config = read_config(i)?
+    let bytes = read_document(i.config) ?? fail problem(500, "could not read the config of ${i.id}")
+    let text = oci.read_json<ConfigText>(bytes.view_of()) ?? fail problem(500, "the config of ${i.id} isn't valid")
+    let past = (oci.read_json<Past>(bytes.view_of()) ?? fail problem(500, "the config of ${i.id} isn't valid")).history
+    ImageFacts {
+        id: i.id.clone(), repo_tags: short_names(i.names), repo_digests: short_names(i.digests)
+        comment: if past.is_empty() { "" } else { past[past.len() - 1].comment.clone() }, created: config.created.clone(), author: config.author.clone()
+        config: if text.config.is_empty() { "{}" } else { text.config.clone() }, architecture: config.architecture.clone(), variant: config.variant.clone(), os: config.os.clone()
+        size: download + unpacked, root_fs: RootFacts { kind: "layers", layers: i.layers.clone() }
+        descriptor: describe(i.id, if i.id == i.manifest { oci.MANIFEST } else { oci.INDEX }), manifests: []
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct VersionFacts {
+    platform: PlatformName
+    version: str
+    api_version: str
+    @std.Json(rename: "MinAPIVersion")
+    min_api_version: str
+    os: str
+    arch: str
+    kernel_version: str
+    components: Vec<Component>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct PlatformName { name: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Component { name: str, version: str, details: Map<str, str> }
+
+fn version_facts() -> VersionFacts needs { std.sys.Fs } {
+    let details: Map<str, str> = Map.new()
+    for (name, value) in [("ApiVersion", API_VERSION), ("MinAPIVersion", OLDEST_VERSION), ("Os", "linux"), ("Arch", "arm64"), ("KernelVersion", kernel_version())] {
+        let _ = details.put(name.clone(), value.clone())
+    }
+    VersionFacts {
+        platform: PlatformName { name: "Vial" }, version: VERSION, api_version: API_VERSION, min_api_version: OLDEST_VERSION, os: "linux", arch: "arm64", kernel_version: kernel_version()
+        components: [Component { name: "Engine", version: VERSION, details }]
+    }
+}
+
+priv fn kernel_version() -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("/proc/sys/kernel/osrelease") ?? "").trim() }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct PluginFacts { volume: Vec<str>, network: Vec<str>, authorization: Option<Vec<str>>, log: Vec<str> }
+
+/// We don't have what Docker calls a swarm, and this is how to say so.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct SwarmFacts {
+    @std.Json(rename: "NodeID")
+    node_id: str
+    node_addr: str
+    local_node_state: str
+    control_available: bool
+    error: str
+    remote_managers: Option<Vec<str>>
+}
+
+@derive(std.Json)
+struct RuntimeFacts { path: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct RegistryFacts {
+    @std.Json(rename: "InsecureRegistryCIDRs")
+    plain_places: Vec<str>
+    index_configs: Map<str, IndexFacts>
+    mirrors: Option<Vec<str>>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct IndexFacts { name: str, mirrors: Vec<str>, secure: bool, official: bool }
+
+/// What `docker info` shows.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct SystemFacts {
+    driver_status: Vec<Vec<str>>
+    plugins: PluginFacts
+    swarm: SwarmFacts
+    runtimes: Map<str, RuntimeFacts>
+    registry_config: RegistryFacts
+    debug: bool
+    experimental_build: bool
+    @std.Json(rename: "IPv4Forwarding")
+    ipv4_forwarding: bool
+    live_restore_enabled: bool
+    init_binary: str
+    isolation: str
+    http_proxy: str
+    https_proxy: str
+    no_proxy: str
+    @std.Json(rename: "ID")
+    id: str
+    containers: u64
+    containers_running: u64
+    containers_paused: u64
+    containers_stopped: u64
+    images: u64
+    driver: str
+    memory_limit: bool
+    swap_limit: bool
+    @std.Json(rename: "CpuCfsPeriod")
+    cpu_cfs_period: bool
+    @std.Json(rename: "CpuCfsQuota")
+    cpu_cfs_quota: bool
+    @std.Json(rename: "CPUShares")
+    cpu_shares: bool
+    @std.Json(rename: "CPUSet")
+    cpu_set: bool
+    pids_limit: bool
+    system_time: str
+    logging_driver: str
+    cgroup_driver: str
+    cgroup_version: str
+    kernel_version: str
+    operating_system: str
+    @std.Json(rename: "OSType")
+    os_type: str
+    architecture: str
+    index_server_address: str
+    @std.Json(rename: "NCPU")
+    cpus: u64
+    @std.Json(rename: "MemTotal")
+    memory: u64
+    docker_root_dir: str
+    name: str
+    labels: Vec<str>
+    server_version: str
+    default_runtime: str
+    security_options: Vec<str>
+    warnings: Vec<str>
+}
+
+fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clock } {
+    let all: u64 = 0
+    let running: u64 = 0
+    let paused: u64 = 0
+    for c in e.containers {
+        if !c.is_visible() { continue }
+        all += 1
+        if c.paused { paused += 1 } else if c.state.is_live() { running += 1 }
+    }
+    let runtimes: Map<str, RuntimeFacts> = Map.new()
+    runtimes.insert("runc", RuntimeFacts { path: RUNTIME })
+    let indexes: Map<str, IndexFacts> = Map.new()
+    indexes.insert("docker.io", IndexFacts { name: "docker.io", mirrors: [], secure: true, official: true })
+    SystemFacts {
+        driver_status: [["Backing Filesystem", "ext4"]], plugins: PluginFacts { volume: ["local"], network: ["bridge", "host", "null"], authorization: .None, log: ["json-file"] }
+        swarm: SwarmFacts { node_id: "", node_addr: "", local_node_state: "inactive", control_available: false, error: "", remote_managers: .None }
+        runtimes, registry_config: RegistryFacts { plain_places: ["127.0.0.0/8"], index_configs: indexes, mirrors: .None }
+        debug: false, experimental_build: false, ipv4_forwarding: true, live_restore_enabled: false, init_binary: "docker-init", isolation: "", http_proxy: "", https_proxy: "", no_proxy: ""
+        id: "vial", containers: all, containers_running: running, containers_paused: paused, containers_stopped: all - running - paused, images: e.images.len()
+        driver: "overlayfs", memory_limit: true, swap_limit: true, cpu_cfs_period: true, cpu_cfs_quota: true, cpu_shares: true, cpu_set: true, pids_limit: true
+        system_time: time_words(std.sys.Clock.wall().ns), logging_driver: "json-file", cgroup_driver: "cgroupfs", cgroup_version: "2", kernel_version: kernel_version()
+        operating_system: "Vial", os_type: "linux", architecture: "aarch64", index_server_address: "https://index.docker.io/v1/", cpus: count_cpus(), memory: memory_size()
+        docker_root_dir: DOCKER_ROOT, name: "vial", labels: [], server_version: VERSION, default_runtime: "runc", security_options: ["name=seccomp,profile=builtin", "name=cgroupns"]
+        warnings: []
+    }
+}

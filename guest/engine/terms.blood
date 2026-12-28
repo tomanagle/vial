@@ -1,0 +1,71 @@
+namespace engine
+
+// What `docker inspect` shows of a container's terms. Clients leave out whatever they don't care about, but
+// Docker shows all of it, and many programs count on that.
+
+/// What each of the terms is if nobody says otherwise.
+const USUAL_TERMS: [(str, str); 62] = [
+    ("Binds", "null"), ("ContainerIDFile", "\"\""), ("LogConfig", "{\"Type\":\"json-file\",\"Config\":{}}"), ("NetworkMode", "\"bridge\""), ("PortBindings", "{}")
+    ("RestartPolicy", "{\"Name\":\"no\",\"MaximumRetryCount\":0}"), ("AutoRemove", "false"), ("VolumeDriver", "\"\""), ("VolumesFrom", "null"), ("ConsoleSize", "[0,0]")
+    ("CapAdd", "null"), ("CapDrop", "null"), ("CgroupnsMode", "\"private\""), ("Dns", "[]"), ("DnsOptions", "[]"), ("DnsSearch", "[]"), ("ExtraHosts", "null"), ("GroupAdd", "null")
+    ("IpcMode", "\"private\""), ("Cgroup", "\"\""), ("Links", "null"), ("OomScoreAdj", "0"), ("PidMode", "\"\""), ("Privileged", "false"), ("PublishAllPorts", "false")
+    ("ReadonlyRootfs", "false"), ("SecurityOpt", "null"), ("UTSMode", "\"\""), ("UsernsMode", "\"\""), ("ShmSize", "67108864"), ("Runtime", "\"runc\""), ("Isolation", "\"\"")
+    ("CpuShares", "0"), ("Memory", "0"), ("NanoCpus", "0"), ("CgroupParent", "\"\""), ("BlkioWeight", "0"), ("BlkioWeightDevice", "[]"), ("BlkioDeviceReadBps", "[]")
+    ("BlkioDeviceWriteBps", "[]"), ("BlkioDeviceReadIOps", "[]"), ("BlkioDeviceWriteIOps", "[]"), ("CpuPeriod", "0"), ("CpuQuota", "0"), ("CpuRealtimePeriod", "0")
+    ("CpuRealtimeRuntime", "0"), ("CpusetCpus", "\"\""), ("CpusetMems", "\"\""), ("Devices", "[]"), ("DeviceCgroupRules", "null"), ("DeviceRequests", "null")
+    ("MemoryReservation", "0"), ("MemorySwap", "0"), ("MemorySwappiness", "null"), ("OomKillDisable", "null"), ("PidsLimit", "null"), ("Ulimits", "[]"), ("CpuCount", "0")
+    ("CpuPercent", "0"), ("IOMaximumIOps", "0"), ("IOMaximumBandwidth", "0"), ("Init", "null")
+]
+
+/// Adds everything that a client left out. What it said stays as it is, unless it said nothing with it.
+fn whole_terms(given: str, t: Terms, called: str) -> str {
+    let there: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    let c = std.json.Cursor.new(given)
+    let read = try {
+        while c.next_field()? is .Some(f) {
+            let name = f.key_str()?
+            if !there.contains(name) { order.push(name.clone()) }
+            there.insert(name, std.bytes.to_str(f.value.raw()?) ?? "null")
+        }
+    }
+    // It was valid when we took it.
+    if read is .Err(_) { return given.clone() }
+    let out = "{"
+    for (name, usual) in USUAL_TERMS {
+        // Here it's inside that they leave things out.
+        let own = match name {
+            "PortBindings" => std.json.encode(t.port_bindings)
+            "Links" if !t.links.is_empty() => {
+                let all: Vec<str> = []
+                for l in t.links { all.push("/${split_link(l).0}:/$called/${split_link(l).1}") }
+                std.json.encode(all)
+            }
+            _ => there.get(name) ?? ""
+        }
+        let value = if own.is_empty() || own != usual && says_nothing(own) { usual } else { own }
+        if name == "Init" && value == "null" { continue }
+        out.push("${if out.len() > 1 { "," } else { "" }}\"$name\":$value")
+        let _ = there.remove(name)
+    }
+    for (name, usual) in [("MaskedPaths", list_json(oci.MASKED_PATHS)), ("ReadonlyPaths", list_json(oci.READONLY_PATHS))] {
+        let own = there.get(name) ?? "null"
+        out.push(",\"$name\":${if own == "null" && !t.privileged { usual } else { own }}")
+        let _ = there.remove(name)
+    }
+    for name in order {
+        if there.contains(name) { out.push(",${std.json.encode(name)}:${there.get(name) ?? "null"}") }
+    }
+    out.push("}")
+    out
+}
+
+priv fn list_json(words: [str]) -> str {
+    let out: Vec<str> = []
+    for w in words { out.push(w.clone()) }
+    std.json.encode(out)
+}
+
+priv fn says_nothing(json: str) -> bool {
+    json is "null" | "\"\"" | "0" | "{}" | "{\"Type\":\"\",\"Config\":{}}" | "{\"Type\":\"\",\"Config\":null}" | "{\"Name\":\"\",\"MaximumRetryCount\":0}" | "{\"Name\":\"\"}"
+}

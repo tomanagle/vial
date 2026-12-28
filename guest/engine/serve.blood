@@ -1,0 +1,324 @@
+namespace engine
+
+/// Everything `serve` keeps track of. Numbers in one list point at entries of another. Entries stay
+/// where they are and get used again, so those numbers stay right.
+struct Engine {
+    poller: std.sys.Poller
+    clients: Vec<Client>
+    programs: Vec<Program>
+    containers: Vec<Container>
+    execs: Vec<Exec>
+    images: Vec<Image>
+    pulls: Vec<Pull>
+    networks: Vec<Network>
+    /// By name.
+    volumes: Map<str, Volume>
+    jobs: Vec<Job>
+    agent: Agent
+    builder: Builder
+    /// A socket that tells Linux about the VM's own network.
+    routes: i32
+    /// The network that `--network host` stands for, or -1.
+    host_net: i32
+    /// Tells who listens there.
+    host_sockets: i32
+    host_ports: Vec<HostPort>
+    domains: Domains
+    /// Where to look for the next free port on the Mac.
+    next_port: u16
+    timers: Vec<Timer>
+    projects: Vec<Project>
+    /// When to look at them next, or 0.
+    next_look: u64
+    /// The process that stores a project's memory, or 0, and which project that is.
+    presser: (i32, u64)
+    /// The last things that happened, the oldest first.
+    events: std.VecDeque<Event>
+    /// Processes that ended before anyone said whose they were, with how they ended.
+    strangers: Vec<(i32, i32)>
+    profile: oci.Profile
+    /// Some layers may not be in use any more.
+    unused: bool
+    /// There's something in the trash.
+    untidy: bool
+    /// The process that empties the trash, or 0.
+    sweeper: i32
+    /// Processes of ours that nobody waits for.
+    chores: Vec<i32>
+    /// Someone asked the VM to stop. New requests are refused from then on.
+    stopping: bool
+    /// For `linux.look_again`.
+    mac: i32
+    /// The request that we're answering is about machines, so it doesn't get to see anything else.
+    for_machines: bool
+}
+
+/// Something to do later.
+@derive(Copy)
+struct Timer { at: u64, what: Later, container: u64, run: u64 }
+
+@derive(Copy, Eq)
+enum Later { Kill, Restart, Check, CheckLate, Idle, HostPorts }
+
+// What an event is about. The number of the entry is in the lower half.
+const LISTENER: u64 = 1
+const STOPPER: u64 = 2
+const SIGNALS_FILE: u64 = 3
+const CLIENT: u64 = 4
+const CONTROL: u64 = 5
+const OUTPUT: u64 = 6
+const ERRORS: u64 = 7
+const INPUT: u64 = 8
+const PULL: u64 = 9
+const AGENT: u64 = 10
+const DOMAINS: u64 = 11
+
+fn token(kind: u64, n: u64) -> std.sys.Token { std.sys.Token { raw: kind << 32 | n } }
+
+/// Answers requests until someone asks the VM to stop, and every container has ended.
+fn serve() -> u8 needs { std.sys.Host, linux.Sys } {
+    let got = try {
+        let e = prepare()?
+        e.run()?
+    }
+    match got {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln("engine: ${e.why}")
+            1
+        }
+    }
+}
+
+priv fn prepare() -> Engine needs { std.sys.Host, linux.Sys } fails { Problem } {
+    // Without the engine, nothing can be stopped or looked at. Linux should pick something else when
+    // memory runs out. Containers get a score of their own.
+    let _ = (try linux.write_setting(linux.HERE, "/proc/self/oom_score_adj", "-999")).ok()
+    let open_files: i32 = 7
+    linux.Sys.set_limit(open_files, [20480, 1048576]) ?? fail problem(500, "could not raise the limit for open files")
+    for path in [IMAGES, DOCUMENTS, BLOBS, LAYERS, CONTAINERS, NETWORKS, VOLUMES, TRASH, RUN, ROOT, NO_FILES, CGROUPS] {
+        std.sys.Fs.make_dir_all(path) ?? fail problem(500, "could not make $path")
+    }
+    let list = std.sys.Fs.read("/etc/seccomp.json") ?? fail problem(500, "could not read /etc/seccomp.json")
+    let e = Engine {
+        poller: std.sys.Poll.open() ?? fail problem(500, "could not wait for events")
+        clients: [], programs: [], containers: [], execs: [], images: [], pulls: [], networks: [], volumes: Map.new(), jobs: [], agent: Agent.new(), builder: Builder.new(), host_net: -1, host_sockets: -1, host_ports: [], next_port: FIRST_PORT
+        domains: Domains.new(std.sys.Fs.read_text("/proc/cmdline") ?? "")
+        routes: linux.open_netlink(linux.ROUTES) ?? fail problem(500, "could not set up networks")
+        timers: [], projects: [], next_look: 0, presser: (0, 0), events: std.VecDeque.new(), strangers: []
+        profile: oci.read_json<oci.Profile>(list) ?? fail problem(500, "/etc/seccomp.json isn't valid")
+        unused: true, untidy: true, sweeper: 0, chores: [], stopping: false, mac: linux.open_mac(), for_machines: false
+    }
+    for (kind, fd) in [
+        (LISTENER, linux.listen_vsock(ports.DOCKER) ?? fail problem(500, "could not listen for requests"))
+        (LISTENER, linux.listen_at(SOCKET) ?? fail problem(500, "could not listen at $SOCKET"))
+        (STOPPER, linux.listen_vsock(ports.STOP) ?? fail problem(500, "could not listen for requests"))
+        (SIGNALS_FILE, linux.watch_signals([linux.SIGCHLD]) ?? fail problem(500, "could not watch processes"))
+    ] {
+        std.sys.Poll.register(mut e.poller, fd, token(kind, fd.to_u64()), .of(.Readable)) ?? fail problem(500, "could not wait for events")
+    }
+    // It has nothing for programs that start now.
+    let _ = (try linux.remove_file(linux.HERE, STORE)).ok()
+    e.start_agent()
+    e.load_images()
+    e.load_networks()
+    e.load_volumes()
+    e.load_containers()
+    e
+}
+
+priv fn Engine.run(mut e: Engine) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        e.settle()
+        if e.stopping && !e.has_running() {
+            linux.Sys.sync()
+            return
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut e.poller, mut events, e.time_left()) ?? fail problem(500, "could not wait for events")
+        for v in events { e.handle(v) }
+        e.run_timers()
+        e.update_names()
+        e.end_events()
+        e.send_stats()
+        e.look_at_projects()
+    }
+}
+
+priv fn Engine.handle(mut e: Engine, v: std.sys.PollEvent) needs { std.sys.Host, linux.Sys } {
+    let n = v.token.raw & 0xffffffff
+    match v.token.raw >> 32 {
+        LISTENER => {
+            while linux.accept_next(n.to_i32()) is .Some(fd) { e.add_client(fd) }
+        }
+        STOPPER => {
+            while linux.accept_next(n.to_i32()) is .Some(fd) { e.stop_everything(fd) }
+        }
+        SIGNALS_FILE => {
+            // What it says doesn't matter: one signal can stand for several processes.
+            let info: [u8; 128] = [0; 128]
+            let _ = (try linux.Sys.read(n.to_i32(), mut info)).ok()
+            while linux.next_ended() is .Some((pid, status)) { e.process_ended(pid, status) }
+        }
+        CLIENT => e.client_ready(n)
+        CONTROL => e.control_ready(n)
+        OUTPUT => e.output_ready(n, .Output)
+        ERRORS => e.output_ready(n, .Errors)
+        // `settle` does what there is to do.
+        INPUT => {}
+        AGENT => e.agent_ready()
+        DOMAINS => e.domains_ready()
+        _ => e.pull_ready(n)
+    }
+}
+
+/// Sends what's waiting to be sent, takes on the next requests, and works out what to wait for.
+priv fn Engine.settle(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    for n in 0..e.programs.len() { e.pass_input(n) }
+    for n in 0..e.clients.len() { e.settle_client(n) }
+    for n in 0..e.programs.len() {
+        e.pass_input(n)
+        e.watch_program(n)
+    }
+    for n in 0..e.pulls.len() {
+        if !e.pulls[n].busy { continue }
+        let w = e.pulls[n].from
+        let client = e.pulls[n].client
+        let full = client != NOBODY && e.clients[client].output.len() > FULL
+        e.pulls[n].from.watching = e.watch(w.fd, token(PULL, n), w.watching, Wish { read: !full, write: false })
+    }
+    for n in 0..e.clients.len() { e.watch_client(n) }
+    e.feed_agent()
+    if e.agent.ready {
+        let w = e.agent.talk
+        e.agent.talk.watching = e.watch(w.fd, token(AGENT, 0), w.watching, Wish { read: true, write: !e.agent.output.is_empty() })
+    }
+    e.feed_domains()
+    let d = e.domains.talk
+    e.domains.talk.watching = e.watch(d.fd, token(DOMAINS, 0), d.watching, Wish { read: true, write: !e.domains.output.is_empty() })
+    e.tidy()
+}
+
+/// What to wait for.
+@derive(Copy)
+struct Wish { read: bool, write: bool }
+
+/// Waits for a file to become readable or writable, instead of what it was waiting for before. The
+/// result is what to pass as `was` the next time.
+fn Engine.watch(mut e: Engine, fd: i32, t: std.sys.Token, was: u8, wish: Wish) -> u8 needs { std.sys.Host, linux.Sys } {
+    if fd < 0 { return 0 }
+    let now: u8 = (if wish.read { 1 } else { 0 }) | (if wish.write { 2 } else { 0 })
+    if now == was { return now }
+    let interest = std.sys.Interest.empty()
+    if wish.read { interest = interest.with(.Readable) }
+    if wish.write { interest = interest.with(.Writable) }
+    let got = try {
+        if now == 0 {
+            std.sys.Poll.deregister(mut e.poller, fd)?
+        } else if was == 0 {
+            std.sys.Poll.register(mut e.poller, fd, t, interest)?
+        } else {
+            std.sys.Poll.modify(mut e.poller, fd, t, interest)?
+        }
+    }
+    if got is .Err(_) { std.sys.Stdio.eprintln("engine: could not watch file $fd") }
+    now
+}
+
+/// Closes a file that may be watched.
+fn Engine.drop_file(mut e: Engine, fd: i32, was: u8) needs { std.sys.Host, linux.Sys } {
+    if fd < 0 { return }
+    if was != 0 { let _ = (try std.sys.Poll.deregister(mut e.poller, fd)).ok() }
+    let _ = linux.Sys.close(fd)
+}
+
+fn Engine.later(mut e: Engine, delay_ms: u64, what: Later, container: u64) needs { std.sys.Host } {
+    let at = std.sys.Clock.now().saturating_add(delay_ms.saturating_mul(1000000))
+    e.timers.push(Timer { at, what, container, run: e.containers[container].run })
+}
+
+/// Nanoseconds until the next timer.
+priv fn Engine.time_left(e: Engine) -> Option<u64> needs { std.sys.Host } {
+    let next: Option<u64> = .None
+    for t in e.timers {
+        if next is .None || (next ?? 0) > t.at { next = .Some(t.at) }
+    }
+    let now = std.sys.Clock.now()
+    for c in e.clients {
+        if c.fd < 0 || c.doing != .Events || c.events.until == 0 { continue }
+        let at = now.saturating_add(std.num.max(c.events.until - std.sys.Clock.wall().ns, 0).cast_unsigned())
+        if next is .None || (next ?? 0) > at { next = .Some(at) }
+    }
+    for c in e.clients {
+        if c.fd >= 0 && c.doing == .Stats && (next is .None || (next ?? 0) > c.stats.next) { next = .Some(c.stats.next) }
+    }
+    for at in [e.next_look, e.domains.look] { if at > 0 && (next is .None || (next ?? 0) > at) { next = .Some(at) } }
+    let at = next ?? return .None
+    .Some(if at > now { at - now } else { 0 })
+}
+
+priv fn Engine.run_timers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    if e.timers.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let due: Vec<Timer> = []
+    let left: Vec<Timer> = []
+    for t in e.timers { if t.at <= now { due.push(t) } else { left.push(t) } }
+    e.timers = left
+    for t in due {
+        // The container it was for may have ended, or started again, since then.
+        if e.containers[t.container].run == t.run { e.time_is_up(t) }
+    }
+}
+
+/// A process of ours ended.
+priv fn Engine.process_ended(mut e: Engine, pid: i32, status: i32) needs { std.sys.Host, linux.Sys } {
+    if pid == e.agent.pid {
+        e.agent_over()
+        return
+    }
+    if e.chores.contains(pid) {
+        e.chores.retain { other => other != pid }
+        if pid == e.sweeper { e.sweeper = 0 }
+        return
+    }
+    if pid == e.presser.0 {
+        e.pressed(status)
+        return
+    }
+    if pid == e.builder.depot {
+        e.builder.depot = 0
+        return
+    }
+    if e.job_ended(pid, status) { return }
+    for n in 0..e.programs.len() {
+        if e.programs[n].busy && e.programs[n].pid == pid {
+            e.program_ended(n, status)
+            return
+        }
+        if e.programs[n].busy && e.programs[n].helper == pid {
+            e.programs[n].helper = 0
+            // It's often the last of the program's processes, such as when it refused to start one.
+            e.finish_program(n)
+            return
+        }
+    }
+    for p in e.pulls {
+        if p.pid == pid { return }
+    }
+    // The runtime may be about to tell us about it. Keep the last few.
+    if e.strangers.len() >= 256 { let _ = e.strangers.try_remove(0) }
+    e.strangers.push((pid, status))
+}
+
+/// How a process ended that did so before we knew about it.
+fn Engine.take_stranger(mut e: Engine, pid: i32) -> Option<i32> {
+    for n in 0..e.strangers.len() {
+        let (who, status) = e.strangers[n]
+        if who == pid {
+            let _ = e.strangers.try_remove(n)
+            return .Some(status)
+        }
+    }
+    .None
+}

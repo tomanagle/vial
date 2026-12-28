@@ -1,0 +1,110 @@
+/// Answers the `docker` command. It runs in the VM, next to the containers.
+///
+/// One process with one thread keeps track of everything. What takes long, or reads what strangers
+/// wrote, happens in processes of its own: downloads, unpacking, and deleting.
+namespace engine
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Answer requests until asked to stop")
+    Serve
+    @cli.Command(help: "Download an image. For `serve`")
+    Pull
+    @cli.Command(help: "Download and unpack one layer. For `pull`")
+    Layer
+    @cli.Command(help: "Delete what's in the trash. For `serve`")
+    Sweep
+    @cli.Command(help: "Copy files from an image to new volumes. For `serve`")
+    Fill
+    @cli.Command(help: "Add up the sizes of folders. For `serve`")
+    Measure
+    @cli.Command(help: "Copy files into or out of a container. For `serve`")
+    Visit
+    @cli.Command(help: "List what a container changed. For `serve`")
+    Changes
+    @cli.Command(help: "Make an image out of a container. For `serve`")
+    Commit
+    @cli.Command(help: "Put images into an archive. For `serve`")
+    Save
+    @cli.Command(help: "Take images out of an archive. For `serve`")
+    Load
+    @cli.Command(help: "Send images to a registry. For `serve`")
+    Push
+    @cli.Command(help: "Ask a registry something. For `serve`")
+    Inquire
+    @cli.Command(help: "Make an image out of an archive of files. For `serve`")
+    Import
+    @cli.Command(help: "Take images from the builder, and give it ours. For `serve`")
+    Depot
+    @cli.Command(help: "Connect a client to the builder. For `serve`")
+    Gate
+    @cli.Command(help: "Have the builder build something for a client. For `serve`")
+    Build
+    @cli.Command(help: "Ask the builder what it keeps. For `serve`")
+    CacheUse
+    @cli.Command(help: "Have the builder remove what it keeps. For `serve`")
+    CachePrune
+    @cli.Command(help: "Move the memory of programs that sleep to the disk. For `serve`")
+    Press {
+        @cli.Command(positional: true, help: "Their control groups")
+        groups: Vec<str>
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, linux.Sys } {
+        let command = try { cli.parse<Command>(std.os.args())? } catch { usage => return cli.report(usage) }
+        match command {
+            .Serve => serve()
+            .Pull => ended(try pull_image())
+            .Layer => ended(try pull_layer())
+            .Fill => finished(try fill_all())
+            .Measure => finished(try measure_all())
+            .Visit => ended(try visit())
+            .Changes => ended(try show_changes())
+            .Commit => finished(try commit_container())
+            .Save => ended(try save_images())
+            .Load => ended(try load_images())
+            .Import => ended(try import_image())
+            .Inquire => ended(try ask_registry())
+            .Push => provide { std.tasks.PoolTasks } { ended(try push_images()) }
+            .Depot => ended(try depot())
+            .Gate => ended(try gate())
+            .Build => ended(try build())
+            .CacheUse => ended(try show_cache())
+            .CachePrune => ended(try prune_cache())
+            .Press { groups } => ended(try press(groups))
+            .Sweep => {
+                sweep()
+                0
+            }
+        }
+    }
+}
+
+/// Tells `serve` what went wrong in the last line.
+priv fn ended(got: Result<(), Problem>) -> u8 needs { linux.Sys } {
+    if got is .Err(e) {
+        tell("failed ${e.status} ${e.why}")
+        return 1
+    }
+    0
+}
+
+/// The same for jobs, where only what went wrong matters.
+priv fn finished(got: Result<(), Problem>) -> u8 needs { linux.Sys } {
+    if got is .Err(e) {
+        tell(e.why)
+        return 1
+    }
+    0
+}
+
+/// Writes a line in one go, because several processes share the output.
+fn tell(line: str) needs { linux.Sys } { let _ = (try linux.write_all(1, "$line\n")).ok() }
+
+/// Reads what this process should do.
+fn read_job<T: std.Json>() -> T needs { linux.Sys } fails { Problem } {
+    let bytes = linux.read_all(0) ?? fail problem(500, "could not read what to do")
+    std.json.decode_bytes<T>(bytes.view_of()) ?? fail problem(500, "could not read what to do")
+}

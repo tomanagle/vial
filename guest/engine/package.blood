@@ -1,0 +1,11 @@
+Package {
+    name: "engine"
+    entry: "engine.main"
+    deps: [
+        Dep { name: "buildkit" }
+        Dep { name: "http1" }
+        Dep { name: "linux", allow_ffi: true }
+        Dep { name: "oci" }
+        Dep { name: "ports" }
+    ]
+}

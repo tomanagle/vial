@@ -1,0 +1,193 @@
+namespace engine
+
+// Makes images out of containers and archives, without a build.
+
+/// What a `commit` process has to do.
+@derive(std.Json)
+struct CommitJob {
+    changes: ChangesJob
+    /// The checksum of the config of the image that the container was made from.
+    config: str
+    /// What the new image runs.
+    setup: oci.Defaults
+    /// The container's command, for the image's history.
+    command: str
+    author: str
+    comment: str
+}
+
+/// An image's config, the way we write it.
+@derive(std.Json)
+struct NewConfig {
+    created: str
+    @std.Json(omit_empty: true)
+    author: str
+    architecture: str
+    @std.Json(omit_empty: true)
+    variant: str
+    os: str
+    config: oci.Defaults
+    rootfs: NewRootfs
+    history: Vec<PastStep>
+}
+
+@derive(std.Json)
+struct NewRootfs {
+    @std.Json(rename: "type")
+    kind: str
+    diff_ids: Vec<str>
+}
+
+/// Starts to make an image out of a container.
+fn Engine.commit(mut e: Engine, n: u64, t: http1.Target, body: [u8]) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let c = e.find_container(t.value("container"))?
+    let saved = e.containers[c].saved
+    if e.containers[c].state == .Starting { fail problem(409, "container ${saved.id} is starting") }
+    let given = body.len > 0 && body != b"null"
+    let setup = if given { oci.read_json<Setup>(body) ?? fail problem(400, "invalid container config") } else { saved.setup.clone() }
+    let own = saved.setup.image_defaults()
+    if given {
+        // An image can have an entrypoint and no command, but one of the two has to come from somewhere.
+        setup.complete(own)
+    }
+    let config = setup.image_defaults()
+    apply_instructions(mut config, t.values("changes"))?
+    let name = read_new_name(t.value("repo"), t.value("tag"))?
+    let base = saved.config.clone()
+    if base.is_empty() {
+        for i in e.images {
+            if i.id == saved.image { base = i.config.clone() }
+        }
+    }
+    let job = CommitJob {
+        changes: ChangesJob { written: written_folder(saved.id), layers: saved.layers.clone() }, config: base, setup: config
+        command: joined(saved.setup.cmd, " "), author: t.value("author"), comment: t.value("comment")
+    }
+    let id = saved.id.clone()
+    // Files that belong together should be from the same moment.
+    let pauses = (t.value("pause").is_empty() || t.is_on("pause")) && e.containers[c].state == .Running && !e.containers[c].paused
+    if pauses { e.set_paused(c, true) }
+    let started = try e.start_job(n, [SELF, "commit"], std.json.encode(job), [], .Commit { container: c, id, name, comment: t.value("comment"), pauses })
+    if started is .Err(p) {
+        if pauses { e.set_paused(c, false) }
+        fail p
+    }
+}
+
+/// The full name for a new image, or an empty one.
+fn read_new_name(repo: str, tag: str) -> str fails { Problem } {
+    if repo.is_empty() { return "" }
+    let r = oci.Reference.parse(if tag.is_empty() { repo.clone() } else { "$repo:$tag" }) ?? fail problem(400, "invalid reference format")
+    if !r.digest.is_empty() { fail problem(400, "refusing to create a tag with a digest reference") }
+    r.full()
+}
+
+/// The new image is there, or it can't be.
+fn Engine.committed(mut e: Engine, n: u64, what: JobKind, said: str, failed: bool) needs { std.sys.Host, linux.Sys } {
+    if what is .Commit { container, id, name, comment, pauses } {
+        let there = !e.containers[container].gone && e.containers[container].saved.id == id
+        if pauses && there && e.containers[container].paused { e.set_paused(container, false) }
+        let got = try {
+            if failed { fail problem(500, said) }
+            let image = std.json.decode<Image>(said) ?? fail problem(500, "the new image isn't valid")
+            e.keep_new(image, name)?
+            if there { e.container_event(container, "commit", [("comment", comment.clone()), ("imageID", image.id.clone()), ("imageRef", if name.is_empty() { "" } else { short_name(name) })]) }
+            image.id.clone()
+        }
+        if n == NOBODY { return }
+        match got {
+            .Ok(image) => e.respond(n, 201, "{\"Id\":\"$image\"}")
+            .Err(p) => e.refuse(n, p)
+        }
+    }
+}
+
+/// Adds an image that we made, with a name if it has one.
+fn Engine.keep_new(mut e: Engine, image: Image, name: str) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let new = image.clone()
+    if !name.is_empty() { new.names.push(name.clone()) }
+    let _ = e.add_image(new) ?? fail problem(500, DISK_FAILED)
+    if !name.is_empty() { e.event("image", "tag", image.id, [("name", short_name(name))]) }
+    // Names moved, or a layer turned out to be one that we had.
+    e.unused = true
+}
+
+/// The part of a container's setup that images can have.
+fn Setup.image_defaults(s: Setup) -> oci.Defaults {
+    oci.Defaults {
+        user: s.user.clone(), env: s.env.clone(), entrypoint: s.entrypoint.clone(), cmd: s.cmd.clone(), working_dir: s.working_dir.clone(), labels: s.labels.clone()
+        stop_signal: s.stop_signal.clone(), volumes: s.volumes.clone(), exposed_ports: s.exposed_ports.clone(), healthcheck: s.healthcheck.clone(), on_build: [], shell: []
+    }
+}
+
+/// Makes a layer of what a container changed, and an image with it on top.
+fn commit_container() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let job = read_job<CommitJob>()?
+    let base = read_document(job.config) ?? fail problem(500, "the image that the container was made from isn't there any more")
+    let folder = "$LAYERS/new-${linux.Sys.getpid()}"
+    let w = Walk.new([Packer { out: Outgoing { part: std.bytes.Bytes.new(), layer: [Arrival.new(folder)?] }, known: Map.new(), from: 0 }])
+    let layer = ""
+    let got = try {
+        job.changes.walk(mut w)?
+        let changed = !w.layer[0].out.part.is_empty() || w.layer[0].out.layer[0].files.skeleton.archive.size > 0
+        w.layer[0].out.finish() ?? fail problem(500, DISK_FAILED)
+        let done = w.layer[0].out.layer[0].finish()?
+        if changed {
+            done.keep()?
+            layer = done.diff_id.clone()
+        }
+    }
+    if std.sys.Fs.exists(folder) ?? false { discard(folder) }
+    got?
+    let image = make_image(NewImage { base: .Some(base), layer, setup: job.setup, command: job.command, author: job.author, comment: job.comment, platform: .None })?
+    tell(std.json.encode(image))
+}
+
+/// What a new image is made of.
+struct NewImage {
+    /// The config of the image that it's built on.
+    base: Option<std.bytes.Bytes>
+    /// The new layer, or empty if nothing changed.
+    layer: str
+    setup: oci.Defaults
+    command: str
+    author: str
+    comment: str
+    platform: Option<oci.Platform>
+}
+
+/// Writes down everything about a new image, except for its layers, which have to be there.
+fn make_image(n: NewImage) -> Image needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let now = time_words(std.sys.Clock.wall().ns)
+    let config = NewConfig {
+        created: now.clone(), author: n.author.clone(), architecture: "arm64", variant: "v8", os: "linux", config: n.setup.clone(), rootfs: NewRootfs { kind: "layers", diff_ids: [] }, history: []
+    }
+    if n.base is .Some(bytes) {
+        let old = oci.read_json<oci.ImageConfig>(bytes.view_of()) ?? fail problem(500, "the config of the container's image isn't valid")
+        config.architecture = old.architecture.clone()
+        config.variant = old.variant.clone()
+        config.os = old.os.clone()
+        config.rootfs.diff_ids = old.rootfs.diff_ids.clone()
+        config.history = (oci.read_json<Past>(bytes.view_of()) ?? fail problem(500, "the config of the container's image isn't valid")).history
+        if config.author.is_empty() { config.author = old.author.clone() }
+    }
+    if n.platform is .Some(p) {
+        config.architecture = p.architecture.clone()
+        config.variant = p.variant.clone()
+        config.os = p.os.clone()
+    }
+    if !n.layer.is_empty() { config.rootfs.diff_ids.push(n.layer.clone()) }
+    config.history.push(PastStep { created: now, created_by: n.command.clone(), author: config.author.clone(), comment: n.comment.clone(), empty_layer: n.layer.is_empty() })
+    let text = std.bytes.Bytes.new()
+    text.push_str(std.json.encode(config))
+    let digest = oci.digest_of(text.view_of())
+    save_document(digest, text)?
+    let manifest = std.bytes.Bytes.new()
+    manifest.push_str(plain_manifest(digest, config.rootfs.diff_ids) ?? fail problem(500, "a layer of the container's image is from an earlier Vial. Pull the image again, and then try this again"))
+    let id = oci.digest_of(manifest.view_of())
+    save_document(id, manifest)?
+    let image = compose_image(id)?
+    let disk = linux.open(DATA, linux.O_DIRECTORY) ?? fail problem(500, "could not open $DATA")
+    linux.Sys.sync_disk(disk) ?? fail problem(500, DISK_FAILED)
+    image
+}

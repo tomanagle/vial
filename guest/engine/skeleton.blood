@@ -1,0 +1,221 @@
+namespace engine
+
+// Others know a layer by the checksum of its archive, so when they ask for it, it has to be the same to
+// the last byte. Nearly all of an archive is what's in its files, and those are unpacked. What's left is
+// its skeleton: the headers, and what fills the gaps. It's small, and packs well.
+
+/// Takes the skeleton of a layer while it's unpacked.
+struct Skeleton {
+    /// The layer's own folder.
+    folder: str
+    file: i32
+    packer: std.compress.zstd.Encoder
+    packed: Vec<u8>
+    archive: Archive
+}
+
+/// What else there is to know about a layer's archive.
+@derive(std.Json, Default)
+struct Archive {
+    /// How many bytes it has.
+    size: u64
+    /// Paths of what something later in the archive replaced, in hexadecimal. It's kept too, named by its
+    /// place in this list.
+    @std.Json(omit_empty: true)
+    replaced: Vec<str>
+}
+
+/// Where what's in a layer goes, and then what was replaced.
+const FILES: str = "files"
+const REPLACED: str = "replaced"
+const BONES: str = "skeleton"
+const ARCHIVE: str = "archive"
+
+/// How much of a file to read or write at once.
+const SHARE: u64 = 1048576
+
+fn Skeleton.new(folder: str) -> Skeleton needs { linux.Sys } fails { Problem } {
+    let at = linux.open(folder, linux.O_PATH | linux.O_DIRECTORY) ?? fail problem(500, "could not open $folder")
+    let made = try linux.create_file(at, BONES, 0o600)
+    let _ = linux.Sys.close(at)
+    let file = made.ok() ?? fail problem(500, DISK_FAILED)
+    Skeleton {
+        folder: folder.clone(), file
+        packer: std.compress.zstd.Encoder.with_options(.standard()), packed: [], archive: std.Default.default()
+    }
+}
+
+/// For archives that nobody asks for again.
+fn Skeleton.none() -> Skeleton {
+    Skeleton { folder: "", file: -1, packer: std.compress.zstd.Encoder.new(), packed: [], archive: std.Default.default() }
+}
+
+fn Skeleton.is_wanted(s: Skeleton) -> bool { s.file >= 0 }
+
+/// Whether we have a layer and can make its archive again. We didn't always keep skeletons.
+fn is_whole(diff_id: str) -> bool needs { linux.Sys } { (try linux.look_at(linux.HERE, "${layer_folder(diff_id)}/$ARCHIVE")) is .Ok(_) }
+
+const DISK_FAILED: str = "could not write to the disk"
+
+/// Adds the next bytes that aren't in a file.
+fn Skeleton.add(mut s: Skeleton, bytes: [u8]) needs { linux.Sys } fails { Problem } {
+    if !s.is_wanted() { return }
+    s.archive.size += bytes.len
+    s.packer.push(bytes, mut s.packed)
+    if s.packed.len() >= SHARE { s.write_out()? }
+}
+
+priv fn Skeleton.write_out(mut s: Skeleton) needs { linux.Sys } fails { Problem } {
+    linux.write_all(s.file, s.packed) ?? fail problem(500, DISK_FAILED)
+    s.packed.clear()
+}
+
+/// Keeps what's at `name` in the folder `parent`, because something else takes its place.
+fn Skeleton.keep(mut s: Skeleton, parent: i32, name: [u8], path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    let folder = "${s.folder}/$REPLACED"
+    if s.archive.replaced.is_empty() { linux.create_directory(linux.HERE, folder)? }
+    let to = linux.ended("$folder/${s.archive.replaced.len()}")?
+    let _ = linux.Sys.rename(parent, linux.ended(name)?.view_of(), linux.HERE, to.view_of())?
+    s.archive.replaced.push(std.enc.hex_str(path.view_of()))
+}
+
+fn Skeleton.finish(mut s: Skeleton) needs { linux.Sys } fails { Problem } {
+    s.packer.finish_reuse(mut s.packed) ?? fail problem(500, DISK_FAILED)
+    s.write_out()?
+    let _ = linux.Sys.close(s.file)
+    s.file = -1
+    // Nobody looks for it here before the folder is in its place, and no image has the layer before it's on the disk.
+    linux.write_file("${s.folder}/$ARCHIVE", std.json.encode(s.archive), 0o600) ?? fail problem(500, DISK_FAILED)
+}
+
+/// Whether there's something in the folder for an entry. Some only hide what's in the layers below.
+/// `path` is its own, once clean.
+priv fn is_there(path: std.bytes.Bytes) -> bool {
+    let (_, name) = split_path(path)
+    !name.is_empty() && !std.bytes.starts_with(name.view_of(), HIDES)
+}
+
+/// Makes the archive of a layer again.
+struct Rebuilder {
+    folder: str
+    root: i32
+    bones: i32
+    unpacker: std.compress.zstd.Decoder
+    /// The part of the skeleton that's next, and how far that was used.
+    part: Vec<u8>
+    at: u64
+    tar: oci.Layer
+    archive: Archive
+    /// By path, where in the archive's list the next things are that were there.
+    replaced: Map<str, std.VecDeque<u64>>
+    /// The file that's being read, and how much is still missing. -1 for none.
+    file: i32
+    left: u64
+}
+
+/// `.None` if the layer is from before we kept skeletons.
+fn read_archive(diff_id: str) -> Option<Archive> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("${layer_folder(diff_id)}/$ARCHIVE") ?? return .None
+    (try std.json.decode_bytes<Archive>(bytes)).ok()
+}
+
+/// `.None` for the same reason.
+fn Rebuilder.new(diff_id: str) -> Option<Rebuilder> needs { linux.Sys, std.sys.Fs } {
+    let folder = layer_folder(diff_id)
+    let archive = read_archive(diff_id) ?? return .None
+    let bones = linux.open("$folder/$BONES", linux.O_RDONLY) ?? return .None
+    let root = linux.open("$folder/$FILES", linux.O_PATH | linux.O_DIRECTORY) ?? {
+        let _ = linux.Sys.close(bones)
+        return .None
+    }
+    let replaced: Map<str, std.VecDeque<u64>> = Map.new()
+    for n in 0..archive.replaced.len() {
+        let there = replaced.remove(archive.replaced[n]) ?? std.VecDeque.new()
+        there.push_back(n)
+        let _ = replaced.put(archive.replaced[n].clone(), there)
+    }
+    .Some(Rebuilder {
+        folder, root, bones, unpacker: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: ZSTD_WINDOW })
+        part: [], at: 0, tar: oci.Layer.new(), archive, replaced, file: -1, left: 0
+    })
+}
+
+/// Adds about a megabyte of the archive to `out`. Returns false at the end.
+fn Rebuilder.next(mut r: Rebuilder, mut out: Vec<u8>) -> bool needs { linux.Sys } fails { Problem } {
+    let start = out.len()
+    while out.len() - start < SHARE {
+        if r.file >= 0 {
+            r.read_file(mut out)?
+            continue
+        }
+        if r.at == r.part.len() && !r.read_bones()? { return false }
+        let from = r.at
+        let step = r.tar.next(r.part, mut r.at) ?? fail problem(500, "the skeleton of a layer is damaged")
+        out.push_bytes(r.part[from..r.at])
+        if step is .Entry { entry } {
+            let path = clean_path(entry.path.view_of()) ?? std.bytes.Bytes.new()
+            if entry.kind == .Folder || !is_there(path) { continue }
+            // Every entry had its turn at this path, and the last one is still there.
+            let old = r.next_replaced(path)
+            if entry.kind == .File && entry.size > 0 {
+                r.tar.leave_out()
+                r.open_file(path, old)?
+                r.left = entry.size
+            }
+        }
+    }
+    true
+}
+
+priv fn Rebuilder.read_bones(mut r: Rebuilder) -> bool needs { linux.Sys } fails { Problem } {
+    r.part.clear()
+    r.at = 0
+    let packed: [u8; 65536] = [0; 65536]
+    while r.part.is_empty() {
+        let size = (linux.Sys.read(r.bones, mut packed) ?? fail problem(500, DISK_BROKE)).to_u64()
+        if size == 0 { return false }
+        r.unpacker.push(packed[0..size], mut r.part) ?? fail problem(500, "the skeleton of a layer is damaged")
+    }
+    true
+}
+
+const DISK_BROKE: str = "could not read from the disk"
+
+priv fn Rebuilder.next_replaced(mut r: Rebuilder, path: std.bytes.Bytes) -> Option<u64> {
+    if r.replaced.is_empty() { return .None }
+    let hex = std.enc.hex_str(path.view_of())
+    let there = r.replaced.remove(hex) ?? return .None
+    let n = there.pop_front()
+    let _ = r.replaced.put(hex, there)
+    n
+}
+
+/// Opens the file at a path, or the one that was there earlier.
+priv fn Rebuilder.open_file(mut r: Rebuilder, path: std.bytes.Bytes, old: Option<u64>) needs { linux.Sys } fails { Problem } {
+    let got = match old {
+        .Some(n) => try linux.open("${r.folder}/$REPLACED/$n", linux.O_RDONLY)
+        .None => try linux.open_below(r.root, path.view_of(), linux.O_RDONLY | O_NOFOLLOW)
+    }
+    r.file = got.ok() ?? fail problem(500, "a file of a layer is missing: ${path.clone().into_str_lossy()}")
+}
+
+priv fn Rebuilder.read_file(mut r: Rebuilder, mut out: Vec<u8>) needs { linux.Sys } fails { Problem } {
+    let start = out.len()
+    let want = std.num.min(r.left, SHARE)
+    out.resize_u8(start + want, 0)
+    let size = (linux.Sys.read(r.file, mut out.slice_mut(start, start + want)) ?? fail problem(500, DISK_BROKE)).to_u64()
+    if size == 0 { fail problem(500, "a file of a layer is too short") }
+    out.truncate(start + size)
+    r.left -= size
+    if r.left == 0 {
+        let _ = linux.Sys.close(r.file)
+        r.file = -1
+    }
+}
+
+fn Rebuilder.close(mut r: Rebuilder) needs { linux.Sys } {
+    for fd in [r.root, r.bones, r.file] {
+        if fd >= 0 { let _ = linux.Sys.close(fd) }
+    }
+    r.file = -1
+}

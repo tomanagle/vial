@@ -1,0 +1,132 @@
+namespace engine
+
+// Programs in containers with `--network host`, and those in machines, listen on whatever ports they like, and people
+// expect to find them on their computer. So the Mac listens there as well. Linux doesn't tell when a program starts to
+// listen, so we look: often after such a container started, and once a second later on.
+
+/// A port that a program listens on, and that the Mac listens on for it if it can.
+struct HostPort {
+    listener: linux.Listener
+    /// The machine that it's in, or none if it's on the host's network.
+    machine: Option<u64>
+    /// The address by which the agent finds it.
+    ip: u32
+    /// What keeps the Mac listening, by address. That's nothing while something else has the port.
+    holds: Vec<(str, Hold)>
+    tried: u64
+}
+
+/// When a port of the Mac is taken, we try again after this.
+priv const HOST_PORT_RETRY: u64 = 5000000000
+
+/// Looks at the ports of a machine, or of a container on the host's network, again later.
+fn Engine.follow_host_ports(mut e: Engine, c: u64) needs { std.sys.Host } {
+    let ran_ms = std.num.max(std.sys.Clock.wall().ns - e.containers[c].saved.started, 0).cast_unsigned() / 1000000
+    e.later(std.num.clamp(ran_ms / 10, 20, 1000), .HostPorts, c)
+}
+
+/// Has the Mac listen where programs in this container's network do now, if it's one of those.
+fn Engine.update_host_ports(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    if e.containers[c].saved.machine {
+        let now: Vec<(linux.Listener, u32)> = []
+        for l in e.machine_listeners(c) ?? [] {
+            // The Mac only lets administrators listen on these, except for the ones that names need.
+            if l.port < 1024 && !(l.protocol == linux.TCP && e.domains.ports.contains(l.port)) { continue }
+            now.push((l, e.machine_address(c, l) ?? continue))
+        }
+        e.compare_host_ports(.Some(c), now)
+    } else if e.containers[c].terms.mode() is .Host {
+        let used = false
+        for o in e.containers { used = used || o.terms.mode() is .Host && o.state.is_live() }
+        let now: Vec<(linux.Listener, u32)> = []
+        if used { for l in linux.listeners(e.host_sockets) ?? [] { if l.at == 0 { now.push((l, ports.HOST_NETWORK)) } } }
+        e.compare_host_ports(.None, now)
+    }
+}
+
+priv fn Engine.compare_host_ports(mut e: Engine, machine: Option<u64>, now: Vec<(linux.Listener, u32)>) needs { std.sys.Host, linux.Sys } {
+    let kept: Vec<HostPort> = []
+    for p in std.mem.replace(mut e.host_ports, []) {
+        if p.machine != machine || now.contains((p.listener, p.ip)) { kept.push(p.clone()) } else { for h in p.holds { e.close_port(h.1) } }
+    }
+    e.host_ports = kept
+    let clock = std.sys.Clock.now()
+    for (l, ip) in now {
+        let known: Option<u64> = .None
+        for n in 0..e.host_ports.len() { if e.host_ports[n].machine == machine && e.host_ports[n].listener == l { known = .Some(n) } }
+        if known is .Some(n) && (!e.host_ports[n].holds.is_empty() || clock - e.host_ports[n].tried < HOST_PORT_RETRY) { continue }
+        let holds = e.open_host_port(l, machine is .Some(_), ip)
+        if known is .Some(n) {
+            e.host_ports[n].holds = holds
+            e.host_ports[n].tried = clock
+            continue
+        }
+        if holds.is_empty() {
+            let whose = if machine is .Some(c) { "in ${e.containers[c].saved.name}" } else { "on the host's network" }
+            std.sys.Stdio.eprintln("engine: a program $whose listens on port ${l.port}, but on the Mac that isn't free")
+        }
+        e.host_ports.push(HostPort { listener: l, machine, ip, holds, tried: clock })
+    }
+}
+
+priv fn Engine.open_host_port(mut e: Engine, l: linux.Listener, in_machine: bool, ip: u32) -> Vec<(str, Hold)> needs { std.sys.Host, linux.Sys } {
+    let kind = if l.protocol == linux.UDP { "udp" } else { "tcp" }
+    // Nobody asked for the ports of machines to be there, so they're not for other computers.
+    let addresses: Vec<str> = if in_machine { ["127.0.0.1", "::1"] } else if l.local { ["127.0.0.1"] } else { ["0.0.0.0", "::"] }
+    let holds: Vec<(str, Hold)> = []
+    if in_machine && e.is_host_port(kind, l.port) { return holds }
+    e.take_from_machines(kind, l.port)
+    for a in addresses {
+        if e.is_published(kind, a, l.port) { break }
+        match (try e.open_port(kind, a, l.port, ip, l.port)) {
+            .Ok(hold) => holds.push((a.clone(), hold))
+            .Err(_) => if !a.starts_with("::") { break }
+        }
+    }
+    holds
+}
+
+/// Whether the Mac listens on a port because a program does so there.
+fn Engine.is_host_port(e: Engine, kind: str, port: u16) -> bool { e.host_ports.any({ p => p.is_at(kind, port) }) }
+
+priv fn HostPort.is_at(p: HostPort, kind: str, port: u16) -> bool { p.listener.port == port && !p.holds.is_empty() && (p.listener.protocol == linux.UDP) == (kind == "udp") }
+
+/// Machines get the ports that are left. So whoever asks for one by its number gets it, and then the machine doesn't have
+/// it any more until it's free again.
+fn Engine.take_from_machines(mut e: Engine, kind: str, port: u16) needs { std.sys.Clock, linux.Sys } {
+    for n in 0..e.host_ports.len() {
+        if e.host_ports[n].machine is .None || !e.host_ports[n].is_at(kind, port) { continue }
+        for h in std.mem.replace(mut e.host_ports[n].holds, []) { e.close_port(h.1) }
+        e.host_ports[n].tried = std.sys.Clock.now()
+    }
+}
+
+/// The ports of a machine that the Mac has too.
+fn Engine.machine_ports(e: Engine, c: u64) -> Vec<PortLine> {
+    let out: Vec<PortLine> = []
+    for p in e.host_ports {
+        if p.machine != .Some(c) || p.holds.is_empty() { continue }
+        out.push(PortLine { address: "127.0.0.1", private_port: p.listener.port, public_port: .Some(p.listener.port), kind: if p.listener.protocol == linux.UDP { "udp" } else { "tcp" } })
+    }
+    out.sort_by { a, b => a.private_port.cmp(b.private_port) }
+    out
+}
+
+/// These are about the machine itself, or about its network: SSH, names, and finding others nearby.
+priv fn is_not_for_the_mac(port: u16) -> bool { port is 22 | 53 | 5353 | 5355 }
+
+/// Who listens in a machine, as far as the Mac could be interested.
+fn Engine.machine_listeners(e: Engine, c: u64) -> Vec<linux.Listener> needs { linux.Sys } fails { std.os.Errno } {
+    if e.containers[c].net < 0 { return [] }
+    let all = listeners_in(e.containers[c].net)?
+    all.retain { l => !is_not_for_the_mac(l.port) }
+    all
+}
+
+/// The address by which the agent finds a program in a machine, if it can. Many only listen on 127.0.0.1, and they expect
+/// that whoever sits in front of the computer can reach them.
+fn Engine.machine_address(e: Engine, c: u64, l: linux.Listener) -> Option<u32> {
+    let i = e.way_out(c) ?? return .None
+    let own = e.containers[c].saved.endpoints[i].ip
+    if l.local { .Some(ports.INSIDE + c.to_u32()) } else if l.at == 0 || l.at == own { .Some(own) } else { .None }
+}

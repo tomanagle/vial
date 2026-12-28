@@ -1,0 +1,213 @@
+namespace engine
+
+// What a container uses, the way `docker stats` wants to hear about it.
+
+/// How a client wants to hear about it.
+@derive(Default)
+struct StatsWanted {
+    /// Again and again, and not just once.
+    goes_on: bool
+    /// When to look next, by the clock that never jumps.
+    next: u64
+    /// What we saw the last time. The difference says how busy it is.
+    before: Usage
+    /// It hasn't been told anything yet, because that takes two looks.
+    first: bool
+}
+
+const STATS_EVERY: u64 = 1000000000
+/// How far apart the two looks are for someone who only wants to know once.
+const STATS_BETWEEN: u64 = 500000000
+
+@derive(std.Json, Default)
+struct Usage {
+    id: str
+    name: str
+    os_type: str
+    read: str
+    cpu_stats: CpuUsage
+    memory_stats: MemoryUsage
+    @std.Json(omit_empty: true)
+    networks: Map<str, NetworkUsage>
+    pids_stats: PidsUsage
+    blkio_stats: DiskTraffic
+    num_procs: u64
+    storage_stats: oci.Nothing
+    preread: str
+    precpu_stats: CpuUsage
+}
+
+@derive(std.Json, Default, Copy)
+struct CpuUsage { cpu_usage: CpuTime, system_cpu_usage: u64, online_cpus: u64, throttling_data: Throttling }
+
+@derive(std.Json, Default, Copy)
+struct CpuTime { total_usage: u64, usage_in_kernelmode: u64, usage_in_usermode: u64 }
+
+@derive(std.Json, Default, Copy)
+struct Throttling { periods: u64, throttled_periods: u64, throttled_time: u64 }
+
+@derive(std.Json, Default)
+struct MemoryUsage {
+    usage: u64
+    @std.Json(omit_empty: true)
+    stats: Map<str, u64>
+    failcnt: u64
+    limit: u64
+}
+
+@derive(std.Json, Default, Copy)
+struct NetworkUsage { rx_bytes: u64, rx_packets: u64, rx_errors: u64, rx_dropped: u64, tx_bytes: u64, tx_packets: u64, tx_errors: u64, tx_dropped: u64 }
+
+/// Without a limit, that's the largest number there is.
+@derive(std.Json, Default, Copy)
+struct PidsUsage { current: u64, limit: u64 }
+
+/// The rest only exists with older ways to divide things up. Docker still has it, with nothing there.
+@derive(std.Json, Default)
+struct DiskTraffic {
+    io_service_bytes_recursive: Vec<DiskCount>
+    io_serviced_recursive: Option<u64>
+    io_queue_recursive: Option<u64>
+    io_service_time_recursive: Option<u64>
+    io_wait_time_recursive: Option<u64>
+    io_merged_recursive: Option<u64>
+    io_time_recursive: Option<u64>
+    sectors_recursive: Option<u64>
+}
+
+@derive(std.Json)
+struct DiskCount { major: u64, minor: u64, op: str, value: u64 }
+
+/// Tells a client what a container uses, once or from now on.
+fn Engine.start_stats(mut e: Engine, n: u64, c: u64, t: http1.Target) needs { std.sys.Host } {
+    let goes_on = t.value("stream").is_empty() || t.is_on("stream")
+    e.respond_slowly(n, "application/json", .Stats)
+    let first = !goes_on && !t.is_on("one-shot") && e.containers[c].state == .Running
+    e.clients[n].stats = StatsWanted { goes_on, next: 0, before: std.Default.default(), first }
+    e.send_stats()
+}
+
+/// Looks at the containers that someone wants to hear about now.
+fn Engine.send_stats(mut e: Engine) needs { std.sys.Host } {
+    let now = std.sys.Clock.now()
+    for n in 0..e.clients.len() {
+        if e.clients[n].fd < 0 || e.clients[n].doing != .Stats || e.clients[n].stats.next > now { continue }
+        let wanted = std.mem.take(mut e.clients[n].stats)
+        let seen = e.look_at_usage(e.clients[n].container)
+        if wanted.first {
+            e.clients[n].stats = StatsWanted { goes_on: false, next: now + STATS_BETWEEN, before: seen, first: false }
+            continue
+        }
+        seen.preread = if wanted.before.read.is_empty() { time_words(0) } else { wanted.before.read.clone() }
+        seen.precpu_stats = wanted.before.cpu_stats
+        // Someone who reads slowly gets fewer of them.
+        if e.clients[n].output.len() < FULL { http1.push_piece(mut e.clients[n].output, "${std.json.encode(seen)}\n") }
+        if !wanted.goes_on {
+            e.finish_response(n)
+            continue
+        }
+        e.clients[n].stats = StatsWanted { goes_on: true, next: now + STATS_EVERY, before: seen, first: false }
+    }
+}
+
+/// What a container uses right now. One that doesn't run uses nothing.
+priv fn Engine.look_at_usage(e: Engine, c: u64) -> Usage needs { std.sys.Fs, std.sys.Clock } {
+    let saved = e.containers[c].saved
+    let out: Usage = std.Default.default()
+    out.id = saved.id.clone()
+    out.name = "/${saved.name}"
+    out.os_type = "linux"
+    out.read = time_words(0)
+    if e.containers[c].state != .Running { return out }
+    let group = "/sys/fs/cgroup/${cgroup_of(saved.id)}"
+    out.read = time_words(std.sys.Clock.wall().ns)
+    let cpu = read_counts("$group/cpu.stat")
+    let cpus = count_cpus()
+    out.cpu_stats = CpuUsage {
+        cpu_usage: CpuTime { total_usage: count(cpu, "usage_usec") * 1000, usage_in_kernelmode: count(cpu, "system_usec") * 1000, usage_in_usermode: count(cpu, "user_usec") * 1000 }
+        // Docker adds up what each processor did and how long it did nothing. That's the time for each of them.
+        system_cpu_usage: std.sys.Clock.now() * cpus, online_cpus: cpus
+        throttling_data: Throttling { periods: count(cpu, "nr_periods"), throttled_periods: count(cpu, "nr_throttled"), throttled_time: count(cpu, "throttled_usec") * 1000 }
+    }
+    let all = memory_size()
+    out.memory_stats = MemoryUsage {
+        usage: read_count("$group/memory.current"), stats: read_counts("$group/memory.stat"), failcnt: count(read_counts("$group/memory.events"), "oom")
+        limit: std.num.min(read_count("$group/memory.max"), all)
+    }
+    out.pids_stats = PidsUsage { current: read_count("$group/pids.current"), limit: read_count("$group/pids.max") }
+    out.networks = network_usage(std.sys.Fs.read_text("/proc/${e.programs[e.containers[c].program].pid}/net/dev") ?? "")
+    out.blkio_stats = std.Default.default()
+    out.blkio_stats.io_service_bytes_recursive = disk_traffic(std.sys.Fs.read_text("$group/io.stat") ?? "")
+    out
+}
+
+/// A file with one number, or with `max`.
+priv fn read_count(path: str) -> u64 needs { std.sys.Fs } {
+    let text = (std.sys.Fs.read_text(path) ?? "0").trim()
+    if text == "max" { std.u64.MAX } else { std.num.parse_u64(text) ?? 0 }
+}
+
+/// A file with a name and a number in each line.
+priv fn read_counts(path: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new()
+    for line in (std.sys.Fs.read_text(path) ?? "").split("\n") {
+        let parts = line.split_once(" ") ?? continue
+        let _ = out.put(parts.before, std.num.parse_u64(parts.after) ?? continue)
+    }
+    out
+}
+
+priv fn count(all: Map<str, u64>, name: str) -> u64 { all.get(name) ?? 0 }
+
+fn count_cpus() -> u64 needs { std.sys.Fs } {
+    // It's a range, such as `0-17`.
+    let text = (std.sys.Fs.read_text("/sys/devices/system/cpu/online") ?? "0").trim()
+    (std.num.parse_u64(text[(text.rfind("-") ?? return 1) + 1..text.len()]) ?? 0) + 1
+}
+
+/// How much memory the VM has.
+fn memory_size() -> u64 needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/meminfo") ?? "").split("\n") {
+        if (try line.strip_prefix("MemTotal:")) is .Ok(size) { return (std.num.parse_u64(size.replace("kB", "").trim()) ?? 0) * 1024 }
+    }
+    0
+}
+
+/// Reads `/proc/PID/net/dev`: a line for each connection, with eight numbers for what came and eight for what went.
+fn network_usage(text: str) -> Map<str, NetworkUsage> {
+    let out: Map<str, NetworkUsage> = Map.new()
+    for line in text.split("\n") {
+        let parts = line.split_once(":") ?? continue
+        let name = parts.before.trim()
+        if name == "lo" { continue }
+        let n: Vec<u64> = []
+        for word in parts.after.split(" ") {
+            if !word.is_empty() { n.push(std.num.parse_u64(word) ?? 0) }
+        }
+        if n.len() < 12 { continue }
+        out.insert(name, NetworkUsage {
+            rx_bytes: n[0], rx_packets: n[1], rx_errors: n[2], rx_dropped: n[3], tx_bytes: n[8], tx_packets: n[9], tx_errors: n[10], tx_dropped: n[11]
+        })
+    }
+    out
+}
+
+/// Reads `io.stat`: a line for each disk, such as `254:0 rbytes=4096 wbytes=0 rios=1`.
+fn disk_traffic(text: str) -> Vec<DiskCount> {
+    let out: Vec<DiskCount> = []
+    for line in text.split("\n") {
+        let parts = line.split_once(" ") ?? continue
+        let disk = parts.before.split_once(":") ?? continue
+        let (major, minor) = (std.num.parse_u64(disk.before) ?? continue, std.num.parse_u64(disk.after) ?? continue)
+        for word in parts.after.split(" ") {
+            let fact = word.split_once("=") ?? continue
+            let op = match fact.before {
+                "rbytes" => "read"
+                "wbytes" => "write"
+                _ => continue
+            }
+            out.push(DiskCount { major, minor, op, value: std.num.parse_u64(fact.after) ?? 0 })
+        }
+    }
+    out
+}

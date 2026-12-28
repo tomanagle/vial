@@ -1,0 +1,429 @@
+namespace engine
+
+// How Docker talks about networks.
+
+/// The body of a request to make a network.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NetworkSetup {
+    @std.Json(default: true)
+    name: str
+    @std.Json(default: true)
+    driver: str
+    @std.Json(default: true)
+    scope: str
+    @std.Json(default: true)
+    internal: bool
+    @std.Json(default: true)
+    attachable: bool
+    @std.Json(default: true)
+    ingress: bool
+    @std.Json(default: true)
+    config_only: bool
+    @std.Json(rename: "EnableIPv4")
+    ipv4: Option<bool>
+    @std.Json(rename: "EnableIPv6", default: true)
+    ipv6: bool
+    @std.Json(rename: "IPAM", default: true)
+    ipam: AddressSetup
+    @std.Json(default: true)
+    options: Map<str, str>
+    @std.Json(default: true)
+    labels: Map<str, str>
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct AddressSetup {
+    @std.Json(default: true)
+    driver: str
+    @std.Json(default: true)
+    config: Vec<AddressRange>
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct AddressRange {
+    @std.Json(default: true, omit_empty: true)
+    subnet: str
+    @std.Json(rename: "IPRange", default: true, omit_empty: true)
+    ip_range: str
+    @std.Json(default: true, omit_empty: true)
+    gateway: str
+    @std.Json(default: true, omit_empty: true)
+    auxiliary_addresses: Map<str, str>
+}
+
+/// The options that nobody should think are in effect.
+fn NetworkSetup.unsupported(n: NetworkSetup) -> Option<str> {
+    if n.ipv6 || !(n.ipv4 ?? true) { return .Some("IPv6 networks (--ipv6)") }
+    if n.scope == "swarm" || n.ingress { return .Some("networks for swarms") }
+    if n.config_only { return .Some("networks that are only a config (--config-only)") }
+    if !(n.ipam.driver is "" | "default") { return .Some("the address driver ${n.ipam.driver} (--ipam-driver)") }
+    if n.ipam.config.len() > 1 { return .Some("networks with several subnets") }
+    for c in n.ipam.config {
+        if c.subnet.contains(":") { return .Some("IPv6 networks") }
+    }
+    if (n.options.get("com.docker.network.bridge.enable_icc") ?? "true") == "false" { return .Some("networks that keep their containers apart (enable_icc)") }
+    if (n.options.get("com.docker.network.bridge.gateway_mode_ipv4") ?? "nat") != "nat" { return .Some("other gateway modes than nat") }
+    .None
+}
+
+/// A container's place on a network. Clients send the first half, and get all of it back.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct EndpointSettings {
+    @std.Json(rename: "IPAMConfig", default: true)
+    ipam_config: WantedAddress
+    @std.Json(default: true)
+    links: Vec<str>
+    @std.Json(default: true)
+    aliases: Vec<str>
+    @std.Json(default: true)
+    mac_address: str
+    @std.Json(default: true)
+    driver_opts: Map<str, str>
+    @std.Json(default: true)
+    gw_priority: i64
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct WantedAddress {
+    @std.Json(rename: "IPv4Address", default: true, omit_empty: true)
+    ipv4_address: str
+    @std.Json(rename: "IPv6Address", default: true, omit_empty: true)
+    ipv6_address: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct EndpointFacts {
+    @std.Json(rename: "IPAMConfig")
+    ipam_config: Option<WantedAddress>
+    links: Option<Vec<str>>
+    aliases: Option<Vec<str>>
+    driver_opts: Option<Map<str, str>>
+    gw_priority: i64
+    @std.Json(rename: "NetworkID")
+    network_id: str
+    @std.Json(rename: "EndpointID")
+    endpoint_id: str
+    gateway: str
+    @std.Json(rename: "IPAddress")
+    ip_address: str
+    mac_address: str
+    @std.Json(rename: "IPPrefixLen")
+    prefix: u8
+    @std.Json(rename: "IPv6Gateway")
+    ipv6_gateway: str
+    @std.Json(rename: "GlobalIPv6Address")
+    ipv6_address: str
+    @std.Json(rename: "GlobalIPv6PrefixLen")
+    ipv6_prefix: u8
+    @std.Json(rename: "DNSNames")
+    dns_names: Option<Vec<str>>
+}
+
+/// What `docker inspect` says about a container's networks.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NetworkSettings {
+    @std.Json(rename: "SandboxID")
+    sandbox_id: str
+    sandbox_key: str
+    ports: Map<str, Option<Vec<Binding>>>
+    networks: Map<str, EndpointFacts>
+}
+
+/// Where on the Mac a port is.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Binding {
+    @std.Json(default: true)
+    host_ip: str
+    @std.Json(default: true)
+    host_port: str
+}
+
+/// A port in a line of `docker ps`.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct PortLine {
+    @std.Json(rename: "IP", omit_empty: true)
+    address: str
+    private_port: u16
+    @std.Json(omit_empty: true)
+    public_port: Option<u16>
+    @std.Json(rename: "Type")
+    kind: str
+}
+
+fn some_if<T>(there: bool, move value: T) -> Option<T> { if there { .Some(value) } else { .None } }
+
+fn Engine.endpoint_facts(e: Engine, c: Container, p: Endpoint) -> EndpointFacts {
+    let n = e.networks[e.network_of(p)]
+    let has_address = p.is_live() && p.ip != 0
+    let named = !is_predefined(p.network) && !p.network_id.is_empty()
+    EndpointFacts {
+        ipam_config: some_if(!p.wanted_ip.is_empty(), WantedAddress { ipv4_address: p.wanted_ip.clone(), ipv6_address: "" }), links: some_if(named && !p.links.is_empty(), p.links.clone())
+        aliases: some_if(!p.aliases.is_empty(), p.aliases.clone()), driver_opts: some_if(!p.options.is_empty(), p.options.clone()), gw_priority: p.priority
+        network_id: p.network_id.clone(), endpoint_id: p.id.clone(), gateway: if has_address && !n.saved.internal { linux.show_ip(n.gateway) } else { "" }
+        ip_address: if has_address { linux.show_ip(p.ip) } else { "" }
+        mac_address: if has_address { show_hardware(p.hardware()) } else { p.wanted_hardware.clone() }, prefix: if has_address { n.block.bits } else { 0 }
+        ipv6_gateway: "", ipv6_address: "", ipv6_prefix: 0, dns_names: some_if(named, c.names_on(p))
+    }
+}
+
+fn Engine.networks_of(e: Engine, c: Container) -> Map<str, EndpointFacts> {
+    let out: Map<str, EndpointFacts> = Map.new()
+    for p in c.saved.endpoints { out.insert(p.network.clone(), e.endpoint_facts(c, p)) }
+    out
+}
+
+fn Engine.network_settings(e: Engine, n: u64) -> NetworkSettings {
+    let c = e.containers[n]
+    let live = c.state == .Running
+    let ports: Map<str, Option<Vec<Binding>>> = Map.new()
+    if live {
+        for name in c.exposed() {
+            let bindings: Vec<Binding> = []
+            for p in c.ports {
+                if "${p.inside}/${p.kind}" == name { bindings.push(Binding { host_ip: p.address.clone(), host_port: "${p.port}" }) }
+            }
+            ports.insert(name.clone(), some_if(!bindings.is_empty(), bindings))
+        }
+    }
+    NetworkSettings {
+        sandbox_id: if live { c.saved.id.clone() } else { "" }, sandbox_key: if live { "/proc/${e.programs[c.program].pid}/ns/net" } else { "" }
+        ports, networks: e.networks_of(c)
+    }
+}
+
+/// The ports that a container's program listens on, as far as anyone said, the lowest first.
+priv fn Container.exposed(c: Container) -> Vec<str> {
+    let order: Vec<(u16, str)> = []
+    let names = c.saved.setup.exposed_ports.keys()
+    for name in c.terms.port_bindings.keys() { names.push(name.clone()) }
+    for name in names {
+        let (port, kind) = read_port(name) ?? continue
+        let known = false
+        for (p, k) in order { known = known || p == port && k == kind }
+        if !known { order.push((port, kind)) }
+    }
+    std.slice.sort(mut order)
+    let out: Vec<str> = []
+    for (port, kind) in order { out.push("$port/$kind") }
+    out
+}
+
+fn Container.port_lines(c: Container) -> Vec<PortLine> {
+    let out: Vec<PortLine> = []
+    if c.state != .Running { return out }
+    for name in c.exposed() {
+        let (port, kind) = read_port(name) ?? continue
+        let published = false
+        for p in c.ports {
+            if p.inside != port || p.kind != kind { continue }
+            published = true
+            out.push(PortLine { address: p.address.clone(), private_port: port, public_port: .Some(p.port), kind: kind.clone() })
+        }
+        if !published { out.push(PortLine { address: "", private_port: port, public_port: .None, kind }) }
+    }
+    out
+}
+
+/// What `docker network inspect` shows.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NetworkFacts {
+    name: str
+    id: str
+    created: str
+    scope: str
+    driver: str
+    @std.Json(rename: "EnableIPv4")
+    ipv4: bool
+    @std.Json(rename: "EnableIPv6")
+    ipv6: bool
+    @std.Json(rename: "IPAM")
+    ipam: AddressFacts
+    internal: bool
+    attachable: bool
+    ingress: bool
+    config_from: ConfigSource
+    config_only: bool
+    options: Map<str, str>
+    labels: Map<str, str>
+    /// Lists leave these two out.
+    @std.Json(omit_empty: true)
+    containers: Option<Map<str, MemberFacts>>
+    @std.Json(omit_empty: true)
+    status: Option<NetworkStatus>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct AddressFacts { driver: str, options: Option<Map<str, str>>, config: Option<Vec<AddressRange>> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ConfigSource { network: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct MemberFacts {
+    name: str
+    @std.Json(rename: "EndpointID")
+    endpoint_id: str
+    mac_address: str
+    @std.Json(rename: "IPv4Address")
+    ipv4_address: str
+    @std.Json(rename: "IPv6Address")
+    ipv6_address: str
+}
+
+@derive(std.Json)
+struct NetworkStatus {
+    @std.Json(rename: "IPAM")
+    ipam: SubnetStatus
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct SubnetStatus { subnets: Map<str, SubnetUse> }
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "PascalCase")
+struct SubnetUse {
+    @std.Json(rename: "IPsInUse")
+    used: u64
+    @std.Json(rename: "DynamicIPsAvailable")
+    free: u64
+}
+
+fn Engine.network_facts(e: Engine, n: u64, in_full: bool) -> NetworkFacts {
+    let network = e.networks[n]
+    let s = network.saved
+    let has_addresses = s.driver == "bridge"
+    let range = AddressRange { subnet: s.subnet.clone(), ip_range: s.range.clone(), gateway: s.gateway.clone(), auxiliary_addresses: s.reserved.clone() }
+    let members: Map<str, MemberFacts> = Map.new()
+    for (c, i) in e.members_of(n) {
+        if !e.containers[c].saved.is_docker() { continue }
+        let p = e.containers[c].saved.endpoints[i]
+        members.insert(e.containers[c].saved.id.clone(), MemberFacts {
+            name: e.containers[c].saved.name.clone(), endpoint_id: p.id.clone(), mac_address: if has_addresses { show_hardware(p.hardware()) } else { "" }
+            ipv4_address: if has_addresses { "${linux.show_ip(p.ip)}/${network.block.bits}" } else { "" }, ipv6_address: ""
+        })
+    }
+    let subnets: Map<str, SubnetUse> = Map.new()
+    if has_addresses {
+        // The network's own address, the gateway, and the one for everyone are taken from the start.
+        let used = members.len() + s.reserved.len() + 3
+        let all = (network.block.last() - network.block.start).to_u64() + 1
+        subnets.insert(s.subnet.clone(), SubnetUse { used, free: if all > used { all - used } else { 0 } })
+    }
+    NetworkFacts {
+        name: s.name.clone(), id: s.id.clone(), created: time_words(s.created), scope: "local", driver: s.driver.clone(), ipv4: true, ipv6: false
+        ipam: AddressFacts { driver: "default", options: some_if(has_addresses && s.name != DEFAULT, Map.new()), config: some_if(has_addresses, [range]) }
+        internal: s.internal, attachable: s.attachable, ingress: false, config_from: ConfigSource { network: "" }, config_only: false, options: s.options.clone(), labels: s.labels.clone()
+        containers: some_if(in_full, members), status: some_if(in_full, NetworkStatus { ipam: SubnetStatus { subnets } })
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NetworkMade { id: str, warning: str }
+
+/// The body of a request to connect a container to a network, or to take it off.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Connecting {
+    @std.Json(default: true)
+    container: str
+    @std.Json(default: true)
+    endpoint_config: EndpointSettings
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct NetworksRemoved { networks_deleted: Option<Vec<str>> }
+
+fn Engine.answer_about_networks(mut e: Engine, n: u64, r: http1.Request, t: http1.Target, path: Vec<str>, body: std.bytes.Bytes)
+    needs { std.sys.Host, linux.Sys }
+    fails { Problem }
+{
+    let first = path.get(0) ?? ""
+    let then = path.get(1) ?? ""
+    match "${r.method} ${path.len()}" {
+        "GET 0" => {
+            let filters = read_filters(t.value("filters"))?
+            let out: Vec<NetworkFacts> = []
+            for i in 0..e.networks.len() {
+                if !e.networks[i].gone && e.fits_network(i, filters)? { out.push(e.network_facts(i, false)) }
+            }
+            e.respond(n, 200, std.json.encode(out))
+        }
+        "GET 1" => {
+            let i = e.find_network(first)?
+            e.respond(n, 200, std.json.encode(e.network_facts(i, true)))
+        }
+        "DELETE 1" => {
+            e.remove_network(e.find_network(first)?)?
+            e.respond(n, 204, "")
+        }
+        "POST 1" if first == "create" => {
+            let i = e.create_network(body.view_of())?
+            let s = e.networks[i].saved.clone()
+            e.event("network", "create", s.id, [("name", s.name), ("type", "bridge")])
+            e.respond(n, 201, std.json.encode(NetworkMade { id: e.networks[i].saved.id.clone(), warning: "" }))
+        }
+        "POST 1" if first == "prune" => {
+            let filters = read_filters(t.value("filters"))?
+            for (name, _) in filters {
+                if name != "label" && name != "label!" && name != "until" { fail problem(400, "invalid filter '$name'") }
+            }
+            let removed: Vec<str> = []
+            for i in 0..e.networks.len() {
+                if e.networks[i].gone || is_predefined(e.networks[i].saved.name) || !e.members_of(i).is_empty() || !e.fits_network(i, filters)? { continue }
+                removed.push(e.networks[i].saved.name.clone())
+                e.remove_network(i)?
+            }
+            e.event("network", "prune", "", [("reclaimed", "0")])
+            e.respond(n, 200, std.json.encode(NetworksRemoved { networks_deleted: some_if(!removed.is_empty(), removed) }))
+        }
+        "POST 2" if then == "connect" || then == "disconnect" => {
+            let wish = oci.read_json<Connecting>(body.view_of()) ?? fail problem(400, "invalid network config")
+            let i = e.find_network(first)?
+            let c = e.find_container(wish.container)?
+            if then == "connect" { e.connect_container(i, c, wish.endpoint_config)? } else { e.disconnect_container(i, c)? }
+            e.respond(n, 200, "")
+        }
+        _ => fail unknown(r.method, t)
+    }
+}
+
+/// One value of each filter has to fit, except that all labels do.
+priv fn Engine.fits_network(e: Engine, n: u64, filters: Vec<(str, Vec<str>)>) -> bool needs { std.sys.Clock } fails { Problem } {
+    let s = e.networks[n].saved
+    for (name, values) in filters {
+        let fits = values.is_empty()
+        for v in values {
+            fits = match name {
+                "id" => s.id.starts_with(v)
+                "name" => fits_name(s.name, v)
+                "driver" => s.driver == v
+                "scope" => v == "local"
+                "type" => (v == "builtin") == is_predefined(s.name)
+                "dangling" => (v is "true" | "1") == (!is_predefined(s.name) && e.members_of(n).is_empty())
+                "label" => has_label(s.labels, v)
+                "label!" => !has_label(s.labels, v)
+                "until" => s.created <= (read_age(v) ?? fail problem(400, "invalid value for \"until\": $v"))
+                _ => fail problem(400, "invalid filter '$name'")
+            }
+            if fits != (name == "label" || name == "label!") { break }
+        }
+        if !fits { return false }
+    }
+    true
+}

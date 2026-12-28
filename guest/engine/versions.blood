@@ -1,0 +1,139 @@
+namespace engine
+
+// An image can be for several kinds of computer. We only keep the versions of it that someone wanted, and
+// use the one that runs best here unless told otherwise.
+
+/// What an image is made of for one kind of computer.
+@derive(std.Json)
+struct Version {
+    platform: oci.Platform
+    manifest: str
+    config: str
+    /// The checksums of the unpacked layers. The bottom one comes first.
+    layers: Vec<str>
+    /// Bytes to download, and bytes in files after that.
+    download: u64
+    unpacked: u64
+}
+
+/// The version that we'd run.
+fn Image.first(i: Image) -> Version {
+    Version { platform: i.platform.clone(), manifest: i.manifest.clone(), config: i.config.clone(), layers: i.layers.clone(), download: i.download, unpacked: i.unpacked }
+}
+
+/// All that we have, the best one first.
+fn Image.versions(i: Image) -> Vec<Version> {
+    let out = [i.first()]
+    for v in i.more { out.push(v.clone()) }
+    out
+}
+
+/// The image with only this version of it.
+fn Image.only(i: Image, v: Version) -> Image {
+    Image {
+        platform: v.platform.clone(), manifest: v.manifest.clone(), config: v.config.clone(), layers: v.layers.clone(), download: v.download, unpacked: v.unpacked, more: [], ..i.clone()
+    }
+}
+
+/// Gives an image these versions, of which there has to be one.
+fn Image.set_versions(mut i: Image, versions: Vec<Version>) {
+    let best: u64 = 0
+    for n in 1..versions.len() {
+        if versions[n].platform.rank() < versions[best].platform.rank() { best = n }
+    }
+    let new = i.only(versions[best])
+    for n in 0..versions.len() {
+        if n != best { new.more.push(versions[n].clone()) }
+    }
+    i = new
+}
+
+/// Adds versions of the same image. Returns whether we lacked one of them.
+fn Image.add_versions(mut i: Image, versions: Vec<Version>) -> bool {
+    let all = i.versions()
+    let before = all.len()
+    for v in versions {
+        let known = false
+        for had in all { known = known || had.manifest == v.manifest }
+        if !known { all.push(v.clone()) }
+    }
+    i.set_versions(all)
+    all.len() > before
+}
+
+/// The image with only the versions that someone wants, or with all.
+fn Image.narrow(i: Image, wanted: Vec<oci.Platform>) -> Image fails { Problem } {
+    let out = i.clone()
+    if wanted.is_empty() { return out }
+    let kept: Vec<Version> = []
+    for p in wanted { kept.push(i.versions()[i.find(p)?].clone()) }
+    out.set_versions(kept)
+    out
+}
+
+/// The version for a kind of computer, by its place in `versions`.
+fn Image.find(i: Image, wanted: oci.Platform) -> u64 fails { Problem } {
+    let there: Vec<oci.Platform> = []
+    for v in i.versions() { there.push(v.platform.clone()) }
+    wanted.choose(there) ?? {
+        let name = if i.names.is_empty() { i.id.clone() } else { short_name(i.names[0]) }
+        fail problem(404, "image with reference $name was found but does not provide the specified platform (${wanted.show()})")
+    }
+}
+
+/// The image with only the version that someone wants, or that we'd run if they don't say.
+fn Image.choose(i: Image, wanted: Option<oci.Platform>) -> Image fails { Problem } {
+    match wanted {
+        .Some(p) => i.only(i.versions()[i.find(p)?])
+        .None => i.only(i.first())
+    }
+}
+
+/// All layers of all versions, each once.
+fn Image.all_layers(i: Image) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in i.versions() {
+        for l in v.layers { if !out.contains(l) { out.push(l.clone()) } }
+    }
+    out
+}
+
+/// Bytes to download for all versions, and bytes in files after that.
+fn Image.sizes(i: Image) -> (u64, u64) {
+    let (download, unpacked) = (i.download, i.unpacked)
+    for v in i.more {
+        download += v.download
+        unpacked += v.unpacked
+    }
+    (download, unpacked)
+}
+
+/// Reads the platform that a request is about. Some requests have it as JSON.
+fn read_platform(text: str) -> Option<oci.Platform> fails { Problem } {
+    if text.is_empty() { return .None }
+    if text.starts_with("{") {
+        let p = oci.read_json<oci.Platform>(std.bytes.of_str(text).view_of()) ?? fail problem(400, "failed to parse platform: invalid JSON")
+        if p.os.is_empty() || p.architecture.is_empty() { fail problem(400, "both OS and Architecture must be provided") }
+        return .Some(p.plain())
+    }
+    match (try oci.Platform.parse(text)) {
+        .Ok(p) => .Some(p.clone())
+        .Err(e) => fail problem(400, e.why)
+    }
+}
+
+fn read_platforms(texts: Vec<str>) -> Vec<oci.Platform> fails { Problem } {
+    let out: Vec<oci.Platform> = []
+    for text in texts { if read_platform(text)? is .Some(p) { out.push(p.clone()) } }
+    out
+}
+
+fn platform_of(config: oci.ImageConfig) -> oci.Platform { oci.Platform { architecture: config.architecture.clone(), os: config.os.clone(), variant: config.variant.clone() } }
+
+/// What to say when a container has an image for another kind of computer, and nobody asked for that.
+fn Engine.image_warning(e: Engine, c: u64) -> str {
+    let i = e.find_image(e.containers[c].saved.image) ?? return ""
+    let image = e.images[i]
+    if oci.Platform.ours().takes(image.platform) { return "" }
+    "The requested image's platform (${image.platform.show()}) does not match the detected host platform (${oci.Platform.ours().show()}) and no specific platform was requested"
+}

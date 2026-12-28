@@ -1,0 +1,287 @@
+namespace engine
+
+// `docker load` takes images out of an archive, from us or from any Docker of the last ten years. Layers
+// are unpacked while the archive arrives, before we know which image they belong to, because that's often
+// at its end.
+
+/// What a `load` process has to do.
+@derive(std.Json)
+struct LoadJob {
+    /// How long the request's body is. `.None` when it comes in pieces.
+    size: Option<u64>
+    quiet: bool
+    /// Which versions of the images someone wants, or none for all.
+    platforms: Vec<oci.Platform>
+}
+
+priv struct Loader {
+    out: Outgoing
+    quiet: bool
+    platforms: Vec<oci.Platform>
+    /// What was in the archive, by its path.
+    found: Map<str, Piece>
+    /// Paths that are only other names, and what they lead to.
+    links: Vec<(str, str)>
+    /// The file that's arriving, how big it is, and how much of it is here.
+    path: str
+    size: u64
+    done: u64
+    /// When the client last heard about it.
+    shown: u64
+    kind: FileKind
+    start: std.bytes.Bytes
+    /// The layer that it is, if it's one.
+    layer: Vec<Arrival>
+    index: std.bytes.Bytes
+    list: std.bytes.Bytes
+    images: Vec<Image>
+}
+
+/// What a file in the archive turned out to be.
+@derive(Copy, Eq)
+priv enum FileKind { Unsure, Document, Layer, Nothing }
+
+/// The checksum of a file, and of what was in it if that's a layer.
+priv struct Piece { digest: str, diff_id: str }
+
+/// Loads what the client sends. Whatever goes wrong, the status says it went well, since Docker's does.
+fn load_images() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let (job, raw) = read_errand<LoadJob>()?
+    let l = Loader {
+        out: start_lines()?, quiet: job.quiet, platforms: job.platforms.clone(), found: Map.new(), links: [], path: "", size: 0, done: 0, shown: 0, kind: .Nothing
+        start: std.bytes.Bytes.new(), layer: [], index: std.bytes.Bytes.new(), list: std.bytes.Bytes.new(), images: []
+    }
+    let input = Unwrapped.new(Incoming.new(job.size, raw))
+    let got = try l.load(mut input)
+    if std.sys.Fs.exists(new_layer()) ?? false { discard(new_layer()) }
+    if got is .Err(p) {
+        if p.status == CUT { fail p }
+        input.input.skip()?
+        l.out.say(failure_line(p.why))?
+    }
+    l.out.end() ?? fail problem(CUT, "")
+}
+
+/// Where a layer goes while it arrives.
+fn new_layer() -> str needs { linux.Sys } { "$LAYERS/new-${linux.Sys.getpid()}" }
+
+priv fn Loader.load(mut l: Loader, mut input: Unwrapped) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let tar = oci.Layer.new()
+    while input.next()? {
+        let chunk = input.bytes()
+        let at: u64 = 0
+        loop {
+            let step = try tar.next(chunk, mut at)
+            match move step {
+                .Err(e) => fail problem(500, "could not read the archive: ${e.why}")
+                .Ok(.More) => break
+                .Ok(.Entry { entry }) => l.begin(entry)
+                .Ok(.Data { from, to }) => l.take(chunk[from..to])?
+                .Ok(.EntryEnd) => l.end_file()?
+            }
+        }
+    }
+    if !tar.may_end() { fail problem(500, "unexpected EOF") }
+    for (path, target) in l.links {
+        if l.found.lookup(target) is .Some(p) {
+            let piece = p.clone()
+            let _ = l.found.put(path.clone(), piece)
+        }
+    }
+    if !l.index.is_empty() { l.read_index()? } else if !l.list.is_empty() { l.read_list()? } else { fail problem(500, "unrecognized image format") }
+
+    // Later, nothing would notice that a layer is only half there.
+    let disk = linux.open(DATA, linux.O_DIRECTORY) ?? fail problem(500, "could not open $DATA")
+    linux.Sys.sync_disk(disk) ?? fail problem(500, DISK_FAILED)
+    for i in l.images {
+        ask_engine("/vial/image/load", std.json.encode(i.narrow(l.platforms)?))?
+        let text = if i.names.is_empty() { "Loaded image ID: ${i.id}\n" } else { "Loaded image: ${short_name(i.names[0])}\n" }
+        l.out.say("{\"stream\":${std.json.encode(text)}}")?
+    }
+}
+
+priv fn Loader.begin(mut l: Loader, e: oci.Entry) needs { linux.Sys, std.sys.Fs } {
+    l.kind = .Nothing
+    let clean = clean_path(e.path.view_of()) ?? return
+    let path = clean.into_str_lossy()
+    if e.kind is .Link | .HardLink {
+        let from = if e.kind is .Link { "${path[0..path.rfind("/") ?? 0]}/" } else { "" }
+        let target = std.bytes.of_str(from)
+        target.push_bytes(e.link.view_of())
+        l.links.push((path, (clean_path(target.view_of()) ?? return).into_str_lossy()))
+        return
+    }
+    if e.kind != .File { return }
+    l.path = path.clone()
+    l.size = e.size
+    l.done = 0
+    l.start.clear()
+    if (try path.strip_prefix(PARTS)) is .Ok(hex) && oci.is_digest("sha256:$hex") {
+        let diff_id = diff_id_of("sha256:$hex")
+        if is_whole(diff_id) {
+            // We have it, so there's no need to look at this one.
+            let _ = l.found.put(l.path.clone(), Piece { digest: "sha256:$hex", diff_id })
+            return
+        }
+    }
+    l.kind = .Unsure
+}
+
+priv fn Loader.take(mut l: Loader, bytes: [u8]) needs { linux.Sys, std.sys.Clock } fails { Problem } {
+    l.done += bytes.len
+    match l.kind {
+        .Nothing => {}
+        .Unsure => {
+            l.start.push_bytes(bytes)
+            if l.start.len() >= oci.TAR_BLOCK { l.decide()? }
+        }
+        .Document => {
+            if l.start.len() + bytes.len > DOCUMENT_MAX { fail problem(500, "${l.path} in the archive is too long") }
+            l.start.push_bytes(bytes)
+        }
+        .Layer => {
+            l.layer[0].take(bytes)?
+            l.show_progress()?
+        }
+    }
+}
+
+/// Finds out from its start what a file is.
+priv fn Loader.decide(mut l: Loader) needs { linux.Sys } fails { Problem } {
+    let start = l.start.view_of()
+    if is_archive(start) {
+        l.kind = .Layer
+        l.layer = [Arrival.new(new_layer())?]
+        l.layer[0].take(start)?
+        l.start.clear()
+        return
+    }
+    // Everything else that belongs to an image is JSON.
+    l.kind = if start.len > 0 && (start[0] == '{' || start[0] == '[') { .Document } else { .Nothing }
+}
+
+/// Whether an archive starts like this, packed or not. An empty one is only zeros.
+fn is_archive(start: [u8]) -> bool {
+    let is_packed = std.bytes.starts_with(start, b"\x1f\x8b") || std.bytes.starts_with(start, b"\x28\xb5\x2f\xfd")
+    // These we can't unpack, and `Opener` says so.
+    if is_packed || std.bytes.starts_with(start, b"\xfd7zXZ") || std.bytes.starts_with(start, b"BZh91AY") { return true }
+    if start.len < oci.TAR_BLOCK { return false }
+    if oci.is_header(start) { return true }
+    for b in start[0..oci.TAR_BLOCK] { if b != 0 { return false } }
+    true
+}
+
+priv fn Loader.end_file(mut l: Loader) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    if l.kind is .Unsure { l.decide()? }
+    let kind = l.kind
+    l.kind = .Nothing
+    match kind {
+        .Layer => {
+            let done = l.layer[0].finish()?
+            let whole = l.layer[0].tar.may_end()
+            l.layer = []
+            if !whole { fail problem(500, "unexpected EOF in ${l.path}") }
+            done.keep()?
+            if std.sys.Fs.exists(new_layer()) ?? false { discard(new_layer()) }
+            let _ = l.found.put(l.path.clone(), Piece { digest: done.digest.clone(), diff_id: done.diff_id.clone() })
+        }
+        .Document => {
+            let text = std.mem.take(mut l.start)
+            if l.path == INDEX_FILE {
+                l.index = text
+            } else if l.path == LIST_FILE {
+                l.list = text
+            } else if !(l.path is "oci-layout" | "repositories") {
+                let digest = oci.digest_of(text.view_of())
+                save_document(digest, text)?
+                let _ = l.found.put(l.path.clone(), Piece { digest, diff_id: "" })
+            }
+        }
+        .Unsure | .Nothing => {}
+    }
+}
+
+priv fn Loader.show_progress(mut l: Loader) needs { linux.Sys, std.sys.Clock } fails { Problem } {
+    if l.quiet { return }
+    let now = std.sys.Clock.now()
+    if l.done < l.size && now - l.shown < SHOW_EVERY { return }
+    l.shown = now
+    // Older archives have a folder for each layer.
+    let name = l.path.strip_prefix(PARTS) ?? l.path.clone()
+    l.out.say("{\"status\":\"Loading layer\",\"progressDetail\":{\"current\":${l.done},\"total\":${l.size}},\"id\":${std.json.encode(name[0..std.num.min(12u64, std.text.find_byte_from(name, 0) { c => c == '/' || c >= 128 } ?? name.len())])}}")?
+}
+
+/// Reads the list that all kinds of tools make.
+priv fn Loader.read_index(mut l: Loader) needs { linux.Sys, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let index = oci.read_json<oci.Index>(l.index.view_of()) ?? fail problem(500, "$INDEX_FILE in the archive isn't valid")
+    for d in index.manifests {
+        if !oci.is_digest(d.digest) { fail problem(500, "$INDEX_FILE in the archive isn't valid") }
+        let image = compose_image(d.digest)?
+        // Its config says what's in the layers, and so do the layers.
+        for v in image.versions() {
+            let parts = oci.read_json<oci.Manifest>((read_document(v.manifest) ?? fail problem(500, "a part of the image is missing")).view_of()) ?? fail problem(500, "the image's manifest isn't valid")
+            let same = parts.layers.len() == v.layers.len()
+            for n in 0..parts.layers.len() { same = same && diff_id_of(parts.layers[n].digest) == v.layers[n] }
+            if !same { fail problem(500, "the image's config and manifest disagree") }
+        }
+        l.keep(image, d.annotations.get(FULL_NAME) ?? d.annotations.get(REF_NAME) ?? "")
+    }
+}
+
+/// Reads the list that only Docker makes.
+priv fn Loader.read_list(mut l: Loader) needs { linux.Sys, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let list = oci.read_json<Vec<ListedImage>>(l.list.view_of()) ?? fail problem(500, "$LIST_FILE in the archive isn't valid")
+    for listed in list {
+        let config = l.piece(listed.config) ?? fail problem(500, "image config \"${listed.config}\" not found")
+        let described = oci.read_json<oci.ImageConfig>((read_document(config.digest) ?? std.bytes.Bytes.new()).view_of()) ?? fail problem(500, "the image's config isn't valid")
+        let layers: Vec<str> = []
+        for path in listed.layers { layers.push((l.piece(path) ?? fail problem(500, "layer \"$path\" not found")).diff_id.clone()) }
+        if layers != described.rootfs.diff_ids { fail problem(500, "the image's config and layers disagree") }
+        let manifest = std.bytes.Bytes.new()
+        manifest.push_str(plain_manifest(config.digest, layers) ?? fail problem(500, "a part of the image is missing"))
+        let id = oci.digest_of(manifest.view_of())
+        save_document(id, manifest)?
+        let image = compose_image(id)?
+        let names = listed.repo_tags ?? []
+        if names.is_empty() { l.keep(image, "") }
+        for name in names { l.keep(image, name) }
+    }
+}
+
+priv fn Loader.piece(l: Loader, path: str) -> Option<Piece> {
+    let clean = (clean_path(path) ?? return .None).into_str_lossy()
+    match l.found.lookup(clean) {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+}
+
+/// Remembers an image for the end. Without a name that makes sense, it has none.
+priv fn Loader.keep(mut l: Loader, image: Image, name: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let new = same_image(image) ?? image.clone()
+    new.names = []
+    if (try oci.Reference.parse(name)) is .Ok(r) && r.digest.is_empty() { new.names.push(r.full()) }
+    l.images.push(new)
+}
+
+/// The image of ours with the same contents. An archive without compression can't tell what an image was
+/// called where it's from, so ours is the better one.
+priv fn same_image(i: Image) -> Option<Image> needs { std.sys.Fs, std.sys.Stdio } {
+    let versions = i.versions()
+    for v in versions { if oci.digest_of(plain_manifest(v.config, v.layers) ?? return .None) != v.manifest { return .None } }
+    for ours in saved_images() {
+        if ours.has_all(versions) { return .Some(ours.clone()) }
+    }
+    .None
+}
+
+/// Whether there are versions with the same contents.
+priv fn Image.has_all(i: Image, versions: Vec<Version>) -> bool {
+    let there = i.versions()
+    for v in versions {
+        let any = false
+        for t in there { any = any || t.config == v.config && t.layers == v.layers }
+        if !any { return false }
+    }
+    true
+}

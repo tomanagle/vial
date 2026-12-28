@@ -1,0 +1,520 @@
+namespace engine
+
+// BuildKit builds images in a container of its own. It hands them to registries, and gets the ones it
+// builds on from there. So we have one for it, which only it can reach, and which keeps what it gets as
+// images of ours. Layers get unpacked while they arrive, and are put together again while they leave.
+
+/// What a `depot` process has to do.
+@derive(std.Json)
+struct DepotJob {
+    /// Part of what BuildKit calls our images.
+    secret: str
+    /// BuildKit's process. The builds themselves are in its network too, and mustn't get at the images.
+    builder: i32
+}
+
+const DEPOT_PORT: u16 = 41
+/// What BuildKit calls us. It uses plain HTTP for this address.
+const DEPOT_HOST: str = "127.0.0.1:41"
+/// Answers BuildKit until it ends. `serve` has opened the socket. Every connection gets a process of
+/// its own.
+fn depot() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let job = read_job<DepotJob>()?
+    linux.end_with_parent() ?? fail problem(500, "could not get ready")
+    // Linux forgets about our children as soon as they end.
+    let ignore: u64 = 1
+    let _ = linux.Sys.signal(linux.SIGCHLD, ignore)
+    while true {
+        let fd = linux.accept_one(LENT) ?? fail problem(500, "could not wait for the builder")
+        let pid = linux.Sys.fork() ?? 0
+        if pid == 0 {
+            let _ = linux.Sys.close(LENT)
+            if !is_from(fd, job.builder) { linux.Sys.exit(1) }
+            let c = Caller { fd, held: std.bytes.Bytes.new(), secret: job.secret.clone(), folder: "$LAYERS/new-${linux.Sys.getpid()}" }
+            while c.serve_next() {}
+            linux.Sys.exit(0)
+        }
+        let _ = linux.Sys.close(fd)
+    }
+}
+
+/// Whether the other end of a connection belongs to a process.
+priv fn is_from(fd: i32, pid: i32) -> bool needs { linux.Sys, std.sys.Fs } {
+    let (ours, theirs) = linux.ends_of(fd) ?? return false
+    let ends = " ${name_in_table(theirs)} ${name_in_table(ours)} "
+    for line in (std.sys.Fs.read_text("/proc/$pid/net/tcp") ?? "").split("\n") {
+        if !line.contains(ends) { continue }
+        let socket = "socket:[${std.text.split_whitespace(line).get(9) ?? return false}]"
+        for f in std.sys.Fs.list("/proc/$pid/fd") ?? return false {
+            if (try linux.read_link(linux.HERE, "/proc/$pid/fd/${f.name}")) is .Ok(to) && to == socket { return true }
+        }
+    }
+    false
+}
+
+/// What Linux calls an address in its table of connections.
+fn name_in_table(p: linux.Place) -> str {
+    let out = std.text.Builder.new()
+    out.push_hex(std.u32.swap_bytes(p.ip).to_u64(), 8, .Upper)
+    out.push_str(":")
+    out.push_hex(p.port.to_u64(), 4, .Upper)
+    out.finish()
+}
+
+/// A connection from BuildKit.
+priv struct Caller {
+    fd: i32
+    /// What arrived and hasn't been used.
+    held: std.bytes.Bytes
+    secret: str
+    /// Where a layer goes while it arrives.
+    folder: str
+}
+
+/// Answers a request. Returns false when the connection is over.
+priv fn Caller.serve_next(mut c: Caller) -> bool needs { linux.Sys, std.sys.Host } {
+    loop {
+        if http1.head_size(c.held.view_of()) is .Some(size) {
+            let r = http1.Request.parse(c.held.view_range(0, size)) ?? return false
+            c.held.consume(size)
+            let body = r.body() ?? return false
+            let got = try c.answer(r, mut body)
+            if got is .Err(p) {
+                if p.status == CUT { return false }
+                // It often asks for something just to find out whether we have it.
+                if p.status >= 500 { std.sys.Stdio.eprintln("engine: the builder's request for ${r.method} ${r.target} failed: ${p.why}") }
+                c.refuse(r, p) ?? return false
+            }
+            // Whatever is left of the body would look like the next request.
+            return body.is_done()
+        }
+        if c.held.len() > http1.HEAD_MAX || !c.read_more() { return false }
+    }
+}
+
+priv fn Caller.read_more(mut c: Caller) -> bool needs { linux.Sys } {
+    let before = c.held.len()
+    c.held.resize(before + SHARE, 0)
+    let size = (linux.Sys.read(c.fd, mut c.held.slice_mut(before, before + SHARE)) ?? 0).cast_unsigned()
+    c.held.truncate(before + size)
+    size > 0
+}
+
+/// The next part of a request's body. Returns false at its end.
+priv fn Caller.next_part(mut c: Caller, mut body: http1.Body, mut out: std.bytes.Bytes) -> bool needs { linux.Sys } fails { Problem } {
+    let before = out.len()
+    loop {
+        let used = body.take(c.held.view_of(), mut out) ?? fail problem(CUT, "")
+        c.held.consume(used)
+        if out.len() > before { return true }
+        if body.is_done() { return false }
+        if !c.read_more() { fail problem(CUT, "") }
+    }
+}
+
+priv fn Caller.answer(mut c: Caller, r: http1.Request, mut body: http1.Body) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let t = http1.Target.parse(r.target) ?? fail problem(400, "that isn't a valid address")
+    let path = r.target[0..r.target.find("?") ?? r.target.len()].clone()
+    if path == "/v2/" || path == "/v2" {
+        c.respond(r, 200, [], "{}")?
+        return
+    }
+    if (try path.strip_prefix("/files/${c.secret}/")) is .Ok(id) {
+        c.send_files(r, id)?
+        return
+    }
+    let rest = path.strip_prefix("/v2/${c.secret}/") ?? fail problem(404, "there's nothing here")
+    let slash = rest.rfind("/") ?? 0
+    let (place, last) = (rest[0..slash].clone(), rest[std.num.min(slash + 1, rest.len())..rest.len()].clone())
+    let reads = r.method == "GET" || r.method == "HEAD"
+    if (try place.strip_suffix("/manifests")) is .Ok(name) {
+        if reads { c.send_manifest(r, name, last)? } else if r.method == "PUT" { c.take_manifest(r, mut body, name, last)? } else { fail problem(405, "not here") }
+        return
+    }
+    if (try place.strip_suffix("/blobs")) is .Ok(name) && reads {
+        c.send_blob(r, name, last)?
+        return
+    }
+    if (try place.strip_suffix("/blobs/uploads")) is .Ok(name) {
+        match r.method {
+            "POST" => {
+                let at = "/v2/${c.secret}/$name/blobs"
+                let known = t.value("mount")
+                if oci.is_digest(known) && find_blob(known) is .Some(_) {
+                    c.respond(r, 201, [("Location", "$at/$known"), ("Docker-Content-Digest", known)], "")?
+                } else {
+                    c.respond(r, 202, [("Location", "$at/uploads/${random_hex(8)}"), ("Range", "0-0")], "")?
+                }
+            }
+            "PUT" => c.take_blob(r, mut body, t.value("digest"), name)?
+            _ => fail problem(405, "uploads have to come in one piece")
+        }
+        return
+    }
+    fail problem(404, "there's nothing here")
+}
+
+priv fn Caller.send(c: Caller, bytes: [u8]) needs { linux.Sys } fails { Problem } {
+    linux.send_all(c.fd, bytes) ?? fail problem(CUT, "")
+}
+
+priv fn Caller.respond(c: Caller, r: http1.Request, status: u16, fields: Vec<(str, str)>, content: str) needs { linux.Sys } fails { Problem } {
+    let all = fields.clone()
+    all.push(("Content-Length", "${content.len()}"))
+    let out = std.bytes.Bytes.new()
+    http1.push_response(mut out, status, all)
+    if r.method != "HEAD" { out.push_str(content) }
+    c.send(out.view_of())?
+}
+
+priv fn Caller.refuse(c: Caller, r: http1.Request, p: Problem) needs { linux.Sys } fails { Problem } {
+    let code = if p.status == 404 { "NAME_UNKNOWN" } else { "UNKNOWN" }
+    c.respond(r, p.status, [("Content-Type", "application/json")], "{\"errors\":[{\"code\":\"$code\",\"message\":${std.json.encode(p.why)}}]}")?
+}
+
+/// Sends the files that someone builds something from.
+priv fn Caller.send_files(c: Caller, r: http1.Request, id: str) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let odd = std.text.find_byte_from(id, 0) { b => !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') }
+    if id.is_empty() || odd is .Some(_) { fail problem(404, "there's nothing here") }
+    let fd = linux.open(files_of(id), linux.O_RDONLY) ?? fail problem(404, "there's nothing here")
+    let got = try {
+        let size = (linux.look_at(fd, "") ?? fail problem(500, "could not read the files")).size
+        let head = std.bytes.Bytes.new()
+        http1.push_response(mut head, 200, [("Content-Type", "application/octet-stream"), ("Content-Length", "$size")])
+        c.send(head.view_of())?
+        let part = std.bytes.Bytes.zeroed(IN_ONE_GO)
+        while r.method != "HEAD" && size > 0 {
+            let n = (linux.Sys.read(fd, mut part.slice_mut(0, IN_ONE_GO)) ?? 0).cast_unsigned()
+            // Whoever waits for the rest should know that it won't come.
+            if n == 0 { fail problem(CUT, "") }
+            c.send(part.view_range(0, n))?
+            size -= std.num.min(n, size)
+        }
+    }
+    let _ = linux.Sys.close(fd)
+    got?
+}
+
+/// What we have under a checksum.
+priv enum Blob {
+    /// A manifest, a config or something else that's small.
+    Document(std.bytes.Bytes)
+    /// A layer, by the checksum of its contents.
+    Layer(str)
+}
+
+priv fn find_blob(digest: str) -> Option<Blob> needs { std.sys.Fs, linux.Sys } {
+    if (try read_document(digest)) is .Ok(bytes) { return .Some(.Document(bytes.clone())) }
+    let diff_id = std.sys.Fs.read_text("$BLOBS/${hex_of(digest)}") ?? digest.clone()
+    if is_whole(diff_id) { .Some(.Layer(diff_id)) } else { .None }
+}
+
+priv fn Caller.send_blob(c: Caller, r: http1.Request, name: str, digest: str) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    if !oci.is_digest(digest) { fail problem(400, "that isn't a checksum") }
+    let blob = find_blob(digest) ?? {
+        c.pass_on(r, name, "blobs/$digest")?
+        return
+    }
+    let fields: Vec<(str, str)> = [("Content-Type", "application/octet-stream"), ("Docker-Content-Digest", digest.clone())]
+    let head = std.bytes.Bytes.new()
+    match move blob {
+        .Document(bytes) => {
+            fields.push(("Content-Length", "${bytes.len()}"))
+            http1.push_response(mut head, 200, fields)
+            if r.method != "HEAD" { head.push_bytes(bytes.view_of()) }
+            c.send(head.view_of())?
+        }
+        .Layer(diff_id) => {
+            if r.method == "HEAD" {
+                http1.push_response(mut head, 200, fields)
+                c.send(head.view_of())?
+                return
+            }
+            // We only have what was in it, not how it was compressed.
+            if diff_id != digest {
+                c.pass_on(r, name, "blobs/$digest")?
+                return
+            }
+            let from = Rebuilder.new(diff_id) ?? fail problem(404, "there's no archive of $digest")
+            fields.push(("Content-Length", "${from.archive.size}"))
+            http1.push_response(mut head, 200, fields)
+            c.send(head.view_of())?
+            let part: Vec<u8> = []
+            loop {
+                part.clear()
+                let more = from.next(mut part) ?? fail problem(CUT, "")
+                c.send(part)?
+                if !more { break }
+            }
+            from.close()
+        }
+    }
+}
+
+/// Takes a layer, or one of the small files that belong to an image.
+priv fn Caller.take_blob(mut c: Caller, r: http1.Request, mut body: http1.Body, digest: str, name: str) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    if !oci.is_digest(digest) { fail problem(400, "the upload has no checksum") }
+    // Archives start with a block that's bigger than this.
+    let start = std.bytes.Bytes.new()
+    while start.len() < oci.TAR_BLOCK && c.next_part(mut body, mut start)? {}
+    if start.len() > 0 && start.byte(0) == '{' && !oci.is_header(start.view_of()) {
+        while c.next_part(mut body, mut start)? {
+            if start.len() > DOCUMENT_MAX { fail problem(413, "that's too long for a document") }
+        }
+        if oci.digest_of(start.view_of()) != digest { fail problem(400, "the upload arrived damaged") }
+        save_document(digest, start)?
+    } else {
+        let a = Arrival.new(c.folder)?
+        let got = try {
+            a.take(start.view_of())?
+            loop {
+                start.clear()
+                if !c.next_part(mut body, mut start)? { break }
+                a.take(start.view_of())?
+            }
+            let done = a.finish()?
+            if done.digest != digest { fail problem(400, "the upload arrived damaged") }
+            done.keep()?
+        }
+        // When we had it already, or something went wrong, this one is of no use.
+        if std.sys.Fs.exists(c.folder) ?? false { discard(c.folder) }
+        got?
+    }
+    c.respond(r, 201, [("Location", "/v2/${c.secret}/$name/blobs/$digest"), ("Docker-Content-Digest", digest.clone())], "")?
+}
+
+/// Tells how to put an image of ours together. That's not what its own manifest says, which can be about
+/// layers that were compressed.
+priv fn Caller.send_manifest(c: Caller, r: http1.Request, name: str, wanted: str) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let bytes = if oci.is_digest(wanted) {
+        read_document(wanted) ?? {
+            c.pass_on(r, name, "manifests/$wanted")?
+            return
+        }
+    } else {
+        let full = buildkit.read_name(name, wanted) ?? fail problem(404, "there's no such image")
+        let image = saved_image(full) ?? fail problem(404, "there's no image $full")
+        let documents = image.plain_documents() ?? fail problem(404, "$full can't be built on")
+        // BuildKit asks for the tag's digest first, and then for what has that digest.
+        for d in documents { save_document(oci.digest_of(d.view_of()), d)? }
+        documents[documents.len() - 1].clone()
+    }
+    let head = std.bytes.Bytes.new()
+    http1.push_response(mut head, 200, [
+        ("Content-Type", kind_of(bytes.view_of())), ("Docker-Content-Digest", oci.digest_of(bytes.view_of())), ("Content-Length", "${bytes.len()}")
+    ])
+    if r.method != "HEAD" { head.push_bytes(bytes.view_of()) }
+    c.send(head.view_of())?
+}
+
+/// Gets something from the registry that an image of ours is from, such as the image for another kind of
+/// computer.
+priv fn Caller.pass_on(c: Caller, r: http1.Request, name: str, what: str) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let full = buildkit.read_name(name, "latest") ?? fail problem(404, "there's no $what")
+    let from = oci.Reference.parse(full) ?? fail problem(404, "there's no $what")
+    // When BuildKit only asks whether we have something, we don't.
+    if r.method != "GET" || !came_from("${from.domain}/${from.path}") { fail problem(404, "there's no $what") }
+    let registry = Registry.of(from, std.Default.default())
+    let web = Web.new()
+    let got = try registry.get(mut web, what, [("accept", ANY_MANIFEST)])
+    if got is .Ok(reply) && reply.status == 200 {
+        c.relay(mut web, reply.clone())?
+    } else {
+        // The person who builds may be allowed to have it. BuildKit can ask them, but then it wants permission
+        // to use our name for the image as well. Some registries refuse that, so this isn't the first choice.
+        c.respond(r, 307, [("Location", "${from.registry()}/$what")], "")?
+    }
+    web.close()
+}
+
+/// Hands on an answer from elsewhere.
+priv fn Caller.relay(c: Caller, mut web: Web, move reply: Reply) needs { linux.Sys } fails { Problem } {
+    let fields: Vec<(str, str)> = [("Content-Type", reply.fields.get("content-type") ?? "application/octet-stream")]
+    let size = reply.fields.get("content-length")
+    if size is .Some(n) { fields.push(("Content-Length", n.clone())) }
+    let part = std.bytes.Bytes.new()
+    http1.push_response(mut part, 200, fields)
+    loop {
+        c.send(part.view_of())?
+        part.clear()
+        if !(web.read_body(mut reply, mut part) ?? fail problem(CUT, "")) { break }
+    }
+    c.send(part.view_of())?
+    // Only the end of the connection tells that this was all.
+    if size is .None { fail problem(CUT, "") }
+}
+
+/// Whether we have an image from this repository.
+priv fn came_from(repository: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for i in saved_images() {
+        for d in i.digests { if !i.built && d.starts_with("$repository@") { return true } }
+    }
+    false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Typed {
+    @std.Json(omit_empty: true)
+    media_type: str
+}
+
+fn kind_of(document: [u8]) -> str {
+    let t = oci.read_json<Typed>(document) ?? return oci.MANIFEST
+    if t.media_type.is_empty() { oci.MANIFEST } else { t.media_type.clone() }
+}
+
+fn saved_image(name: str) -> Option<Image> needs { std.sys.Fs, std.sys.Stdio } {
+    for i in saved_images() {
+        if i.names.contains(name) { return .Some(i.clone()) }
+    }
+    .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PlainManifest { schema_version: u32, media_type: str, config: PlainPart, layers: Vec<PlainPart> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PlainPart { media_type: str, digest: str, size: u64 }
+
+/// The manifests of an image whose layers aren't packed, and last what they're in, or the only one there is.
+/// `.None` if BuildKit can't get the image from us.
+priv fn Image.plain_documents(i: Image) -> Option<Vec<std.bytes.Bytes>> needs { std.sys.Fs } {
+    let versions = i.versions()
+    let parts: Vec<SavedPart> = []
+    let out: Vec<std.bytes.Bytes> = []
+    for v in versions {
+        let made = bytes_of(plain_manifest(v.config, v.layers) ?? return .None)
+        parts.push(SavedPart.new(oci.MANIFEST, made, .Some(v.platform.clone())))
+        out.push(made)
+    }
+    // A build may need the image for another kind of computer. That's still where ours is from.
+    let index = if i.built { std.bytes.Bytes.new() } else { read_document(i.id) ?? std.bytes.Bytes.new() }
+    let all = oci.read_json<oci.Index>(index.view_of()) ?? oci.Index { media_type: "", manifests: [] }
+    for d in all.manifests {
+        let known = (d.platform ?? std.Default.default()).os is "" | "unknown"
+        for v in versions { known = known || v.manifest == d.digest }
+        if !known { parts.push(SavedPart { media_type: d.media_type.clone(), digest: d.digest.clone(), size: d.size, platform: d.platform.clone(), annotations: Map.new() }) }
+    }
+    if parts.len() > 1 { out.push(index_of(parts)) }
+    .Some(out)
+}
+
+/// Works out what the image's names stand for when BuildKit asks us.
+fn Image.find_plain(mut i: Image) needs { std.sys.Fs } {
+    let documents = i.plain_documents() ?? []
+    i.plain = if documents.is_empty() { "" } else { oci.digest_of(documents[documents.len() - 1].view_of()) }
+}
+
+/// The manifest of an image whose layers aren't packed. `.None` if we can't make the archive of one of them
+/// again.
+fn plain_manifest(config_digest: str, layers: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let config = read_document(config_digest) ?? return .None
+    let out = PlainManifest {
+        schema_version: 2, media_type: oci.MANIFEST, config: PlainPart { media_type: oci.CONFIG, digest: config_digest.clone(), size: config.len() }, layers: []
+    }
+    for diff_id in layers {
+        let a = read_archive(diff_id) ?? return .None
+        out.layers.push(PlainPart { media_type: oci.PLAIN_LAYER, digest: diff_id.clone(), size: a.size })
+    }
+    .Some(std.json.encode(out))
+}
+
+/// Takes the last thing that comes of an image. With a tag, that makes it one of ours.
+priv fn Caller.take_manifest(mut c: Caller, r: http1.Request, mut body: http1.Body, name: str, tag: str) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    while c.next_part(mut body, mut bytes)? {
+        if bytes.len() > DOCUMENT_MAX { fail problem(413, "the manifest is too long") }
+    }
+    let digest = oci.digest_of(bytes.view_of())
+    if oci.is_digest(tag) && tag != digest { fail problem(400, "the manifest arrived damaged") }
+    save_document(digest, bytes)?
+    if !oci.is_digest(tag) {
+        let image = compose_image(digest)?
+        if buildkit.read_name(name, tag) is .Some(full) {
+            image.names.push(full.clone())
+            image.digests.push("${full[0..full.rfind(":") ?? full.len()]}@$digest")
+        }
+        ask_engine("/vial/image/tag", std.json.encode(image))?
+    }
+    c.respond(r, 201, [("Location", "/v2/${c.secret}/$name/manifests/$digest"), ("Docker-Content-Digest", digest.clone())], "")?
+}
+
+/// Works out what's in an image from what we have of it. It has no names yet.
+fn compose_image(top: str) -> Image needs { std.sys.Fs } fails { Problem } {
+    let image = Image { id: top.clone(), built: true, ..std.Default.default() }
+    let document = Document { digest: top.clone(), bytes: read_document(top) ?? fail problem(400, "there's no $top"), media_type: "" }
+    if document.is_index() {
+        let index = oci.read_json<oci.Index>(document.bytes.view_of()) ?? fail problem(400, "the image's index isn't valid")
+        let versions: Vec<Version> = []
+        let missing: Option<Problem> = .None
+        for d in index.manifests {
+            // What's said about the others is for no computer at all.
+            let about = d.platform ?? std.Default.default()
+            // It may be for another kind of computer, and that can be missing.
+            let parts = oci.read_json<oci.Manifest>((read_document(d.digest) ?? continue).view_of()) ?? continue
+            if about.os != "unknown" {
+                match (try read_version(d.digest)) {
+                    .Ok(v) => {
+                        if v.platform.variant.is_empty() { v.platform.variant = about.variant.clone() }
+                        versions.push(v)
+                        continue
+                    }
+                    .Err(p) => missing = .Some(p)
+                }
+            }
+            image.others.push(d.digest.clone())
+            image.others.push(parts.config.digest.clone())
+            for l in parts.layers { image.others.push(diff_id_of(l.digest)) }
+        }
+        if versions.is_empty() {
+            if missing is .Some(p) { fail problem(p.status, p.why) }
+            fail problem(400, "there's nothing in the image")
+        }
+        image.set_versions(versions)
+    } else {
+        image.set_versions([read_version(top)?])
+    }
+    image
+}
+
+/// Works out what's in the part of an image that's for one kind of computer.
+priv fn read_version(manifest: str) -> Version needs { std.sys.Fs } fails { Problem } {
+    let bytes = read_document(manifest) ?? fail problem(400, "there's no $manifest")
+    let parts = oci.read_json<oci.Manifest>(bytes.view_of()) ?? fail problem(400, "the image's manifest isn't valid")
+    let text = read_document(parts.config.digest) ?? fail problem(400, "could not read the config of $manifest")
+    let config = oci.read_json<oci.ImageConfig>(text.view_of()) ?? fail problem(400, "the config of $manifest isn't valid")
+    let out = Version { platform: platform_of(config), manifest: manifest.clone(), config: parts.config.digest.clone(), layers: [], download: 0, unpacked: 0 }
+    for l in parts.layers { out.download += l.size }
+    for diff_id in config.rootfs.diff_ids {
+        if !oci.is_digest(diff_id) || !(std.sys.Fs.exists(layer_folder(diff_id)) ?? false) { fail problem(400, "a layer of the image is missing: $diff_id") }
+        out.layers.push(diff_id.clone())
+    }
+    out.unpacked = size_of(out.layers)
+    out
+}
+
+/// The checksum of what was in an archive, or of the archive if it's no layer that we know.
+fn diff_id_of(digest: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$BLOBS/${hex_of(digest)}") ?? digest.clone() }
+
+/// Has `serve` do something that only it can.
+fn ask_engine(path: str, json: str) needs { linux.Sys } fails { Problem } {
+    let fd = linux.call_program(SOCKET) ?? fail problem(500, "could not reach the engine")
+    let out = std.bytes.Bytes.new()
+    http1.push_request(mut out, "POST", path, [("Host", "vial"), ("Connection", "close"), ("Content-Type", "application/json"), ("Content-Length", "${json.len()}")])
+    out.push_str(json)
+    let got = try {
+        linux.send_all(fd, out.view_of())?
+        linux.read_all(fd)?
+    }
+    let _ = linux.Sys.close(fd)
+    let answer = match move got {
+        .Ok(bytes) => bytes
+        .Err(_) => fail problem(500, "the engine didn't answer")
+    }
+    let size = http1.head_size(answer.view_of()) ?? fail problem(500, "the engine didn't answer")
+    let head = http1.Response.parse(answer.view_range(0, size)) ?? fail problem(500, "the engine didn't answer")
+    if head.status >= 300 { fail problem(500, "the engine refused: ${std.bytes.to_str(answer.view_range(size, answer.len())) ?? ""}") }
+}

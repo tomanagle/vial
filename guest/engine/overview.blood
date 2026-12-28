@@ -1,0 +1,108 @@
+namespace engine
+
+// Everything that `vial ui` shows about projects and containers, in one answer. It asks every second, so this
+// is cheap and only looks: it neither wakes a project nor keeps it awake.
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Overview {
+    /// When this was, in nanoseconds of a clock that never jumps.
+    time: u64
+    cpus: u64
+    projects: Vec<ProjectView>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ProjectView {
+    /// Tells projects apart. A container that isn't in one has a project of its own, with its number.
+    key: str
+    /// Compose made it.
+    composed: bool
+    facts: ProjectFacts
+    containers: Vec<ContainerView>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ContainerView {
+    id: str
+    name: str
+    /// What Compose calls it, if that's not empty.
+    service: str
+    image: str
+    image_id: str
+    /// The agent that made it through `vial mcp`, if one did.
+    agent: str
+    /// Where that agent worked, or the folder of the Compose project.
+    folder: str
+    /// The names of its volumes.
+    volumes: Vec<str>
+    /// The same words as in `docker ps`.
+    state: str
+    /// `starting`, `healthy` or `unhealthy`, if it has a health check.
+    health: str
+    /// What its program said at the end.
+    exit_code: i64
+    /// When it started or ended, in nanoseconds since 1970.
+    since: i64
+    /// How long its programs have used a processor so far, in nanoseconds.
+    worked: u64
+    /// In bytes, without files that Linux only keeps in case someone needs them again.
+    memory: u64
+    /// Such as `8080:80`, with `/udp` if it isn't TCP.
+    ports: Vec<str>
+    networks: Vec<str>
+    terminal: bool
+}
+
+const SERVICE_LABEL: str = "com.docker.compose.service"
+const COMPOSE_FOLDER_LABEL: str = "com.docker.compose.project.working_dir"
+const AGENT_LABEL: str = "vial.agent"
+const AGENT_FOLDER_LABEL: str = "vial.agent.folder"
+
+fn Engine.overview(e: Engine) -> Overview needs { std.sys.Fs, std.sys.Clock } {
+    let out = Overview { time: std.sys.Clock.now(), cpus: count_cpus(), projects: [] }
+    let places: Map<str, u64> = Map.new()
+    for c in 0..e.containers.len() {
+        if !e.containers[c].is_visible() { continue }
+        let key = e.containers[c].project_key()
+        let at = places.get(key) ?? {
+            let new = out.projects.len()
+            out.projects.push(ProjectView { key: key.clone(), composed: key != e.containers[c].saved.id, facts: e.project_facts(key), containers: [] })
+            places.insert(key.clone(), new)
+            new
+        }
+        out.projects[at].containers.push(e.container_view(c))
+    }
+    for p in 0..out.projects.len() { out.projects[p].containers.sort_by { a, b => a.name.cmp(b.name) } }
+    out.projects.sort_by { a, b => a.facts.name.cmp(b.facts.name) }
+    out
+}
+
+priv fn Engine.container_view(e: Engine, c: u64) -> ContainerView needs { std.sys.Fs } {
+    let saved = e.containers[c].saved
+    let running = e.containers[c].state == .Running
+    let out = ContainerView {
+        id: saved.id.clone(), name: saved.name.clone(), service: saved.setup.labels.get(SERVICE_LABEL) ?? "", image: saved.setup.image.clone(), image_id: saved.image.clone()
+        agent: saved.setup.labels.get(AGENT_LABEL) ?? "", folder: saved.setup.labels.get(AGENT_FOLDER_LABEL) ?? saved.setup.labels.get(COMPOSE_FOLDER_LABEL) ?? ""
+        volumes: [m.name.clone() for m in saved.mounts if m.kind == "volume"]
+        state: e.containers[c].word(), health: "", exit_code: saved.exit_code, since: if running { saved.started } else { saved.finished }
+        worked: 0, memory: 0, ports: [], networks: [], terminal: saved.setup.tty
+    }
+    if e.containers[c].health.word != .Unknown { out.health = e.containers[c].health.word.word() }
+    for n in saved.endpoints { out.networks.push(n.network.clone()) }
+    for p in e.containers[c].ports { add_port(mut out.ports, p) }
+    if running {
+        let group = e.containers[c].group()
+        out.worked = count(read_counts("$group/cpu.stat"), "usage_usec") * 1000
+        out.memory = read_count("$group/memory.current").saturating_sub(count(read_counts("$group/memory.stat"), "inactive_file"))
+    }
+    out
+}
+
+/// The same port of every address of the Mac is one line.
+priv fn add_port(mut all: Vec<str>, p: Published) {
+    let line = "${p.port}:${p.inside}${if p.kind == "tcp" { "" } else { "/${p.kind}" }}"
+    if !all.contains(line) { all.push(line) }
+}

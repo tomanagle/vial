@@ -1,0 +1,88 @@
+namespace engine
+
+fn asked(path: str, fields: Vec<(str, str)>) -> BuildJob needs { std.sys.Random } fails { Problem } {
+    let head = "POST $path HTTP/1.1\r\nContent-Length: 10\r\n"
+    for (name, value) in fields { head.push("$name: $value\r\n") }
+    let r = http1.Request.parse(std.bytes.of_str("$head\r\n")) ?? fail problem(500, "bad test")
+    read_build(r, http1.Target.parse(path) ?? fail problem(500, "bad test"))?
+}
+
+fn said_of(j: BuildJob, name: str) -> str {
+    for o in j.options { if o.name == name { return o.value.clone() } }
+    "none"
+}
+
+test "reading what to build" {
+    provide { std.sys.Host } {
+        let simple = asked("/build?t=app&t=app:latest&t=ghcr.io/me/app:2", [])?
+        assert simple.size == .Some(10) && simple.has_files && simple.result == "moby" && !simple.raw && !simple.quiet
+        assert simple.names == ["docker.io/library/app:latest", "ghcr.io/me/app:2"]
+        assert simple.options.len() == 1 && said_of(simple, "image-resolve-mode") == "default"
+        let full = asked("/build?dockerfile=a/b&target=x&nocache=1&pull=1&q=1&networkmode=host&buildargs=%7B%22A%22%3A%22b%22%2C%22C%22%3Anull%7D&labels=%7B%22l%22%3A%22m%22%7D&extrahosts=a:1.2.3.4&extrahosts=mac:host-gateway&shmsize=5&ulimits=%5B%7B%22Name%22%3A%22nofile%22%2C%22Soft%22%3A1%2C%22Hard%22%3A2%7D%5D&remote=https://x/y.git&cachefrom=%5B%22z%22%5D", [])?
+        assert said_of(full, "filename") == "a/b" && full.file() == "a/b" && said_of(full, "target") == "x" && said_of(full, "no-cache") == ""
+        assert said_of(full, "image-resolve-mode") == "pull" && full.quiet && full.shares_network && said_of(full, "force-network-mode") == "host"
+        assert said_of(full, "build-arg:A") == "b" && said_of(full, "build-arg:C") == "none" && said_of(full, "label:l") == "m"
+        assert said_of(full, "add-hosts") == "a=1.2.3.4,mac=${linux.show_ip(ports.MAC)}" && said_of(full, "shm-size") == "5" && said_of(full, "ulimit") == "nofile=1:2"
+        assert said_of(full, "context") == "https://x/y.git" && !full.has_files && full.cache_from == ["z"]
+        assert asked("/build?outputs=%5B%7B%22Type%22%3A%22cacheonly%22%7D%5D", [])?.result == ""
+        for wrong in ["t=BAD::", "t=a@sha256:0", "version=3", "squash=1", "networkmode=mine", "buildargs=x", "labels=%5B%5D", "extrahosts=x", "ulimits=%7B%7D", "securityopt=x", "shmsize=x"] {
+            assert (try asked("/build?$wrong", [])) is .Err(_)
+        }
+        // {"https://index.docker.io/v1/":{"username":"me","password":"pw"},"ghcr.io":{"identitytoken":"tok"}}
+        let field = std.enc.base64_str(b"{\"https://index.docker.io/v1/\":{\"username\":\"me\",\"password\":\"pw\"},\"ghcr.io\":{\"identitytoken\":\"tok\"}}", .Url)
+        let who: Vec<str> = []
+        for i in identities(asked("/build", [("X-Registry-Config", field)])?.logins) { who.push("${i.host} ${i.name} ${i.secret}") }
+        std.slice.sort(mut who)
+        assert who == ["ghcr.io  tok", "registry-1.docker.io me pw"]
+        assert asked("/build", [("X-Registry-Config", "!!")])?.logins.is_empty()
+    }
+}
+
+test "steps of a build" {
+    assert split_step("[2/3] RUN make") == .Some(("2/3", "RUN make"))
+    assert split_step("[linux/arm64 build 10/12] COPY a [b] c") == .Some(("10/12", "COPY a [b] c"))
+    for other in ["[internal] load metadata", "exporting to image", "[auth] sharing", "[linux/arm64] x", "[1/x] y", "["] { assert split_step(other) is .None }
+}
+
+test "failures in plain words" {
+    let (why, status, code) = plain_failure("process \"/bin/sh -c echo \\\"a\\\\b\\\"; exit 3\" did not complete successfully: exit code: 3", "Dockerfile")
+    assert why == "The command '/bin/sh -c echo \"a\\b\"; exit 3' returned a non-zero code: 3" && status == 500 && code == 3
+    assert plain_failure("failed to read dockerfile: open x: no such file or directory", "x") == ("Cannot locate specified Dockerfile: x", 500, 0)
+    assert plain_failure("dockerfile parse error on line 1: unknown", "x") == ("dockerfile parse error on line 1: unknown", 400, 0)
+    assert plain_failure("something else", "x") == ("something else", 500, 0)
+}
+
+test "archives that nobody takes for a Dockerfile" {
+    let out = std.bytes.Bytes.new()
+    push_wrapped(mut out, Vec.filled(200000, 7u8))
+    // Two blocks, each with its size times eight in front.
+    assert out.len() == 200006 && out.view_range(0, 3) == [0x00, 0x00, 0x10] && out.view_range(131075, 131078) == [0x00, 0x6a, 0x08]
+    assert is_packed(b"\x1f\x8b\x08\x00") && is_packed(b"BZh9") && !is_packed(b"./\0\0") && !is_packed(b"")
+}
+
+test "what to remove from the build cache" {
+    provide { std.sys.Host } {
+        let all = read_cache_prune(http1.Target.parse("/build/prune?all=1&keep-storage=5&max-used-space=6&min-free-space=7&filters=%7B%22until%22%3A%5B%221h%22%5D%2C%22type%22%3A%5B%22regular%22%5D%2C%22label%22%3A%5B%22x%22%5D%7D") ?? return)?
+        assert all.all && all.reserved == 5 && all.at_most == 6 && all.leave_free == 7 && all.keep_ns / 1000000000 == 3600 && all.filter == "type==regular"
+        let old = read_cache_prune(http1.Target.parse("/build/prune?filters=%7B%22id%22%3A%5B%22abc%22%5D%2C%22shared%22%3A%5B%5D%7D") ?? return)?
+        assert !old.all && old.filter is "id~=abc,shared" | "shared,id~=abc"
+    }
+}
+
+test "all of the terms" {
+    let given = "{\"NetworkMode\":\"mine\",\"Binds\":[\"/a:/b\"],\"ShmSize\":0,\"LogConfig\":{\"Type\":\"\",\"Config\":{}},\"Odd\":{\"x\":[1]},\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"81\"}]},\"MaskedPaths\":[]}"
+    let t = oci.read_json<Terms>(given)?
+    let c = std.json.Cursor.new(whole_terms(given, t, "a"))
+    assert c.str_or("NetworkMode", "")? == "mine" && c.u64_or("ShmSize", 0)? == 67108864 && !c.bool_or("AutoRemove", true)?
+    assert c.field("LogConfig")?.str_or("Type", "")? == "json-file" && c.field("RestartPolicy")?.str_or("Name", "")? == "no"
+    assert c.field("Binds")?.raw()? == b"[\"/a:/b\"]" && c.field("Odd")?.raw()? == b"{\"x\":[1]}" && c.field("MaskedPaths")?.raw()? == b"[]"
+    assert c.field("PortBindings")?.field("80/tcp")?.index(0)?.str_or("HostPort", "")? == "81"
+    // Twice changes nothing more.
+    let once = whole_terms("{}", std.Default.default(), "a")
+    assert whole_terms(once, oci.read_json<Terms>(once)?, "a") == once
+    // Links are shown with both names as paths.
+    let linked = r#"{"Links":["db","cache:store"]}"#
+    let c = std.json.Cursor.new(whole_terms(linked, oci.read_json<Terms>(linked)?, "web"))
+    assert c.field("Links")?.raw()? == b"[\"/db:/web/db\",\"/cache:/web/store\"]"
+    assert split_link("db") == ("db", "db") && split_link("db:store") == ("db", "store")
+}

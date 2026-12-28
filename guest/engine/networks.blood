@@ -1,0 +1,316 @@
+namespace engine
+
+// The networks that people make. Each is a bridge in the VM, which joins the containers on it. What
+// they send elsewhere goes to the agent, which has the Mac send it on.
+
+const NETWORKS: str = "/data/networks"
+
+/// A network that containers can be on.
+struct Network {
+    /// It was removed, so this entry can be used again.
+    gone: bool
+    saved: SavedNetwork
+    /// Empty for those that have no addresses.
+    block: Block
+    gateway: u32
+    /// The bridge, or 0 until a container needs it.
+    link: i32
+}
+
+/// What we remember about a network. It's a file of its own.
+@derive(std.Json)
+struct SavedNetwork {
+    id: str
+    name: str
+    created: i64
+    driver: str
+    internal: bool
+    attachable: bool
+    subnet: str
+    gateway: str
+    /// The part of the subnet that containers get addresses from. Empty means all of it.
+    range: str
+    /// Addresses that something else has, by a name for it.
+    reserved: Map<str, str>
+    options: Map<str, str>
+    labels: Map<str, str>
+}
+
+/// The networks that are always there. `host` has all containers that share one network with each
+/// other, and `none` has those that can't reach anyone.
+const DEFAULT: str = "bridge"
+const HOST: str = "host"
+const NONE: str = "none"
+
+fn is_predefined(name: str) -> bool { name == DEFAULT || name == HOST || name == NONE }
+
+/// Addresses that start with the same `bits` bits.
+@derive(Copy, Eq)
+struct Block { start: u32, bits: u8 }
+
+const NO_BLOCK: Block = Block { start: 0, bits: 32 }
+
+fn Block.mask(b: Block) -> u32 { if b.bits == 0 { 0 } else { 0xffffffffu32 << 32 - b.bits.to_u32() } }
+
+fn Block.last(b: Block) -> u32 { b.start | ~b.mask() }
+
+fn Block.has(b: Block, ip: u32) -> bool { ip & b.mask() == b.start }
+
+fn Block.overlaps(a: Block, b: Block) -> bool { a.has(b.start) || b.has(a.start) }
+
+fn Block.text(b: Block) -> str { "${linux.show_ip(b.start)}/${b.bits}" }
+
+/// Reads an address with a size, such as `10.1.2.3/16`. The first result keeps all of the address.
+fn read_block(text: str) -> Option<(u32, Block)> {
+    let parts = text.split_once("/") ?? return .None
+    let ip = read_ip(parts.before) ?? return .None
+    let bits = std.num.parse_u8(parts.after) ?? return .None
+    if bits > 32 { return .None }
+    let b = Block { start: 0, bits }
+    .Some((ip, Block { start: ip & b.mask(), bits }))
+}
+
+fn read_ip(text: str) -> Option<u32> {
+    let ip = std.sys.Ipv4Addr.parse(text) ?? return .None
+    .Some(ip.bits())
+}
+
+fn Network.new(move saved: SavedNetwork) -> Network {
+    let (_, block) = read_block(saved.subnet) ?? (0, NO_BLOCK)
+    let gateway = read_ip(saved.gateway) ?? 0
+    Network { gone: false, saved, block, gateway, link: 0 }
+}
+
+/// Reads the networks that were made before, and makes the ones that are always there.
+fn Engine.load_networks(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    for entry in std.sys.Fs.list(NETWORKS) ?? [] {
+        if !entry.name.ends_with(".json") { continue }
+        let path = "$NETWORKS/${entry.name}"
+        let saved = oci.read_json<SavedNetwork>(std.sys.Fs.read(path) ?? []) ?? {
+            std.sys.Stdio.eprintln("engine: could not read $path")
+            continue
+        }
+        e.networks.push(Network.new(saved))
+    }
+    for (name, driver, subnet, gateway) in [
+        (DEFAULT, "bridge", "172.17.0.0/16", "172.17.0.1"), (HOST, "host", "192.0.0.128/25", "192.0.0.129"), (NONE, "null", "", "")
+    ] {
+        let known = false
+        for n in e.networks { known = known || n.saved.name == name }
+        if known { continue }
+        let options: Map<str, str> = Map.new()
+        if name == DEFAULT {
+            for (option, value) in [
+                ("com.docker.network.bridge.default_bridge", "true"), ("com.docker.network.bridge.enable_icc", "true")
+                ("com.docker.network.bridge.enable_ip_masquerade", "true"), ("com.docker.network.bridge.host_binding_ipv4", "0.0.0.0")
+                (BRIDGE_NAME, "docker0"), (MTU, "1500")
+            ] { options.insert(option.clone(), value.clone()) }
+        }
+        let _ = e.keep_network(SavedNetwork {
+            id: random_hex(32), name: name.clone(), created: std.sys.Clock.wall().ns, driver: driver.clone(), internal: false, attachable: false
+            subnet: subnet.clone(), gateway: gateway.clone(), range: "", reserved: Map.new(), options, labels: Map.new()
+        })
+    }
+}
+
+const BRIDGE_NAME: str = "com.docker.network.bridge.name"
+const MTU: str = "com.docker.network.driver.mtu"
+/// Where ports are published for those who don't say where.
+const BINDING: str = "com.docker.network.bridge.host_binding_ipv4"
+
+/// Adds a network, and returns where it is in `networks`.
+priv fn Engine.keep_network(mut e: Engine, move saved: SavedNetwork) -> u64 needs { linux.Sys, std.sys.Stdio } {
+    let got = try save("$NETWORKS/${saved.id}.json", std.json.encode(saved))
+    if got is .Err(why) { std.sys.Stdio.eprintln("engine: could not save network ${saved.name}: ${std.sys.io_of(why.code, "").kind.message()}") }
+    let n = Network.new(saved)
+    for i in 0..e.networks.len() {
+        if e.networks[i].gone {
+            e.networks[i] = n
+            return i
+        }
+    }
+    e.networks.push(n)
+    e.networks.len() - 1
+}
+
+/// Finds a network by its number, its name, or how the number starts.
+fn Engine.find_network(e: Engine, wanted: str) -> u64 fails { Problem } {
+    for n in 0..e.networks.len() {
+        if !e.networks[n].gone && e.networks[n].saved.id == wanted { return n }
+    }
+    let name = if wanted == "default" { DEFAULT } else { wanted }
+    let found: Vec<u64> = []
+    for n in 0..e.networks.len() {
+        if e.networks[n].gone { continue }
+        if e.networks[n].saved.name == name { return n }
+        if !name.is_empty() && e.networks[n].saved.id.starts_with(name) { found.push(n) }
+    }
+    if found.len() > 1 { fail problem(400, "network $name is ambiguous (${found.len()} matches found based on ID prefix)") }
+    found.get(0) ?? fail problem(404, "network $name not found")
+}
+
+/// Makes the network that a request describes.
+fn Engine.create_network(mut e: Engine, body: [u8]) -> u64 needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let wanted = oci.read_json<NetworkSetup>(body) ?? fail problem(400, "invalid network config")
+    let name = wanted.name.clone()
+    if name.trim().is_empty() { fail problem(400, "invalid name: name is empty") }
+    if name.contains("/") { fail problem(400, "invalid name: $name has a slash in it") }
+    if is_predefined(name) || name == "default" { fail problem(403, "operation is not permitted on predefined $name network ") }
+    match wanted.driver {
+        "" | "bridge" | "default" => {}
+        "host" | "null" => fail problem(403, "only one instance of \"${wanted.driver}\" network is allowed")
+        "overlay" | "macvlan" | "ipvlan" => fail problem(501, "Vial doesn't support ${wanted.driver} networks yet")
+        other => fail problem(404, "plugin \"$other\" not found")
+    }
+    if wanted.unsupported() is .Some(option) { fail problem(501, "Vial doesn't support $option yet") }
+    for n in e.networks {
+        if !n.gone && n.saved.name == name { fail problem(409, "network with name $name already exists") }
+    }
+    let config = wanted.ipam.config.get(0) ?? std.Default.default()
+    let block = if config.subnet.is_empty() { e.free_block()? } else { e.check_block(config.subnet)? }
+    let gateway = block.start + 1
+    if !config.gateway.is_empty() {
+        gateway = read_ip(config.gateway) ?? fail problem(400, "invalid network config:\ninvalid gateway ${config.gateway}")
+        if !block.has(gateway) {
+            fail problem(400, "invalid network config:\ninvalid gateway ${config.gateway}: parent subnet ${block.text()} doesn't contain this address")
+        }
+    }
+    if !config.ip_range.is_empty() {
+        let (_, range) = read_block(config.ip_range) ?? fail problem(400, "invalid network config:\ninvalid ip-range ${config.ip_range}")
+        if !block.has(range.start) || range.bits < block.bits {
+            fail problem(400, "invalid network config:\ninvalid ip-range ${config.ip_range}: parent subnet ${block.text()} doesn't contain ip-range")
+        }
+    }
+    for what in config.auxiliary_addresses.keys() {
+        let ip = config.auxiliary_addresses.get(what) ?? ""
+        if !block.has(read_ip(ip) ?? 0) {
+            fail problem(400, "invalid network config:\ninvalid auxiliary address $ip: parent subnet ${block.text()} doesn't contain this address")
+        }
+    }
+    e.keep_network(SavedNetwork {
+        id: random_hex(32), name, created: std.sys.Clock.wall().ns, driver: "bridge", internal: wanted.internal, attachable: wanted.attachable
+        subnet: block.text(), gateway: linux.show_ip(gateway), range: config.ip_range.clone(), reserved: config.auxiliary_addresses.clone()
+        options: wanted.options.clone(), labels: wanted.labels.clone()
+    })
+}
+
+/// The smallest network that people can ask for has room for the gateway and one container.
+const SMALLEST: u8 = 30
+
+priv fn Engine.check_block(e: Engine, subnet: str) -> Block fails { Problem } {
+    let (ip, block) = read_block(subnet) ?? fail problem(400, "invalid network config:\ninvalid subnet $subnet")
+    if ip != block.start { fail problem(400, "invalid network config:\ninvalid subnet $subnet: it should be ${block.text()}") }
+    let first = ip >> 24
+    if block.bits > SMALLEST || block.bits < 8 || first == 0 || first == 127 || first >= 224 { fail problem(400, "invalid network config:\ninvalid subnet $subnet: containers can't have these addresses") }
+    if !e.is_free(block) { fail problem(403, "invalid pool request: Pool overlaps with other one on this address space") }
+    block
+}
+
+priv fn Engine.is_free(e: Engine, block: Block) -> bool {
+    for n in e.networks {
+        if !n.gone && n.block != NO_BLOCK && n.block.overlaps(block) { return false }
+    }
+    // Where our own special addresses are.
+    !block.has(ports.MAC)
+}
+
+/// Addresses for a network that doesn't say which it wants. They're the same as Docker's.
+priv fn Engine.free_block(e: Engine) -> Block fails { Problem } {
+    let (private_12, private_16): (u32, u32) = (0xac100000, 0xc0a80000)
+    for n in 17u32..32 {
+        let b = Block { start: private_12 | n - 16 << 16, bits: 16 }
+        if e.is_free(b) { return b }
+    }
+    for n in 0u32..16 {
+        let b = Block { start: private_16 | n << 12, bits: 20 }
+        if e.is_free(b) { return b }
+    }
+    fail problem(400, "all predefined address pools have been fully subnetted")
+}
+
+/// Removes a network that no running container is on.
+fn Engine.remove_network(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let s = e.networks[n].saved.clone()
+    if is_predefined(s.name) { fail problem(403, "${s.name} is a pre-defined network and cannot be removed") }
+    let users = ""
+    for (c, i) in e.members_of(n) {
+        if !users.is_empty() { users.push(", ") }
+        users.push("name:\"${e.containers[c].saved.name}\" id:\"${e.containers[c].saved.endpoints[i].id[0..12]}\"")
+    }
+    if !users.is_empty() { fail problem(403, "error while removing network: network ${s.name} has active endpoints ($users)") }
+    if e.networks[n].link != 0 { let _ = (try linux.remove_link(e.routes, e.networks[n].bridge_name())).ok() }
+    let _ = (try std.sys.Fs.remove("$NETWORKS/${s.id}.json")).ok()
+    e.networks[n].gone = true
+    e.networks[n].link = 0
+    e.event("network", "destroy", s.id, [("name", s.name), ("type", "bridge")])
+    e.tell_agent()
+}
+
+/// The running containers on a network, each with where the network is in its `endpoints`.
+fn Engine.members_of(e: Engine, n: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for c in 0..e.containers.len() {
+        if e.containers[c].gone { continue }
+        for i in 0..e.containers[c].saved.endpoints.len() {
+            let p = e.containers[c].saved.endpoints[i]
+            if p.is_live() && p.network_id == e.networks[n].saved.id { out.push((c, i)) }
+        }
+    }
+    out
+}
+
+fn Network.bridge_name(n: Network) -> str {
+    if n.saved.name == HOST { return "host0" }
+    let name = n.saved.options.get(BRIDGE_NAME) ?? "br-${n.saved.id[0..12]}"
+    // The longest that Linux takes.
+    if name.len() <= 15 { name } else { std.text.from_utf8_lossy(std.bytes.of_str(name)[0..15]) }
+}
+
+fn Network.mtu(n: Network) -> u32 { std.num.parse_u32(n.saved.options.get(MTU) ?? "1500") ?? 1500 }
+
+/// Makes the network's bridge, unless it's there. It must be called where the VM itself is.
+fn Engine.build_bridge(mut e: Engine, n: u64) needs { linux.Sys } fails { std.os.Errno } {
+    if e.networks[n].link != 0 { return }
+    let name = e.networks[n].bridge_name()
+    let gateway = e.networks[n].gateway
+    let got = try linux.add_bridge(e.routes, name, hardware_of(gateway), ports.CONTAINERS_GROUP, e.networks[n].mtu())
+    // An earlier engine may have made it.
+    if got is .Err(why) && why.code != linux.EEXIST { fail why }
+    let link = linux.find_link(name)?
+    linux.add_address(e.routes, link, gateway, e.networks[n].block.bits)?
+    e.networks[n].link = link
+}
+
+/// The hardware address that goes with an IP address. This way, nobody has an outdated one when the
+/// IP address goes to another container.
+fn hardware_of(ip: u32) -> Vec<u8> {
+    let b = linux.big(ip)
+    [0x02, 0x42, b.byte(0), b.byte(1), b.byte(2), b.byte(3)]
+}
+
+/// An address on a network that nobody has.
+fn Engine.pick_address(e: Engine, n: u64) -> u32 fails { Problem } {
+    let network = e.networks[n]
+    let taken: Map<u32, bool> = Map.new()
+    taken.insert(network.gateway, true)
+    for ip in network.saved.reserved.values() { taken.insert(read_ip(ip) ?? 0, true) }
+    for c in e.containers {
+        if c.gone { continue }
+        for p in c.saved.endpoints {
+            if p.network_id != network.saved.id && p.network != network.saved.name { continue }
+            if p.ip != 0 { taken.insert(p.ip, true) }
+            // One that isn't running yet wants to find it free later.
+            if read_ip(p.wanted_ip) is .Some(ip) { taken.insert(ip, true) }
+        }
+    }
+    let block = network.block
+    if read_block(network.saved.range) is .Some((_, range)) { block = range }
+    let ip = block.start
+    while ip <= block.last() {
+        // The first address of a network stands for itself, and the last for everyone in it.
+        if ip != network.block.start && ip != network.block.last() && !taken.contains(ip) { return ip }
+        if ip == 0xffffffff { break }
+        ip += 1
+    }
+    fail problem(403, "no available IPv4 addresses on this network's address pools: ${network.saved.name} (${network.saved.id})")
+}

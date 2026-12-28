@@ -1,0 +1,306 @@
+namespace engine
+
+// How much space things take. That means looking at every file, so a process of ours does it while the
+// client waits.
+
+/// What someone wants to know, or to do, that needs sizes.
+enum Sizing {
+    /// `docker ps -s`, and what else they asked for.
+    List { asked: http1.Target, ids: Vec<str> }
+    /// `docker inspect -s`
+    Inspect { container: u64, id: str }
+    /// `docker system df`. The containers come first.
+    Everything { wanted: Kinds, ids: Vec<str>, volumes: Vec<str> }
+    /// Volumes that are gone. Their files are still in the trash.
+    Volumes { names: Vec<str> }
+    /// Containers to remove.
+    Containers { ids: Vec<str> }
+}
+
+/// Which things someone wants to know about.
+@derive(Copy)
+struct Kinds {
+    containers: bool
+    images: bool
+    volumes: bool
+    builds: bool
+    /// Clients that say this know the newer form of the answer, and only want that.
+    newer: bool
+}
+
+/// Finds out how much is in some folders, and goes on from there.
+fn Engine.measure(mut e: Engine, n: u64, folders: Vec<str>, move what: Sizing) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if folders.is_empty() { e.measured(n, what, [], "") } else { e.start_job(n, [SELF, "measure"], std.json.encode(folders), [], .Measure { what })? }
+}
+
+fn Engine.measured(mut e: Engine, n: u64, what: Sizing, sizes: Vec<u64>, failure: str) needs { std.sys.Host, linux.Sys } {
+    // Containers that nobody waits for any more should still go.
+    if n == NOBODY && !(what is .Containers { .. }) { return }
+    if !failure.is_empty() {
+        if n != NOBODY { e.refuse(n, problem(500, failure)) }
+        return
+    }
+    let got = try {
+        match what {
+            .List { asked, ids } => e.respond(n, 200, std.json.encode(e.lines_with_sizes(e.list_containers(asked)?, ids, sizes)))
+            .Inspect { container, id } => {
+                if e.containers[container].gone || e.containers[container].saved.id != id { fail problem(404, "No such container: $id") }
+                let facts = e.container_facts(container)
+                facts.size_rw = .Some(sizes[0])
+                facts.size_root_fs = .Some(sizes[0] + size_of(e.containers[container].saved.layers))
+                e.respond(n, 200, std.json.encode(facts))
+            }
+            .Everything { wanted, ids, volumes } => {
+                let rest = std.json.encode(e.disk_use(wanted, ids, volumes, sizes)?)
+                if !wanted.builds {
+                    e.respond(n, 200, rest)
+                } else if e.builder.container == NOWHERE {
+                    e.respond(n, 200, CacheUse.of([]).add_to(rest, wanted.newer))
+                } else {
+                    e.ask_builder(n, "cache-use", std.json.encode(CacheUseJob { rest, newer: wanted.newer }))?
+                }
+            }
+            .Volumes { names } => {
+                let sum: u64 = 0
+                for size in sizes { sum += size }
+                e.event("volume", "prune", "", [("reclaimed", "$sum")])
+                e.respond(n, 200, std.json.encode(Pruned { volumes_deleted: names.clone(), space_reclaimed: sum }))
+            }
+            .Containers { ids } => {
+                let out = ContainersPruned { containers_deleted: [], space_reclaimed: 0 }
+                for i in 0..ids.len() {
+                    // Someone may have started it meanwhile.
+                    let c = e.find_container(ids[i]) ?? continue
+                    if !e.containers[c].is_idle() { continue }
+                    e.remove_container(c)
+                    out.containers_deleted.push(ids[i].clone())
+                    out.space_reclaimed += sizes[i]
+                }
+                e.event("container", "prune", "", [("reclaimed", "${out.space_reclaimed}")])
+                if n != NOBODY { e.respond(n, 200, std.json.encode(out)) }
+            }
+        }
+    }
+    if got is .Err(p) { e.refuse(n, p) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct ContainersPruned { containers_deleted: Vec<str>, space_reclaimed: u64 }
+
+fn Container.is_idle(c: Container) -> bool { !c.state.is_live() && c.state != .Restarting && c.state != .Making }
+
+fn written_folder(id: str) -> str { "${container_folder(id)}/upper" }
+
+priv fn Engine.lines_with_sizes(e: Engine, lines: Vec<ContainerLine>, ids: Vec<str>, sizes: Vec<u64>) -> Vec<ContainerLine> needs { std.sys.Fs } {
+    let known: Map<str, u64> = Map.new()
+    for i in 0..ids.len() { let _ = known.put(ids[i].clone(), sizes[i]) }
+    let out: Vec<ContainerLine> = []
+    for l in lines {
+        let line = l.clone()
+        let written = known.get(line.id) ?? 0
+        let c = e.find_container(line.id) ?? continue
+        line.size_rw = .Some(written)
+        line.size_root_fs = .Some(written + size_of(e.containers[c].saved.layers))
+        out.push(line)
+    }
+    out
+}
+
+/// Lists containers with how much they wrote.
+fn Engine.list_with_sizes(mut e: Engine, n: u64, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let ids: Vec<str> = []
+    let folders: Vec<str> = []
+    for l in e.list_containers(t)? {
+        ids.push(l.id.clone())
+        folders.push(written_folder(l.id))
+    }
+    e.measure(n, folders, .List { asked: t.clone(), ids })?
+}
+
+/// Removes the containers that don't run.
+fn Engine.prune_containers(mut e: Engine, n: u64, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let wanted = Pruning.read(read_filters(t.value("filters"))?)?
+    let ids: Vec<str> = []
+    let folders: Vec<str> = []
+    for c in e.containers {
+        if !c.is_visible() || !c.is_idle() || !wanted.takes(c.saved.created, c.saved.setup.labels) { continue }
+        ids.push(c.saved.id.clone())
+        folders.push(written_folder(c.saved.id))
+    }
+    e.measure(n, folders, .Containers { ids })?
+}
+
+/// Which of the things that nobody uses to remove.
+struct Pruning {
+    labels: Vec<str>
+    without: Vec<str>
+    /// Only what's older than this.
+    until: Option<i64>
+}
+
+/// Reads the filters that all kinds of pruning have.
+fn Pruning.read(filters: Vec<(str, Vec<str>)>) -> Pruning needs { std.sys.Clock } fails { Problem } {
+    let out = Pruning { labels: [], without: [], until: .None }
+    for (name, values) in filters {
+        for v in values {
+            match name {
+                "label" => out.labels.push(v.clone())
+                "label!" => out.without.push(v.clone())
+                "until" => {
+                    if out.until.is_some() { fail problem(400, "more than one until filter specified") }
+                    out.until = .Some(read_age(v) ?? fail problem(400, "invalid value for \"until\": $v"))
+                }
+                _ => fail problem(400, "invalid filter '$name'")
+            }
+        }
+    }
+    out
+}
+
+fn Pruning.takes(p: Pruning, created: i64, labels: Map<str, str>) -> bool {
+    for l in p.labels { if !has_label(labels, l) { return false } }
+    for l in p.without { if has_label(labels, l) { return false } }
+    created <= (p.until ?? return true)
+}
+
+/// Starts to work out what `docker system df` shows.
+fn Engine.start_disk_use(mut e: Engine, n: u64, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let all = t.value("type").is_empty()
+    let wanted = Kinds { containers: all, images: all, volumes: all, builds: all, newer: t.is_on("verbose") }
+    for (name, value) in t.query {
+        if name != "type" { continue }
+        match value {
+            "container" => wanted.containers = true
+            "image" => wanted.images = true
+            "volume" => wanted.volumes = true
+            "build-cache" => wanted.builds = true
+            "" => {}
+            _ => fail problem(400, "unknown object type: $value")
+        }
+    }
+    let ids: Vec<str> = []
+    let volumes: Vec<str> = []
+    let folders: Vec<str> = []
+    for c in e.containers {
+        if !wanted.containers || !c.is_visible() { continue }
+        ids.push(c.saved.id.clone())
+        folders.push(written_folder(c.saved.id))
+    }
+    for name in e.volumes.keys() {
+        if !wanted.volumes { continue }
+        volumes.push(name.clone())
+        folders.push(volume_files(name))
+    }
+    e.measure(n, folders, .Everything { wanted, ids, volumes })?
+}
+
+/// What `docker system df` shows: what there is of each kind, and how much of it nothing uses. The second
+/// half says the same for older clients.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+priv struct DiskUse {
+    @std.Json(omit_empty: true)
+    image_usage: Option<ImagesUse>
+    @std.Json(omit_empty: true)
+    container_usage: Option<ContainersUse>
+    @std.Json(omit_empty: true)
+    volume_usage: Option<VolumesUse>
+    @std.Json(omit_empty: true)
+    layers_size: Option<u64>
+    @std.Json(omit_empty: true)
+    images: Option<Vec<ImageLine>>
+    @std.Json(omit_empty: true)
+    containers: Option<Vec<ContainerLine>>
+    @std.Json(omit_empty: true)
+    volumes: Option<Vec<VolumeFacts>>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct ImagesUse { active_count: u64, items: Vec<ImageLine>, reclaimable: u64, total_count: u64, total_size: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct ContainersUse { active_count: u64, items: Vec<ContainerLine>, reclaimable: u64, total_count: u64, total_size: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct VolumesUse { active_count: u64, items: Vec<VolumeFacts>, reclaimable: u64, total_count: u64, total_size: u64 }
+
+priv fn Engine.disk_use(e: Engine, wanted: Kinds, ids: Vec<str>, volumes: Vec<str>, sizes: Vec<u64>) -> DiskUse needs { std.sys.Host } fails { Problem } {
+    let out: DiskUse = std.Default.default()
+    if wanted.images {
+        let use = e.images_use()?
+        if !wanted.newer {
+            out.layers_size = .Some(use.total_size)
+            out.images = .Some(use.items.clone())
+        }
+        out.image_usage = .Some(use)
+    }
+    if wanted.containers {
+        let all = http1.Target { path: [], query: [("all", "1")] }
+        let use = ContainersUse { active_count: 0, items: e.lines_with_sizes(e.list_containers(all)?, ids, sizes), reclaimable: 0, total_count: 0, total_size: 0 }
+        for l in use.items {
+            let size = l.size_rw ?? 0
+            use.total_count += 1
+            use.total_size += size
+            if l.state is "running" | "paused" | "restarting" { use.active_count += 1 } else { use.reclaimable += size }
+        }
+        if !wanted.newer { out.containers = .Some(use.items.clone()) }
+        out.container_usage = .Some(use)
+    }
+    if wanted.volumes {
+        let use = VolumesUse { active_count: 0, items: [], reclaimable: 0, total_count: 0, total_size: 0 }
+        for i in 0..volumes.len() {
+            let v = e.volumes.get(volumes[i]) ?? continue
+            let users = e.users_of(volumes[i]).len()
+            // The Mac's files don't take space here, and neither do those in memory.
+            let kept = (v.saved.backing() ?? .Disk) is .Disk
+            let size = if kept { sizes[ids.len() + i] } else { 0 }
+            let facts = v.saved.facts()
+            facts.usage_data = .Some(VolumeUse { size: if kept { size.cast_signed() } else { -1 }, ref_count: users })
+            use.items.push(facts)
+            use.total_count += 1
+            use.total_size += size
+            if users > 0 { use.active_count += 1 } else { use.reclaimable += size }
+        }
+        if !wanted.newer { out.volumes = .Some(use.items.clone()) }
+        out.volume_usage = .Some(use)
+    }
+    out
+}
+
+/// For each layer, how many images have it.
+fn Engine.layer_users(e: Engine) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in e.images {
+        for l in i.all_layers() { out.insert(l.clone(), (out.lookup(l) ?? 0) + 1) }
+    }
+    out
+}
+
+/// How much of an image is in others too.
+fn shared_size(i: Image, users: Map<str, u64>) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for l in i.all_layers() { if (users.get(l) ?? 0) > 1 { sum += layer_size(l) } }
+    sum
+}
+
+priv fn Engine.images_use(e: Engine) -> ImagesUse needs { std.sys.Host } fails { Problem } {
+    let users = e.layer_users()
+    let out = ImagesUse { active_count: 0, items: [], reclaimable: 0, total_count: 0, total_size: 0 }
+    for i in e.images {
+        let line = e.image_line(i, read_config(i)?, false)
+        // This is about our disk, and we only keep what was in the packed layers.
+        let (_, unpacked) = i.sizes()
+        line.size = unpacked
+        let shared = shared_size(i, users)
+        line.shared_size = shared.cast_signed()
+        out.total_count += 1
+        if line.containers > 0 { out.active_count += 1 } else { out.reclaimable += unpacked - std.num.min(shared, unpacked) }
+        out.items.push(line)
+    }
+    for layer in users.keys() { out.total_size += layer_size(layer) }
+    out
+}

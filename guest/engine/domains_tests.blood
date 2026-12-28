@@ -1,0 +1,53 @@
+namespace engine
+
+fn listens(port: u16) -> linux.Listener { linux.Listener { protocol: linux.TCP, port, local: false, at: 0 } }
+fn listens_inside(port: u16) -> linux.Listener { linux.Listener { protocol: linux.TCP, port, local: true, at: 0 } }
+
+fn door(all: Vec<linux.Listener>, known: Vec<u16>, wanted: u16, secure: bool) -> str {
+    match (try choose_door(all, 7, known, wanted, secure)) {
+        .Ok(port) => "$port"
+        .Err(p) => p.why
+    }
+}
+
+test "the port that a browser means" {
+    assert door([listens(9000), listens(80), listens(443)], [9000], 0, false) == "80"
+    assert door([listens(9000), listens(80), listens(443)], [], 0, true) == "443"
+    assert door([listens(9000), listens(80)], [], 0, true) == "80"
+    assert door([listens(9000), listens(5000)], [], 0, false) == "5000"
+    assert door([listens(9000), listens(5000)], [9000], 0, false) == "9000"
+    // RabbitMQ has five of them.
+    assert door([listens(4369), listens(5672), listens(15672), listens(25672)], [4369, 5672, 15672, 25672], 0, false) == "15672"
+    // A debugger comes after the program itself, but it's better than nothing.
+    assert door([listens(3000), listens(22)], [22], 0, false) == "3000"
+    assert door([listens(9229)], [], 0, false) == "9229"
+    assert door([listens(80), listens(8081)], [], 8081, true) == "8081"
+    assert door([listens(80)], [], 8081, false) == "Nothing in NAME listens on port 8081, which its label asks for."
+    assert door([], [80], 0, false) == "Nothing in NAME listens on a port yet."
+    assert door([listens(443)], [], 0, false).starts_with("NAME only has a port for HTTPS")
+    assert door([listens_inside(3000)], [], 0, false).contains("port 3000 in NAME only listens on 127.0.0.1")
+    // One that listens on the container's address, and one on an address that isn't this one.
+    assert door([linux.Listener { at: 8, ..listens(80) }, linux.Listener { at: 7, ..listens(81) }], [], 0, false) == "81"
+    assert door([linux.Listener { protocol: linux.UDP, ..listens(80) }], [], 0, false) == "Nothing in NAME listens on a port yet."
+}
+
+test "which names are ours to give" {
+    for name in ["web.vial.local", "my_db-1.shop.vial.local", "app.local", "a.b.c.d.local"] { assert is_domain(name) }
+    for name in ["vial.local", "local", ".local", "web..local", "web.local.", "www.example.com", "a b.local", "\u{fc}ber.local", "a/b.local", ""] { assert !is_domain(name) }
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert long.len() == 64 && !is_domain("$long.local") && is_domain("${long[1..64]}.local")
+}
+
+test "the ports for local domains are in Linux's options" {
+    assert Domains.new("quiet vial.domains=80,443 ro\n").ports == [80, 443]
+    assert !Domains.new("quiet ro").are_on()
+}
+
+test "an answer among questions" {
+    let said = std.bytes.Bytes.new()
+    said.push_str("find 5 plain web.vial.local\nok 11\nno 1 in-use\ndoors 80=yes 4")
+    assert take_answer(mut said, 1) == .Some("in-use")
+    assert std.text.from_utf8_lossy(said.view_of()) == "find 5 plain web.vial.local\nok 11\ndoors 80=yes 4"
+    assert take_answer(mut said, 2) is .None
+    assert take_answer(mut said, 11) == .Some("")
+}

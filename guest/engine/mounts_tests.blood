@@ -1,0 +1,87 @@
+namespace engine
+
+fn bind(text: str) -> str {
+    match (try read_bind(text, "")) {
+        .Ok(a) => {
+            let m = a.mount
+            "${m.kind} ${a.volume.name}${m.source} at ${m.at} ${m.mode}${if m.writable { "" } else { " protected" }}${if m.bare { " bare" } else { "" }}"
+        }
+        .Err(p) => p.why.clone()
+    }
+}
+
+test "what -v asks for" {
+    assert bind("shop:/data") == "volume shop at /data z"
+    assert bind("shop:/data/../x/:ro,nocopy") == "volume shop at /x ro,nocopy protected bare"
+    assert bind("/Users/me/:/x:cached") == "bind /Users/me at /x cached"
+    assert bind("/only") == "volume  at /only z"
+    // Docker's own words.
+    assert bind("a:b") == "invalid volume specification: 'a:b': invalid mount config for type \"volume\": invalid mount path: 'b' mount path must be absolute"
+    assert bind("/x:/") == "invalid volume specification: '/x:/': invalid mount config for type \"bind\": invalid specification: destination can't be '/'"
+    assert bind("a:/b:rprivate").ends_with("field BindOptions must not be specified")
+    assert bind("/a:/b:nocopy").ends_with("field VolumeOptions must not be specified")
+    assert bind("a:/b:ro,rw") == "invalid mode: ro,rw" && bind("a:/b:zz") == "invalid mode: zz" && bind("a:/b:,") == "invalid mode: ,"
+    for bad in ["", ":/x", "a:/b:ro:rw", "/a:ro"] { assert bind(bad) == "invalid volume specification: '$bad'" }
+}
+
+fn mount(text: str) -> str fails { std.json.Bad } {
+    let setup = oci.read_json<MountSetup>(text)?
+    match (try setup.read()) {
+        .Ok(a) => {
+            let m = a.mount
+            "${m.name}${m.source}${a.volume.name} at ${m.at} ${m.part} ${joined(m.options, ",")}${if m.writable { "" } else { " protected" }}${if m.expected { " expected" } else { "" }}"
+        }
+        .Err(p) => p.why.clone()
+    }
+}
+
+test "what --mount asks for" {
+    assert mount(r#"{"Type":"bind","Source":"/a/","Target":"/b","ReadOnly":true}"#)? == "/a at /b   protected expected"
+    assert mount(r#"{"Type":"bind","Source":"/a","Target":"/b","BindOptions":{"CreateMountpoint":true}}"#)? == "/a at /b  "
+    assert mount(r#"{"Type":"volume","Source":"v","Target":"/b","VolumeOptions":{"Subpath":"in/here"}}"#)? == "v at /b in/here "
+    assert mount(r#"{"Type":"tmpfs","Target":"/b","TmpfsOptions":{"SizeBytes":4096,"Mode":1023,"Options":[["noexec"],["nr_inodes","5"]]}}"#)? == " at /b  size=4096,mode=1777,noexec,nr_inodes=5"
+    assert mount(r#"{"Type":"image","Source":"i","Target":"/b"}"#)? == "i at /b   protected"
+    let wrong = "invalid mount config for type"
+    assert mount(r#"{"Target":"/b"}"#)? == "$wrong \"\": mount type unknown"
+    assert mount(r#"{"Type":"volume","Source":"v","Target":"/b","VolumeOptions":{"Subpath":"a/../../x"}}"#)? == "$wrong \"volume\": subpath must be a relative path within the volume"
+    assert mount(r#"{"Type":"volume","Source":"v","Target":"/b","TmpfsOptions":{}}"#)? == "$wrong \"volume\": field TmpfsOptions must not be specified"
+    assert mount(r#"{"Type":"bind","Target":"/b"}"#)? == "$wrong \"bind\": field Source must not be empty"
+    assert mount(r#"{"Type":"tmpfs","Source":"x","Target":"/b"}"#)? == "$wrong \"tmpfs\": field Source must not be specified"
+}
+
+test "mounts in the order that works" {
+    let usual: Vec<oci.Mount> = [oci.new_mount("/proc", "proc", "proc"), oci.new_mount("/dev", "tmpfs", "tmpfs"), oci.new_mount("/dev/pts", "devpts", "devpts"), oci.new_mount("/etc/hosts", "bind", "/h")]
+    let own: Vec<oci.Mount> = [oci.new_mount("/a/b/c", "bind", "1"), oci.new_mount("/z", "bind", "2"), oci.new_mount("/a/b", "bind", "3"), oci.new_mount("/etc/hosts", "bind", "4")]
+    let got: Vec<str> = []
+    for m in merge_mounts(usual, own) { got.push("${m.destination}=${m.source}") }
+    assert joined(got, " ") == "/proc=proc /dev=tmpfs /dev/pts=devpts /z=2 /a/b=3 /etc/hosts=4 /a/b/c=1"
+    // Someone who brings all devices doesn't want ours in there.
+    assert merge_mounts(usual, [oci.new_mount("/dev", "bind", "/dev")]).len() == 3
+}
+
+fn backing(options: str) -> str fails { std.json.Bad } {
+    let setup = oci.read_json<VolumeSetup>("{\"DriverOpts\":$options}")?
+    match (try read_backing("v", setup.driver_opts)) {
+        .Ok(.Disk) => "disk"
+        .Ok(.Memory { options: how }) => "memory $how"
+        .Ok(.Mac { path }) => "mac $path"
+        .Err(p) => p.why.clone()
+    }
+}
+
+test "where a volume keeps its files" {
+    assert backing("null")? == "disk" && backing("{}")? == "disk"
+    assert backing(r#"{"type":"tmpfs","device":"tmpfs","o":"size=1m,uid=5"}"#)? == "memory size=1m,uid=5"
+    assert backing(r#"{"type":"none","device":"/a/../b/","o":"ro,bind"}"#)? == "mac /b"
+    assert backing(r#"{"o":"bind"}"#)? == "create v: missing required option: \"device\""
+    assert backing(r#"{"type":"tmpfs"}"#)? == "create v: missing required option: \"device\""
+    assert backing(r#"{"other":"1"}"#)? == "create v: invalid option: \"other\""
+    assert backing(r#"{"type":"nfs","device":":/x","o":"addr=1.2.3.4"}"#)? == "Vial doesn't support volumes of type nfs yet"
+}
+
+test "paths that stand for the VM's own" {
+    assert is_place_of_mac("/Users/me/x") && is_place_of_mac("/tmp") && !is_place_of_mac("/etc/pihole") && !is_place_of_mac("/Usersx")
+    assert own_place("/var/run/docker.sock") == .Some(SOCKET) && own_place("/Users/me/.docker/run/docker.sock") == .Some(SOCKET)
+    assert own_place("/data/app") is .None && own_place("/var/lib/docker/volumes/a/_data") == .Some("/var/lib/docker/volumes/a/_data")
+    assert own_place("/dev/null") == .Some("/dev/null") && own_place("/devices") is .None && own_place("/Users") is .None
+}

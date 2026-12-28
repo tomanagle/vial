@@ -1,0 +1,210 @@
+namespace engine
+
+// A new volume starts with what the image has at the place where the container sees it. This also
+// decides who owns it, which many images count on.
+
+/// What the copying process gets to do.
+@derive(std.Json)
+struct FillJob {
+    /// The image, with the bottom layer first.
+    layers: Vec<str>
+    folders: Vec<Filling>
+}
+
+@derive(std.Json)
+struct Filling { from: str, to: str }
+
+/// Prepares the empty volumes of a new container. If there's much to do, the client has to wait for
+/// that, and this returns true.
+fn Engine.fill_volumes(mut e: Engine, n: u64, c: u64) -> bool needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let saved = e.containers[c].saved
+    let folders: Vec<Filling> = []
+    if saved.machine { folders.push(Filling { from: "/", to: machine_root(saved.id) }) }
+    for m in saved.mounts {
+        if m.kind != "volume" || m.bare || !m.part.is_empty() { continue }
+        let v = e.volumes.lookup(m.name) ?? continue
+        let to = match v.saved.backing()? {
+            .Disk => volume_files(m.name)
+            .Mac { path } => place_in_vm(path)?
+            // It's gone again before a container uses it.
+            .Memory { .. } => continue
+        }
+        folders.push(Filling { from: m.at.clone(), to })
+    }
+    if folders.is_empty() { return false }
+    let job = FillJob { layers: saved.layers.clone(), folders: [] }
+    let root = open_image(saved.layers) ?? fail problem(500, "could not open the image")
+    let got = try {
+        for f in folders {
+            // Without anything to copy, that's quicker than starting a process.
+            if fill(root, f, true)? { job.folders.push(f.clone()) }
+        }
+    }
+    let _ = linux.Sys.close(root)
+    if got is .Err(p) { fail p }
+    if job.folders.is_empty() { return false }
+    e.start_job(n, [SELF, "fill"], std.json.encode(job), [], .Fill { container: c })?
+    true
+}
+
+/// The volumes of a new container are ready, or they can't be.
+fn Engine.volumes_filled(mut e: Engine, c: u64, client: u64, why: str) needs { std.sys.Host, linux.Sys } {
+    let failure = why.clone()
+    if failure.is_empty() && e.containers[c].saved.machine {
+        let got = try furnish(e.containers[c].saved)
+        if got is .Err(p) { failure = p.why }
+        // It has all of the image now, so that can go.
+        e.containers[c].saved.layers = []
+        e.unused = true
+    }
+    if failure.is_empty() {
+        e.container_made(c)
+        if client != NOBODY { e.tell_made(client, c) }
+        return
+    }
+    e.containers[c].takes_volumes = true
+    e.remove_container(c)
+    if client != NOBODY { e.refuse(client, problem(500, failure)) }
+}
+
+/// Does the copying, in a process of its own.
+fn fill_all() needs { linux.Sys } fails { Problem } {
+    let job = read_job<FillJob>()?
+    let _ = linux.Sys.umask(0)
+    let root = open_image(job.layers) ?? fail problem(500, "could not open the image")
+    for f in job.folders {
+        let _ = fill(root, f, false)?
+        // Whoever asked for it hears that it's there.
+        let to = linux.open(f.to, linux.O_DIRECTORY) ?? fail problem(500, "could not open ${f.to}")
+        let _ = linux.Sys.sync_disk(to) ?? fail problem(500, "could not save ${f.to}")
+    }
+}
+
+/// An image's files, as a container would see them.
+fn open_image(layers: [str]) -> i32 needs { linux.Sys } fails { std.os.Errno } {
+    let options: Vec<(str, Option<str>)> = [("source", .Some("overlay"))]
+    for path in stack(layers) { options.push(("lowerdir+", .Some(path.clone()))) }
+    options.push(("lowerdir+", .Some(NO_FILES)))
+    linux.new_filesystem("overlay", options, linux.READ_ONLY)?
+}
+
+/// Copies one folder, if the image has it and there's nothing in the volume yet. With `only_empty`, it
+/// returns true for a folder that has something in it, and leaves that to a later call.
+fn fill(root: i32, f: Filling, only_empty: bool) -> bool needs { linux.Sys } fails { Problem } {
+    let from = linux.open_in(root, f.from, linux.O_DIRECTORY) ?? return false
+    defer { let _ = linux.Sys.close(from) }
+    let got = try {
+        let to = linux.open(f.to, linux.O_DIRECTORY)?
+        defer { let _ = linux.Sys.close(to) }
+        if !linux.is_empty_folder(to)? { return false }
+        if only_empty && !linux.is_empty_folder(from)? { return true }
+        // `is_empty_folder` read some of it.
+        let start = linux.open_in(root, f.from, linux.O_DIRECTORY)?
+        defer { let _ = linux.Sys.close(start) }
+        let top = linux.open(f.to, linux.O_PATH | linux.O_DIRECTORY)?
+        defer { let _ = linux.Sys.close(top) }
+        let copier = Copier { top, known: Map.new() }
+        copier.copy_folder(start, to, std.bytes.Bytes.new())?
+    }
+    if got is .Err(why) { fail problem(500, "could not copy ${f.from} from the image to ${f.to}: ${std.sys.io_of(why.code, "").kind.message()}") }
+    false
+}
+
+/// Copies files with everything that belongs to them.
+struct Copier {
+    top: i32
+    /// Where files with several names went first, by where they came from.
+    known: Map<(u64, u64), std.bytes.Bytes>
+}
+
+/// `path` is where `to` is, below the top.
+priv fn Copier.copy_folder(mut c: Copier, from: i32, to: i32, path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    for name in linux.list_folder(from)? {
+        let at = path.clone()
+        if !at.is_empty() { at.push_byte('/') }
+        at.push_bytes(name.view_of())
+        c.copy_entry(from, to, name.view_of(), at)?
+    }
+    let facts = linux.look_at(from, "")?
+    dress_like(from, to, facts)?
+}
+
+priv fn Copier.copy_entry(mut c: Copier, from: i32, to: i32, name: [u8], path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    let facts = linux.look_at(from, name)?
+    let kind = facts.mode & linux.S_IFMT
+    if kind == linux.S_IFDIR {
+        let _ = linux.Sys.mkdir(to, linux.ended(name)?.view_of(), 0o700)?
+        let source = linux.open_below(from, name, linux.O_DIRECTORY | O_NOFOLLOW)?
+        defer { let _ = linux.Sys.close(source) }
+        let target = linux.open_below(to, name, linux.O_DIRECTORY | O_NOFOLLOW)?
+        defer { let _ = linux.Sys.close(target) }
+        c.copy_folder(source, target, path)?
+        return
+    }
+    if facts.names > 1 {
+        if c.known.lookup(facts.place) is .Some(first) {
+            linux.link_file(c.top, first.view_of(), to, name)?
+            return
+        }
+        c.known.insert(facts.place, path.clone())
+    }
+    if kind == linux.S_IFREG {
+        let source = linux.open_below(from, name, O_NOFOLLOW)?
+        defer { let _ = linux.Sys.close(source) }
+        let target = linux.create_file(to, name, 0o600)?
+        defer { let _ = linux.Sys.close(target) }
+        if facts.size > 0 { linux.copy_content(source, target)? }
+        dress_like(source, target, facts)?
+        return
+    }
+    let text = linux.ended(name)?
+    let _ = if kind == linux.S_IFLNK {
+        linux.Sys.symlink(linux.ended(linux.link_target(from, name)?.view_of())?.view_of(), to, text.view_of())?
+    } else {
+        linux.Sys.mknod(to, text.view_of(), facts.mode, facts.device)?
+    }
+    let no_follow: i32 = 0x100
+    let _ = linux.Sys.chown(to, text.view_of(), facts.uid, facts.gid, no_follow)?
+    linux.set_time(to, name, facts.seconds, facts.nanoseconds)?
+}
+
+/// Gives an open file the owner, rights and times of another.
+priv fn dress_like(from: i32, to: i32, facts: linux.Facts) needs { linux.Sys } fails { std.os.Errno } {
+    let _ = linux.Sys.chown_open(to, facts.uid, facts.gid)?
+    let _ = linux.Sys.chmod_open(to, facts.mode & 0o7777)?
+    for (name, value) in linux.attributes(from)? {
+        if name == "security.capability" || name.starts_with("user.") { linux.set_attribute(to, name, value.view_of())? }
+    }
+    linux.set_time(to, "", facts.seconds, facts.nanoseconds)?
+}
+
+/// Writes how many bytes are in the files of each folder. 0 stands for one that isn't there.
+fn measure_all() needs { linux.Sys } fails { Problem } {
+    let out: Vec<u64> = []
+    for path in read_job<Vec<str>>()? {
+        let total: u64 = 0
+        if (try linux.open(path, linux.O_DIRECTORY)) is .Ok(folder) {
+            let seen: Map<(u64, u64), bool> = Map.new()
+            let _ = (try measure(folder, mut seen, mut total)).ok()
+            let _ = linux.Sys.close(folder)
+        }
+        out.push(total)
+    }
+    tell(std.json.encode(out))
+}
+
+priv fn measure(folder: i32, mut seen: Map<(u64, u64), bool>, mut total: u64) needs { linux.Sys } fails { std.os.Errno } {
+    for name in linux.list_folder(folder)? {
+        let facts = linux.look_at(folder, name.view_of()) ?? continue
+        if facts.is_folder() {
+            let inner = linux.open_below(folder, name.view_of(), linux.O_DIRECTORY | O_NOFOLLOW) ?? continue
+            let _ = (try measure(inner, mut seen, mut total)).ok()
+            let _ = linux.Sys.close(inner)
+        } else {
+            // A file with more names only counts once.
+            if facts.names > 1 && seen.contains(facts.place) { continue }
+            if facts.names > 1 { seen.insert(facts.place, true) }
+            total += facts.size
+        }
+    }
+}

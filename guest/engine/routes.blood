@@ -1,0 +1,422 @@
+namespace engine
+
+/// Does what a request asks for. The answer may come later: then the client's `doing` says what it's
+/// waiting for.
+fn Engine.answer(mut e: Engine, n: u64, r: http1.Request, body: std.bytes.Bytes) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let t = http1.Target.parse(r.target) ?? fail problem(400, "that isn't a valid path")
+    let path = t.path.clone()
+    if path[0].len() > 1 && path[0].starts_with("v") && is_digit(path[0].byte(1)) { check_version(path.remove(0) ?? "")? }
+    if path.is_empty() { fail problem(404, "page not found") }
+    if path[0] == "_ping" {
+        e.ping(n, r.method == "HEAD")
+        return
+    }
+    // People can still look, and end what takes too long.
+    let ends = path.len() == 3 && path[0] == "containers" && path[2] is "kill" | "stop" | "wait"
+    if e.stopping && r.method != "GET" && !ends { fail problem(503, "Vial is stopping") }
+    if path.len() > 2 && path[0] == "vial" && path[1] == "machines" {
+        for _ in 0..2 { let _ = path.remove(0) ?? "" }
+        e.answer_about_machines(n, r, t, path, body)?
+        return
+    }
+    let rest: Vec<str> = []
+    for i in 1..path.len() { rest.push(path[i].clone()) }
+    match "${r.method} ${path[0]}" {
+        "GET version" => e.respond(n, 200, std.json.encode(version_facts()))
+        "GET events" => e.start_events(n, t)?
+        "GET info" => e.respond(n, 200, std.json.encode(e.system_facts()))
+        "GET system" if rest.len() == 1 && rest[0] == "df" => e.start_disk_use(n, t)?
+        "GET containers" | "HEAD containers" | "POST containers" | "PUT containers" | "DELETE containers" => e.answer_about_containers(n, r, t, rest, body)?
+        "GET exec" | "POST exec" => e.answer_about_execs(n, r, t, rest, body)?
+        "POST auth" if rest.is_empty() => e.check_login(n, body.view_of())?
+        "GET distribution" if rest.len() > 1 && rest[rest.len() - 1] == "json" => {
+            let _ = rest.pop() ?? ""
+            e.describe_image(n, std.text.join(rest, "/"), Login.read(r.fields.get("x-registry-auth") ?? "")?)?
+        }
+        "POST commit" if rest.is_empty() => e.commit(n, t, body.view_of())?
+        "GET images" | "POST images" | "DELETE images" => e.answer_about_images(n, r, t, rest)?
+        "GET networks" | "POST networks" | "DELETE networks" => e.answer_about_networks(n, r, t, rest, body)?
+        "GET volumes" | "POST volumes" | "DELETE volumes" => e.answer_about_volumes(n, r, t, rest, body)?
+        "GET vial" | "POST vial" if !rest.is_empty() && rest[0] == "projects" => {
+            let _ = rest.remove(0) ?? ""
+            e.answer_about_projects(n, r.method, rest)?
+        }
+        "GET vial" if rest.len() == 1 && rest[0] == "domains" => e.respond(n, 200, std.json.encode(e.domains_view()))
+        "GET vial" if rest.len() == 1 && rest[0] == "overview" => e.respond(n, 200, std.json.encode(e.overview()))
+        "GET vial" if rest.len() == 1 && rest[0] == "uses" => e.respond(n, 200, std.json.encode(e.uses()))
+        "POST vial" => e.answer_to_us(n, rest, body)?
+        "POST build" if rest.is_empty() => e.start_build(n, r, t)?
+        "POST build" if rest.len() == 1 && rest[0] == "prune" => e.prune_builder(n, t)?
+        "POST build" if rest.len() == 1 && rest[0] == "cancel" => {
+            if t.value("id").is_empty() { fail problem(400, "build ID not provided") }
+            e.cancel_build(t.value("id"))
+            e.respond(n, 200, "")
+        }
+        "POST grpc" | "POST session" => e.connect_to_builder(n, r)?
+        "GET services" | "GET tasks" | "GET nodes" | "GET secrets" | "GET configs" | "GET plugins" => {
+            // `docker inspect` goes through all of these to find a name.
+            if rest.is_empty() { fail unknown(r.method, t) }
+            fail problem(404, "No such object: ${rest[0]}")
+        }
+        _ => fail unknown(r.method, t)
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Docker has more to ask for than we answer so far.
+fn unknown(method: str, t: http1.Target) -> Problem {
+    let path = ""
+    for p in t.path { path.push("/$p") }
+    problem(501, "Vial doesn't support $method $path yet")
+}
+
+/// Clients start each path with the version of the API that they speak, such as `v1.56`.
+fn check_version(text: str) fails { Problem } {
+    let minor = std.num.parse_u64((text.strip_prefix("v1.") ?? "").clone()) ?? fail problem(400, "$text isn't a version of the API")
+    if minor < 40 { fail problem(400, "client version 1.$minor is too old. Minimum supported API version is $OLDEST_VERSION, please upgrade your client to a newer version") }
+    if minor > 56 { fail problem(400, "client version 1.$minor is too new. Maximum supported API version is $API_VERSION") }
+}
+
+priv fn Engine.ping(mut e: Engine, n: u64, only_fields: bool) {
+    let fields = usual_fields()
+    let text = if only_fields { "" } else { "OK" }
+    for (name, value) in [
+        ("Builder-Version", "2"), ("Cache-Control", "no-cache, no-store, must-revalidate"), ("Pragma", "no-cache"), ("Swarm", "inactive")
+        ("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", "${text.len()}")
+    ] { fields.push((name.clone(), value.clone())) }
+    http1.push_response(mut e.clients[n].output, 200, fields)
+    e.clients[n].output.push_str(text)
+    e.answered(n)
+}
+
+fn Engine.answer_about_containers(mut e: Engine, n: u64, r: http1.Request, t: http1.Target, path: Vec<str>, body: std.bytes.Bytes)
+    needs { std.sys.Host, linux.Sys }
+    fails { Problem }
+{
+    if path.len() == 1 && r.method == "GET" && path[0] == "json" {
+        if t.is_on("size") { e.list_with_sizes(n, t)? } else { e.respond(n, 200, std.json.encode(e.list_containers(t)?)) }
+        return
+    }
+    if path.len() == 1 && r.method == "POST" && path[0] == "prune" {
+        e.prune_containers(n, t)?
+        return
+    }
+    if path.len() == 1 && r.method == "POST" && path[0] == "create" {
+        let platform = read_platform(t.value("platform"))?
+        let c = e.create_container(t.value("name"), body.view_of(), platform, .None)?
+        if platform is .None { e.containers[c].warning = e.image_warning(c) }
+        let filling = try e.fill_volumes(n, c)
+        match filling {
+            .Ok(true) => {}
+            .Ok(false) => e.volumes_filled(c, n, "")
+            .Err(p) => e.volumes_filled(c, n, p.why)
+        }
+        return
+    }
+    if path.is_empty() { fail unknown(r.method, t) }
+    let c = e.find_container(path[0])?
+    e.clients[n].container = c
+    e.clients[n].exec = -1
+    let state = e.containers[c].state
+    let id = e.containers[c].saved.id.clone()
+    match "${r.method} ${if path.len() > 1 { path[1].clone() } else { "" }}" {
+        "GET json" => if t.is_on("size") { e.measure(n, [written_folder(id)], .Inspect { container: c, id })? } else { e.respond(n, 200, std.json.encode(e.container_facts(c))) }
+        "GET stats" => e.start_stats(n, c, t)
+        "GET changes" => {
+            let job = ChangesJob { written: written_folder(id), layers: e.containers[c].saved.layers.clone() }
+            let input = std.bytes.Bytes.new()
+            input.push_str(std.json.encode(job))
+            e.lend_client(n, [SELF, "changes"], input, .Answer)?
+        }
+        "POST update" => e.update_container(n, c, body.view_of())?
+        "GET logs" => e.start_logs(n, c, t)?
+        "GET archive" | "HEAD archive" | "PUT archive" | "GET export" => {
+            if r.method == "PUT" { e.need(c) }
+            e.answer_about_files(n, r, t, c, path[0])?
+        }
+        "GET top" => {
+            if state != .Running { fail problem(409, "container $id is not running") }
+            if !t.value("ps_args").is_empty() { fail problem(501, "Vial doesn't support options for ps yet") }
+            e.respond(n, 200, std.json.encode(process_table(cgroup_of(id))))
+            e.container_event(c, "top", [])
+        }
+        "POST start" => {
+            if state == .Running {
+                e.respond(n, 304, "")
+                return
+            }
+            if e.containers[c].visits > 0 {
+                e.containers[c].waits_to_start = true
+            } else if state != .Starting {
+                e.start_container(c)?
+                e.containers[c].pause_ms = RESTART_FIRST
+                e.containers[c].saved.restarts = 0
+            }
+            e.clients[n].doing = .Start
+        }
+        "POST stop" => {
+            if !state.is_live() && state != .Restarting {
+                e.respond(n, 304, "")
+                return
+            }
+            e.end_and_wait(n, c, t, .Stop)?
+        }
+        "POST restart" => {
+            if state.is_live() {
+                e.end_and_wait(n, c, t, .Restart)?
+                return
+            }
+            e.start_container(c)?
+            e.containers[c].starts_over = true
+            e.clients[n].doing = .Start
+        }
+        "POST kill" => {
+            let name = t.value("signal")
+            let signal = if name.is_empty() { linux.SIGKILL } else { signal_number(name) ?? fail problem(400, "invalid signal: $name") }
+            if !state.is_live() { fail problem(409, "cannot kill container: ${path[0]}: container $id is not running") }
+            let (usual, _) = e.stop_terms(c)
+            if signal == linux.SIGKILL {
+                e.end_container(c, signal, -1)
+                e.clients[n].doing = .Stop
+                return
+            }
+            if signal == usual { e.containers[c].ending = true }
+            e.signal_container(c, signal)
+            e.respond(n, 204, "")
+        }
+        "POST pause" | "POST unpause" => {
+            let paused = path[1] == "pause"
+            if state != .Running { fail problem(409, "container $id is not running") }
+            if e.containers[c].paused == paused { fail problem(409, "container $id is ${if paused { "already" } else { "not" }} paused") }
+            e.set_paused(c, paused)
+            if e.containers[c].paused != paused { fail problem(500, "could not ${path[1]} container $id") }
+            e.respond(n, 204, "")
+        }
+        "POST rename" => {
+            let wanted = t.value("name")
+            if wanted.is_empty() { fail problem(400, "Neither old nor new names may be empty") }
+            let old = e.containers[c].saved.name.clone()
+            e.containers[c].saved.name = e.pick_name(wanted)?
+            e.keep(c)
+            e.container_event(c, "rename", [("oldName", "/$old")])
+            e.tell_agent()
+            e.respond(n, 204, "")
+        }
+        "POST wait" => {
+            let condition = t.value("condition")
+            if !(condition is "" | "not-running" | "next-exit" | "removed") { fail problem(400, "invalid condition: \"$condition\"") }
+            e.respond_slowly(n, "application/json", .Wait)
+            e.clients[n].removed = condition == "removed"
+            if condition is "" | "not-running" && !state.is_live() && state != .Restarting {
+                http1.push_piece(mut e.clients[n].output, "{\"StatusCode\":${e.containers[c].saved.exit_code}}\n")
+                e.finish_response(n)
+            }
+        }
+        "POST attach" => {
+            if t.is_on("logs") || !t.is_on("stream") { fail problem(501, "Vial only supports attaching to what a container writes from now on") }
+            if e.containers[c].paused { fail problem(409, "container $id is paused, unpause the container before attach") }
+            let setup = e.containers[c].saved.setup
+            e.clients[n].framed = !setup.tty
+            e.clients[n].sends_input = t.is_on("stdin") && setup.open_stdin
+            e.clients[n].streams = (t.is_on("stdout"), t.is_on("stderr"))
+            if e.clients[n].sends_input { e.need(c) }
+            e.attach(n, r.fields.lists("connection", "upgrade"))
+            e.container_event(c, "attach", [])
+        }
+        "POST resize" => {
+            let (rows, columns) = read_size(t)?
+            e.containers[c].size = (rows, columns)
+            e.container_event(c, "resize", [("height", "$rows"), ("width", "$columns")])
+            if state == .Running { e.resize(e.containers[c].program) }
+            e.respond(n, 200, "")
+        }
+        "POST exec" => {
+            let x = e.create_exec(c, body.view_of())?
+            e.respond(n, 201, "{\"Id\":\"${e.execs[x].id}\"}")
+        }
+        "DELETE " => {
+            e.containers[c].takes_volumes = t.is_on("v")
+            if state.is_live() {
+                if !t.is_on("force") {
+                    fail problem(409, "cannot remove container \"${e.containers[c].saved.name}\": container is running: stop the container before removing or force remove")
+                }
+                e.containers[c].doomed = true
+                e.end_container(c, linux.SIGKILL, -1)
+                e.clients[n].doing = .Remove
+                return
+            }
+            e.remove_container(c)
+            e.respond(n, 204, "")
+        }
+        _ => fail unknown(r.method, t)
+    }
+}
+
+/// Answers the request for a new container.
+fn Engine.tell_made(mut e: Engine, n: u64, c: u64) {
+    let warnings: Vec<str> = []
+    if !e.containers[c].warning.is_empty() { warnings.push(e.containers[c].warning.clone()) }
+    if e.containers[c].terms.mode() is .Host && !e.containers[c].terms.port_bindings.is_empty() { warnings.push("Published ports are discarded when using host network mode") }
+    e.respond(n, 201, std.json.encode(Created { id: e.containers[c].saved.id.clone(), warnings }))
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Created { id: str, warnings: Vec<str> }
+
+/// Ends a container within the time that the request or the container gives it.
+priv fn Engine.end_and_wait(mut e: Engine, n: u64, c: u64, t: http1.Target, doing: Doing) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let (signal, seconds) = e.stop_terms(c)
+    let name = t.value("signal")
+    if !name.is_empty() { signal = signal_number(name) ?? fail problem(400, "invalid signal: $name") }
+    let limit = t.value("t")
+    if !limit.is_empty() { seconds = std.num.parse_i64(limit) ?? fail problem(400, "invalid number of seconds: $limit") }
+    e.containers[c].stops = e.containers[c].state.is_live()
+    e.end_container(c, signal, seconds)
+    if e.containers[c].state.is_live() { e.clients[n].doing = doing } else { e.respond(n, 204, "") }
+}
+
+fn read_size(t: http1.Target) -> (u16, u16) fails { Problem } {
+    let rows = std.num.parse_u16(t.value("h")) ?? fail problem(400, "invalid height: ${t.value("h")}")
+    (rows, std.num.parse_u16(t.value("w")) ?? fail problem(400, "invalid width: ${t.value("w")}"))
+}
+
+/// Tells a program that its terminal has another size now.
+priv fn Engine.resize(mut e: Engine, n: u64) needs { linux.Sys } {
+    let (rows, columns) = e.size_of(n)
+    if e.programs[n].terminal && e.programs[n].output.fd >= 0 { let _ = (try linux.resize_terminal(e.programs[n].output.fd, rows, columns)).ok() }
+}
+
+priv fn Engine.start_logs(mut e: Engine, n: u64, c: u64, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let output = t.is_on("stdout")
+    let errors = t.is_on("stderr")
+    if !output && !errors { fail problem(400, "Bad parameters: you must choose at least one stream") }
+    // Without this, somebody who asks for the last minute would get everything.
+    for name in ["since", "until"] { if read_time(t.value(name)) is .None && !(t.value(name) is "" | "0") { fail problem(400, "invalid value for \"$name\": ${t.value(name)}") } }
+    let framed = !e.containers[c].saved.setup.tty
+    let log = LogReader {
+        fd: -1, at: 0, end: 0, over: false, output, errors, times: t.is_on("timestamps"), follow: t.is_on("follow") && e.containers[c].state.is_live()
+        since: read_time(t.value("since")) ?? 0, until: read_time(t.value("until")) ?? 0
+    }
+    e.respond_slowly(n, if framed { "application/vnd.docker.multiplexed-stream" } else { "application/vnd.docker.raw-stream" }, .Logs)
+    e.clients[n].framed = framed
+    let path = "${container_folder(e.containers[c].saved.id)}/log"
+    // Without a log, it never ran, and there's nothing to show.
+    log.fd = linux.open(path, linux.O_RDONLY) ?? -1
+    if log.fd >= 0 {
+        log.end = (linux.look_at(log.fd, "") ?? fail problem(500, "could not read $path")).size
+        let tail = t.value("tail")
+        if !(tail is "" | "all") { log.at = find_tail(log.fd, log.end, std.num.parse_u64(tail) ?? log.end) }
+    }
+    e.clients[n].log = log
+}
+
+fn Engine.answer_about_execs(mut e: Engine, n: u64, r: http1.Request, t: http1.Target, path: Vec<str>, body: std.bytes.Bytes)
+    needs { std.sys.Host, linux.Sys }
+    fails { Problem }
+{
+    if path.len() != 2 { fail unknown(r.method, t) }
+    let x = e.find_exec(path[0])?
+    match "${r.method} ${path[1]}" {
+        "GET json" => e.respond(n, 200, std.json.encode(e.exec_facts(x)))
+        "POST start" => {
+            let how: ExecStart = if body.is_empty() { std.Default.default() } else { oci.read_json<ExecStart>(body.view_of()) ?? fail problem(400, "invalid exec config") }
+            e.start_exec(n, x, how, r.fields.lists("connection", "upgrade"))?
+        }
+        "POST resize" => {
+            e.execs[x].size = read_size(t)?
+            if e.execs[x].stage == .Running { e.resize(e.execs[x].program) }
+            e.respond(n, 200, "")
+        }
+        // Docker doesn't have this. `vial mcp` ends what takes too long, with everything that it started.
+        "POST kill" => {
+            if e.execs[x].stage == .Running && e.execs[x].pid > 0 {
+                e.need(e.execs[x].container)
+                let _ = linux.Sys.kill(-e.execs[x].pid, linux.SIGKILL)
+            }
+            e.respond(n, 204, "")
+        }
+        _ => fail unknown(r.method, t)
+    }
+}
+
+priv fn Engine.answer_about_images(mut e: Engine, n: u64, r: http1.Request, t: http1.Target, path: Vec<str>)
+    needs { std.sys.Host, linux.Sys }
+    fails { Problem }
+{
+    if path.is_empty() { fail unknown(r.method, t) }
+    if path.len() == 1 && r.method == "GET" && path[0] == "json" {
+        e.respond(n, 200, std.json.encode(e.list_images(t)?))
+        return
+    }
+    if path.len() == 1 && r.method == "POST" && path[0] == "prune" {
+        e.respond(n, 200, std.json.encode(e.prune_images(t)?))
+        return
+    }
+    if path.len() == 1 && r.method == "POST" && path[0] == "create" {
+        if t.value("fromImage").is_empty() {
+            e.import_image(n, r, t)?
+            return
+        }
+        let tag = t.value("tag")
+        let name = t.value("fromImage")
+        if tag.starts_with("sha256:") { name.push("@$tag") } else if !tag.is_empty() { name.push(":$tag") }
+        e.start_pull(n, name, t.value("platform"), Login.read(r.fields.get("x-registry-auth") ?? "")?)?
+        return
+    }
+    if path.len() == 1 && r.method == "GET" && path[0] == "search" {
+        e.search(n, t)?
+        return
+    }
+    if path.len() == 1 && r.method == "GET" && path[0] == "get" {
+        e.save_images(n, t.values("names"), read_platforms(t.values("platform"))?)?
+        return
+    }
+    if path.len() == 1 && r.method == "POST" && path[0] == "load" {
+        let job = LoadJob { size: size_of_body(r)?, quiet: t.value("quiet").is_empty() || t.is_on("quiet"), platforms: read_platforms(t.values("platform"))? }
+        e.lend_with_body(n, [SELF, "load"], std.json.encode(job), .Images)?
+        return
+    }
+    // Names have slashes in them.
+    let ends = if r.method == "DELETE" { path.len() } else { path.len() - 1 }
+    let name = ""
+    for i in 0..ends { name.push("${if i > 0 { "/" } else { "" }}${path[i]}") }
+    if name.is_empty() { fail unknown(r.method, t) }
+    match "${r.method} ${if r.method == "DELETE" { "" } else { path[ends].clone() }}" {
+        "GET json" => {
+            let i = e.find_image(name)?
+            let platform = read_platform(t.value("platform"))?
+            if t.is_on("manifests") && platform is .Some(_) { fail problem(400, "conflicting options: manifests and platform options cannot both be set") }
+            let facts = image_facts(e.images[i], platform)?
+            if t.is_on("manifests") { facts.manifests = e.image_line(e.images[i], read_config(e.images[i])?, true).manifests }
+            e.respond(n, 200, std.json.encode(facts))
+        }
+        "GET get" => e.save_images(n, [name], read_platforms(t.values("platform"))?)?
+        "POST push" => e.push_image(n, name, t.value("tag"), read_platform(t.value("platform"))?, Login.read(r.fields.get("x-registry-auth") ?? "")?)?
+        "GET history" => {
+            let i = e.find_image(name)?
+            e.respond(n, 200, std.json.encode(image_history(e.images[i].choose(read_platform(t.value("platform"))?)?)?))
+        }
+        "POST tag" => {
+            let i = e.find_image(name)?
+            let tag = t.value("tag")
+            let wanted = try oci.Reference.parse(if tag.is_empty() { t.value("repo") } else { "${t.value("repo")}:$tag" })
+            match wanted {
+                .Ok(full) => {
+                    let _ = e.name_image(i, full.full()) ?? fail problem(500, "could not write to the disk")
+                    let id = e.images[i].id.clone()
+                    e.event("image", "tag", id, [("name", full.short())])
+                }
+                .Err(why) => fail problem(400, why.why)
+            }
+            e.respond(n, 201, "")
+        }
+        "DELETE " => {
+            let platforms = t.values("platforms")
+            let gone = if platforms.is_empty() { e.remove_image(name, t.is_on("force"))? } else { e.remove_versions(name, platforms, t.is_on("force"))? }
+            e.respond(n, 200, std.json.encode(gone))
+        }
+        _ => fail unknown(r.method, t)
+    }
+}

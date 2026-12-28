@@ -1,0 +1,204 @@
+namespace engine
+
+// `docker save` puts images into an archive. Any Docker can load it, old ones too, because it says twice
+// what's in it. Its layers aren't compressed: we only have what was in them, and whoever keeps the archive
+// can pack it as a whole.
+
+/// What a `save` process has to do.
+@derive(std.Json)
+struct SaveJob { images: Vec<ToSave> }
+
+/// An image, and the full names that it should have when it's loaded.
+@derive(std.Json)
+struct ToSave { image: Image, names: Vec<str> }
+
+/// Starts to send images. A name without a tag stands for all images in that repository.
+fn Engine.save_images(mut e: Engine, n: u64, names: Vec<str>, platforms: Vec<oci.Platform>) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let job = SaveJob { images: [] }
+    for name in names {
+        let found = try e.find_image(name)
+        let by_number = found is .Ok(i) && is_number_of(e.images[i], name)
+        let last = name[name.rfind("/") ?? 0..name.len()].clone()
+        if by_number || last.contains(":") || last.contains("@") {
+            let i = found?
+            job.add(e.images[i].narrow(platforms)?, if by_number || last.contains("@") { "" } else { full_name(name)? })
+            continue
+        }
+        let full = full_name(name)?
+        let repository = full[0..full.rfind(":") ?? full.len()].clone()
+        let any = false
+        for image in e.images {
+            for other in image.names {
+                if other[0..other.rfind(":") ?? 0] != repository { continue }
+                job.add(image.narrow(platforms)?, other)
+                any = true
+            }
+        }
+        if !any { fail problem(404, "No such image: ${short_name(full)}") }
+    }
+    for s in job.images {
+        for diff_id in s.image.all_layers() {
+            if !is_whole(diff_id) { fail problem(501, "A layer of ${short_id(s.image.id)} is from an earlier Vial. Pull the image again, and then save it") }
+        }
+        e.event("image", "save", s.image.id, [("name", s.image.id.clone())])
+    }
+    let input = std.bytes.Bytes.new()
+    input.push_str(std.json.encode(job))
+    e.lend_client(n, [SELF, "save"], input, .Images)?
+}
+
+/// Whether it's how one of the image's checksums starts.
+fn is_number_of(i: Image, wanted: str) -> bool {
+    let hex = wanted.strip_prefix("sha256:") ?? wanted.clone()
+    if hex_of(i.id).starts_with(hex) { return true }
+    for v in i.versions() { if hex_of(v.config).starts_with(hex) { return true } }
+    false
+}
+
+priv fn full_name(name: str) -> str fails { Problem } {
+    match (try oci.Reference.parse(name)) {
+        .Ok(r) => r.full()
+        .Err(why) => fail problem(400, why.why)
+    }
+}
+
+/// With an empty name, it only adds the image.
+fn SaveJob.add(mut j: SaveJob, image: Image, name: str) {
+    let at = j.images.len()
+    for n in 0..j.images.len() {
+        if j.images[n].image.id == image.id { at = n }
+    }
+    if at == j.images.len() { j.images.push(ToSave { image: image.clone(), names: [] }) }
+    if !name.is_empty() && !j.images[at].names.contains(name) { j.images[at].names.push(name.clone()) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SavedIndex { schema_version: u32, media_type: str, manifests: Vec<SavedPart> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SavedPart {
+    media_type: str
+    digest: str
+    size: u64
+    @std.Json(omit_empty: true)
+    platform: Option<oci.Platform>
+    @std.Json(omit_empty: true)
+    annotations: Map<str, str>
+}
+
+/// A list of the same image for several kinds of computer.
+fn index_of(parts: Vec<SavedPart>) -> std.bytes.Bytes { bytes_of(std.json.encode(SavedIndex { schema_version: 2, media_type: oci.INDEX, manifests: parts.clone() })) }
+
+fn SavedPart.new(kind: str, text: std.bytes.Bytes, platform: Option<oci.Platform>) -> SavedPart {
+    SavedPart { media_type: kind.clone(), digest: oci.digest_of(text.view_of()), size: text.len(), platform: platform.clone(), annotations: Map.new() }
+}
+
+fn bytes_of(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+
+/// The older of the two lists. `docker load` reads this one if it's not from the last few years.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ListedImage { config: str, repo_tags: Option<Vec<str>>, layers: Vec<str> }
+
+const FULL_NAME: str = "io.containerd.image.name"
+const REF_NAME: str = "org.opencontainers.image.ref.name"
+/// Where archives of images have everything that's named by its checksum.
+const PARTS: str = "blobs/sha256/"
+const INDEX_FILE: str = "index.json"
+const LIST_FILE: str = "manifest.json"
+
+/// Sends an archive with images to the client.
+fn save_images() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let job = read_job<SaveJob>()?
+    linux.may_wait(LENT) ?? fail problem(CUT, "")
+    let index = SavedIndex { schema_version: 2, media_type: oci.INDEX, manifests: [] }
+    let list: Vec<ListedImage> = []
+    // Everything by its checksum. Layers have no content here.
+    let parts: Map<str, Option<std.bytes.Bytes>> = Map.new()
+    for s in job.images {
+        let versions: Vec<SavedPart> = []
+        for v in s.image.versions() {
+            let manifest = bytes_of(plain_manifest(v.config, v.layers) ?? fail problem(500, "a part of ${short_id(s.image.id)} is missing"))
+            let config = read_document(v.config) ?? fail problem(500, "a part of ${short_id(s.image.id)} is missing")
+            let part = SavedPart.new(oci.MANIFEST, manifest, .Some(v.platform.clone()))
+            let _ = parts.put(hex_of(part.digest), .Some(manifest))
+            let _ = parts.put(hex_of(v.config), .Some(config))
+            for l in v.layers { let _ = parts.put(hex_of(l), .None) }
+            versions.push(part)
+        }
+        let part = versions[0].clone()
+        part.platform = .None
+        if versions.len() > 1 {
+            let all = index_of(versions)
+            part = SavedPart.new(oci.INDEX, all, .None)
+            let _ = parts.put(hex_of(part.digest), .Some(all))
+        }
+        // This list can only have one of them.
+        let listed = ListedImage { config: "$PARTS${hex_of(s.image.config)}", repo_tags: .None, layers: [] }
+        for l in s.image.layers { listed.layers.push("$PARTS${hex_of(l)}") }
+        if s.names.is_empty() { index.manifests.push(part.clone()) }
+        let tags: Vec<str> = []
+        for name in s.names {
+            let named = part.clone()
+            let _ = named.annotations.put(FULL_NAME.clone(), name.clone())
+            let _ = named.annotations.put(REF_NAME.clone(), name[(name.rfind(":") ?? 0) + 1..name.len()].clone())
+            index.manifests.push(named)
+            tags.push(short_name(name))
+        }
+        if !tags.is_empty() { listed.repo_tags = .Some(tags) }
+        list.push(listed)
+    }
+    let fields = usual_fields()
+    fields.push(("Content-Type", "application/x-tar"))
+    let out = Outgoing.start(fields, true)?
+    let got = try {
+        for folder in ["blobs/", PARTS] { oci.push_entry(mut out.part, plain_entry(folder, 0, 0o755)) }
+        let names: Vec<str> = []
+        for name in parts.keys() { names.push(name.clone()) }
+        names.sort()
+        for name in names {
+            match parts.lookup(name) {
+                .Some(.Some(bytes)) => out.add_text("$PARTS$name", bytes.view_of(), 0o444)?
+                _ => out.add_layer("$PARTS$name", "sha256:$name")?
+            }
+        }
+        out.add_text(INDEX_FILE, std.json.encode(index), 0o644)?
+        out.add_text(LIST_FILE, std.json.encode(list), 0o644)?
+        out.add_text("oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}", 0o444)?
+        out.finish()?
+    }
+    // The archive has no end now, so whoever reads it notices.
+    if got is .Err(_) { fail problem(CUT, "") }
+}
+
+/// Something in an archive that isn't from a disk. Folders have a slash at the end.
+fn plain_entry(path: str, size: u64, mode: u32) -> oci.Entry {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(path)
+    oci.Entry {
+        kind: if path.ends_with("/") { .Folder } else { .File }, path: bytes, link: std.bytes.Bytes.new(), size, mode, uid: 0, gid: 0, seconds: 0, nanoseconds: 0, major: 0, minor: 0, attributes: []
+    }
+}
+
+priv fn Outgoing.add_text(mut o: Outgoing, path: str, text: [u8], mode: u32) needs { linux.Sys } fails { std.os.Errno } {
+    oci.push_entry(mut o.part, plain_entry(path, text.len, mode))
+    o.part.push_bytes(text)
+    oci.push_padding(mut o.part, text.len)
+    o.settle()?
+}
+
+priv fn Outgoing.add_layer(mut o: Outgoing, path: str, diff_id: str) needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    let from = Rebuilder.new(diff_id) ?? fail std.os.Errno { code: linux.EIO }
+    oci.push_entry(mut o.part, plain_entry(path, from.archive.size, 0o444))
+    let part: Vec<u8> = []
+    loop {
+        part.clear()
+        let more = from.next(mut part) ?? fail std.os.Errno { code: linux.EIO }
+        o.pass(part)?
+        if !more { break }
+    }
+    oci.push_padding(mut o.part, from.archive.size)
+    from.close()
+}

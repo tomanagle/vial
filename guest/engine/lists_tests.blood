@@ -1,0 +1,42 @@
+namespace engine
+
+test "part of a name is enough, unless its start or end is marked" {
+    assert fits_name("web-1", "eb") && fits_name("web-1", "^web") && fits_name("web-1", "1$$") && fits_name("web-1", "^/web-1$$")
+    assert !fits_name("web-1", "^eb") && !fits_name("web-1", "web$$") && !fits_name("web-1", "^web$$")
+}
+
+test "a star stops at a slash" {
+    assert fits_pattern("alpine", "al*") && fits_pattern("alpine", "*") && fits_pattern("alpine", "?lpin?") && fits_pattern("a/b", "*/b")
+    assert !fits_pattern("a/b", "*") && !fits_pattern("a/b", "a?b") && !fits_pattern("alpine", "alp") && !fits_pattern("alp", "alpine")
+    assert fits_pattern("", "") && fits_pattern("", "*") && !fits_pattern("", "?")
+    assert fits_pattern("é", "é") && !fits_pattern("e", "é*") && fits_pattern("aéb", "a*b")
+}
+
+fn same(got: Vec<str>, wanted: Vec<str>) -> bool { got == wanted }
+
+test "images are found with and without their tag" {
+    let names: Vec<str> = ["docker.io/library/alpine:3.20", "docker.io/library/alpine:edge", "ghcr.io/a/alpine:1"]
+    assert same(names_like(names, ["alpine"]), ["docker.io/library/alpine:3.20", "docker.io/library/alpine:edge"])
+    assert same(names_like(names, ["alpine:3*"]), ["docker.io/library/alpine:3.20"])
+    assert same(names_like(names, ["ghcr.io/*/*", "*:edge"]), ["docker.io/library/alpine:edge", "ghcr.io/a/alpine:1"])
+}
+
+test "labels fit by name, or by name and value" {
+    let labels: Map<str, str> = Map.new()
+    labels.insert("tier", "a=b")
+    assert has_label(labels, "tier") && has_label(labels, "tier=a=b")
+    assert !has_label(labels, "tier=a") && !has_label(labels, "tie") && !has_label(labels, "tie=a")
+}
+
+test "versions of the API that we speak" {
+    assert (try check_version("v1.40")) is .Ok(_) && (try check_version("v1.56")) is .Ok(_)
+    for text in ["v1.39", "v1.57", "v2.0", "v1.", "1.50", "v1.-1"] { assert (try check_version(text)) is .Err(_) }
+}
+
+test "the runtime's lines come one at a time" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("pid 7\nfail")
+    assert next_line(mut bytes) == .Some("pid 7") && next_line(mut bytes) is .None
+    bytes.push_str("ed 1 no\n")
+    assert next_line(mut bytes) == .Some("failed 1 no") && next_line(mut bytes) is .None
+}

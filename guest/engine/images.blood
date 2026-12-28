@@ -1,0 +1,299 @@
+namespace engine
+
+fn Engine.load_images(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    e.images = saved_images()
+    for n in 0..e.images.len() {
+        if !e.images[n].plain.is_empty() { continue }
+        // It's from an earlier Vial.
+        e.images[n].find_plain()
+        let _ = (try save(e.images[n].path(), std.json.encode(e.images[n]))).ok()
+    }
+}
+
+/// The images that are on the disk.
+fn saved_images() -> Vec<Image> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<Image> = []
+    for entry in std.sys.Fs.list(IMAGES) ?? [] {
+        if !entry.name.ends_with(".json") { continue }
+        let got = try oci.read_json<Image>(std.sys.Fs.read("$IMAGES/${entry.name}") ?? [])
+        match move got {
+            .Ok(i) => {
+                // Earlier Vials only had images for this Mac, and didn't write that down.
+                if i.platform.os.is_empty() { i.platform = platform_of(read_config(i) ?? continue) }
+                out.push(i)
+            }
+            .Err(_) => std.sys.Stdio.eprintln("engine: could not read $IMAGES/${entry.name}")
+        }
+    }
+    out
+}
+
+/// What an image runs and where it's from. It's in a file that's shared by its checksum.
+fn read_config(i: Image) -> oci.ImageConfig needs { std.sys.Fs } fails { Problem } {
+    let bytes = read_document(i.config) ?? fail problem(500, "could not read the config of ${i.id}")
+    oci.read_json<oci.ImageConfig>(bytes.view_of()) ?? fail problem(500, "the config of ${i.id} isn't valid")
+}
+
+/// Finds an image by its name, its number, or how the number starts.
+fn Engine.find_image(e: Engine, wanted: str) -> u64 fails { Problem } {
+    let parsed = try oci.Reference.parse(wanted)
+    if parsed is .Ok(r) {
+        for n in 0..e.images.len() {
+            if !r.digest.is_empty() {
+                if e.images[n].digests.contains("${r.domain}/${r.path}@${r.digest}") { return n }
+            } else if e.images[n].names.contains(r.full()) {
+                return n
+            }
+        }
+    }
+    let hex = wanted.strip_prefix("sha256:") ?? wanted.clone()
+    let found: Option<u64> = .None
+    if hex.len() >= 4 && std.enc.is_lower_hex(hex) || hex.len() >= 4 && hex.len() % 2 == 1 && std.enc.is_lower_hex("0$hex") {
+        for n in 0..e.images.len() {
+            let fits = hex_of(e.images[n].id).starts_with(hex)
+            for v in e.images[n].versions() { fits = fits || hex_of(v.config).starts_with(hex) }
+            if !fits { continue }
+            if found is .Some(_) { fail problem(400, "multiple IDs found with provided prefix: $wanted") }
+            found = .Some(n)
+        }
+    }
+    if found is .Some(n) { return n }
+    match parsed {
+        .Ok(r) => fail problem(404, "No such image: ${r.short()}")
+        .Err(why) => fail problem(400, why.why)
+    }
+}
+
+/// Keeps an image that was just downloaded. Its names now stand for this one only. Returns whether we
+/// had it by all of those names already.
+fn Engine.add_image(mut e: Engine, move image: Image) -> bool needs { linux.Sys, std.sys.Fs } fails { std.os.Errno } {
+    let at = e.images.len()
+    let known = true
+    for n in 0..e.images.len() {
+        if e.images[n].id == image.id { at = n }
+    }
+    if at == e.images.len() {
+        known = false
+        let empty = image.clone()
+        empty.names = []
+        e.images.push(empty)
+    } else if e.images[at].add_versions(image.versions()) {
+        known = false
+    }
+    for name in image.names {
+        if e.name_image(at, name)? { known = false }
+    }
+    for d in image.digests {
+        if !e.images[at].digests.contains(d) { e.images[at].digests.push(d.clone()) }
+    }
+    e.images[at].find_plain()
+    save(e.images[at].path(), std.json.encode(e.images[at]))?
+    known
+}
+
+/// Gives an image a name, and takes it away from the one that had it. Returns whether that changed
+/// anything.
+fn Engine.name_image(mut e: Engine, at: u64, name: str) -> bool needs { linux.Sys } fails { std.os.Errno } {
+    if e.images[at].names.contains(name) { return false }
+    e.images[at].names.push(name.clone())
+    let ready: Vec<(str, str)> = [(write_next(e.images[at].path(), std.json.encode(e.images[at]))?, e.images[at].path())]
+    for n in 0..e.images.len() {
+        if n == at || !e.images[n].names.contains(name) { continue }
+        e.images[n].drop_name(name)
+        ready.push((write_next(e.images[n].path(), std.json.encode(e.images[n]))?, e.images[n].path()))
+    }
+    // Right after each other, so that a power cut doesn't leave two images with the name.
+    for (next, path) in ready { linux.rename(next, path)? }
+    true
+}
+
+priv fn Image.drop_name(mut i: Image, name: str) {
+    let left: Vec<str> = []
+    for n in i.names {
+        if n != name { left.push(n.clone()) }
+    }
+    i.names = left
+}
+
+/// Takes a name away from an image, and removes the image when it was the last one. Returns what
+/// happened, as lines for the `docker` command.
+fn Engine.remove_image(mut e: Engine, wanted: str, force: bool) -> Vec<Removed> needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let at = e.find_image(wanted)?
+    let by_name = ""
+    if (try oci.Reference.parse(wanted)) is .Ok(r) {
+        if e.images[at].names.contains(r.full()) { by_name = r.full() }
+    }
+    if !by_name.is_empty() && e.images[at].names.len() > 1 {
+        e.images[at].drop_name(by_name)
+        save(e.images[at].path(), std.json.encode(e.images[at])) ?? fail problem(500, "could not write to the disk")
+        let id = e.images[at].id.clone()
+        e.event("image", "untag", id, [("name", short_name(by_name))])
+        return [Removed { untagged: short_name(by_name), deleted: "" }]
+    }
+    let id = e.images[at].id.clone()
+    let short = id[7..19].clone()
+    if by_name.is_empty() && e.images[at].names.len() > 1 && !force {
+        fail problem(409, "conflict: unable to delete $short (must be forced) - image is referenced in multiple repositories")
+    }
+    for c in e.containers {
+        if c.gone || !c.saved.is_docker() || c.saved.image != id { continue }
+        let who = c.saved.id[0..12].clone()
+        if c.state.is_live() { fail problem(409, "conflict: unable to delete $wanted (cannot be forced) - container $who is using its referenced image $short") }
+        if !force { fail problem(409, "conflict: unable to delete $wanted (must be forced) - container $who is using its referenced image $short") }
+    }
+    e.forget_image(at)?
+}
+
+/// Removes only the versions of an image for some kinds of computer.
+fn Engine.remove_versions(mut e: Engine, wanted: str, platforms: Vec<str>, force: bool) -> Vec<Removed> needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if !force { fail problem(400, "Content will be removed from all images referencing this variant. Use --force to force delete.") }
+    let at = e.find_image(wanted)?
+    let left = e.images[at].versions()
+    let out: Vec<Removed> = []
+    for text in platforms {
+        let p = read_platform(text)? ?? continue
+        let n = e.images[at].find(p)?
+        let gone = e.images[at].versions()[n].manifest.clone()
+        for c in e.containers {
+            if c.gone || c.saved.manifest != gone || !c.state.is_live() { continue }
+            fail problem(409, "conflict: unable to delete $wanted (cannot be forced) - container ${c.saved.id[0..12]} is using its referenced image")
+        }
+        let kept: Vec<Version> = []
+        for v in left { if v.manifest != gone { kept.push(v.clone()) } }
+        left = kept
+        out.push(Removed { untagged: "", deleted: gone })
+    }
+    if left.is_empty() { return e.forget_image(at)? }
+    e.images[at].set_versions(left)
+    e.images[at].find_plain()
+    save(e.images[at].path(), std.json.encode(e.images[at])) ?? fail problem(500, DISK_FAILED)
+    e.unused = true
+    out
+}
+
+/// Forgets an image, whoever uses it. What it's made of goes later. Returns what happened.
+priv fn Engine.forget_image(mut e: Engine, at: u64) -> Vec<Removed> needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let id = e.images[at].id.clone()
+    let out: Vec<Removed> = []
+    let folder = linux.open(IMAGES, linux.O_PATH | linux.O_DIRECTORY) ?? fail problem(500, "could not open $IMAGES")
+    let removed = try linux.remove_file(folder, "${hex_of(id)}.json")
+    let _ = linux.Sys.close(folder)
+    if removed is .Err(_) { fail problem(500, "could not remove the image from the disk") }
+    for name in e.images[at].names.clone() {
+        out.push(Removed { untagged: short_name(name), deleted: "" })
+        e.event("image", "untag", id, [("name", short_name(name))])
+    }
+    e.event("image", "delete", id, [("name", id.clone())])
+    out.push(Removed { untagged: "", deleted: id })
+    let _ = e.images.try_remove(at)
+    e.unused = true
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Removed {
+    @std.Json(omit_empty: true)
+    untagged: str
+    @std.Json(omit_empty: true)
+    deleted: str
+}
+
+/// Removes images that no container has: those without a name, or all of them.
+fn Engine.prune_images(mut e: Engine, t: http1.Target) -> ImagesPruned needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let filters: Vec<(str, Vec<str>)> = []
+    let all = false
+    for (name, values) in read_filters(t.value("filters"))? {
+        if name == "dangling" { all = values.contains("false") || values.contains("0") } else { filters.push((name.clone(), values.clone())) }
+    }
+    let wanted = Pruning.read(filters)?
+    let ids: Vec<str> = []
+    for i in e.images {
+        if !all && !i.names.is_empty() { continue }
+        let used = false
+        for c in e.containers { used = used || !c.gone && c.saved.image == i.id }
+        let config = read_config(i)?
+        if !used && wanted.takes(created_at(config.created), config.config.labels) { ids.push(i.id.clone()) }
+    }
+    let out = ImagesPruned { images_deleted: [], space_reclaimed: 0 }
+    let layers: Vec<str> = []
+    for id in ids {
+        let at = e.find_image(id)?
+        for l in e.images[at].all_layers() { if !layers.contains(l) { layers.push(l.clone()) } }
+        out.images_deleted.append_move(e.forget_image(at)?)
+    }
+    let kept = e.layer_users()
+    for l in layers {
+        let used = kept.contains(l)
+        for c in e.containers { used = used || !c.gone && c.saved.layers.contains(l) }
+        if !used { out.space_reclaimed += layer_size(l) }
+    }
+    e.event("image", "prune", "", [("reclaimed", "${out.space_reclaimed}")])
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ImagesPruned { images_deleted: Vec<Removed>, space_reclaimed: u64 }
+
+/// The way people write a full name.
+fn short_name(full: str) -> str {
+    let r = oci.Reference.parse(full) ?? return full.clone()
+    r.short()
+}
+
+/// Gets rid of what nothing needs any more, in the background.
+fn Engine.tidy(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    // Someone may be about to use layers that no image has yet.
+    let pulling = e.is_busy_with_images()
+    for p in e.pulls { pulling = pulling || p.busy }
+    if e.unused && !pulling {
+        e.unused = false
+        let layers: Map<str, bool> = Map.new()
+        let documents: Map<str, bool> = Map.new()
+        for i in e.images {
+            let _ = documents.put(hex_of(i.id), true)
+            for v in i.versions() {
+                for l in v.layers { let _ = layers.put(hex_of(l), true) }
+                let _ = documents.put(hex_of(v.manifest), true)
+                let _ = documents.put(hex_of(v.config), true)
+            }
+            for d in i.others {
+                let _ = layers.put(hex_of(d), true)
+                let _ = documents.put(hex_of(d), true)
+            }
+        }
+        for c in e.containers {
+            if c.gone { continue }
+            for l in c.saved.layers { let _ = layers.put(hex_of(l), true) }
+            let _ = documents.put(hex_of(c.saved.config), true)
+        }
+        let any = false
+        for entry in std.sys.Fs.list(LAYERS) ?? [] {
+            if layers.contains(entry.name) || entry.name.starts_with("new-") { continue }
+            discard("$LAYERS/${entry.name}")
+            any = true
+        }
+        for entry in if any { std.sys.Fs.list(BLOBS) ?? [] } else { [] } {
+            let diff_id = std.sys.Fs.read_text("$BLOBS/${entry.name}") ?? continue
+            if !layers.contains(hex_of(diff_id)) { discard("$BLOBS/${entry.name}") }
+        }
+        for entry in std.sys.Fs.list(DOCUMENTS) ?? [] {
+            if !documents.contains(entry.name) { discard("$DOCUMENTS/${entry.name}") }
+        }
+        e.untidy = true
+    }
+    if e.untidy && e.sweeper == 0 && !e.is_measuring() {
+        e.untidy = false
+        e.sweeper = e.chore([SELF, "sweep"])
+    }
+}
+
+/// Starts a program that nobody waits for. Returns 0 when that didn't work.
+fn Engine.chore(mut e: Engine, command: [str]) -> i32 needs { std.sys.Host, linux.Sys } {
+    let null = linux.open("/dev/null", linux.O_RDWR) ?? return 0
+    let pid = linux.start_program(command, [], [null, 2, 2]) ?? 0
+    let _ = linux.Sys.close(null)
+    if pid == 0 { std.sys.Stdio.eprintln("engine: could not start ${command[0]}") } else { e.chores.push(pid) }
+    pid
+}

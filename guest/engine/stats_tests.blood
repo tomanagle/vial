@@ -1,0 +1,35 @@
+namespace engine
+
+test "what went over a container's networks" {
+    let all = network_usage("Inter-|   Receive  |  Transmit\n face |bytes\n    lo:  9 9 0 0 0 0 0 0  9 9 0 0 0 0 0 0\n  eth0: 1258 15 1 2 0 0 0 0 426 5 3 4 0 0 0 0\n")
+    assert all.keys() == ["eth0"]
+    let n = all.get("eth0")?
+    assert n.rx_bytes == 1258 && n.rx_packets == 15 && n.rx_errors == 1 && n.rx_dropped == 2
+    assert n.tx_bytes == 426 && n.tx_packets == 5 && n.tx_errors == 3 && n.tx_dropped == 4
+}
+
+test "what a container read and wrote" {
+    let all = disk_traffic("254:16 rbytes=4096 wbytes=8192 rios=1 wios=2 dbytes=0 dios=0\n7:0 \n")
+    assert all.len() == 2
+    assert all[0].major == 254 && all[0].minor == 16 && all[0].op == "read" && all[0].value == 4096
+    assert all[1].op == "write" && all[1].value == 8192
+}
+
+test "filters say what to remove" {
+    provide { std.sys.Clock.Fixed } {
+        let labels: Map<str, str> = Map.new()
+        labels.insert("a", "1")
+        let any = Pruning.read([])?
+        assert any.takes(std.i64.MAX, labels)
+        let some = Pruning.read([("label", ["a"]), ("label!", ["a=2", "b"]), ("until", ["1970-01-01T00:00:01Z"])])?
+        assert some.takes(1000000000, labels) && !some.takes(1000000001, labels) && !some.takes(0, Map.new())
+        assert !Pruning.read([("label!", ["a=1"])])?.takes(0, labels)
+        assert (try Pruning.read([("colour", ["red"])])) is .Err(p) && p.why == "invalid filter 'colour'"
+        assert (try Pruning.read([("until", ["1h", "2h"])])) is .Err(p) && p.status == 400
+    }
+}
+
+test "durations people write" {
+    assert read_duration("90s") == .Some(90000000000) && read_duration("1h30m") == .Some(5400000000000) && read_duration("500ms") == .Some(500000000)
+    for wrong in ["", "5", "s", "1x", "-1s", "99999999h"] { assert read_duration(wrong) is .None }
+}

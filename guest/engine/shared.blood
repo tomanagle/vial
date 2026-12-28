@@ -1,0 +1,138 @@
+namespace engine
+
+// Most containers have their own processes, shared memory, names and control groups to look at. Some
+// share these with another container or with the VM, and some get everything that the VM has.
+
+/// Whose of something a container has.
+enum Whose {
+    Own
+    /// The VM's.
+    Vm
+    /// Another container's.
+    Of(str)
+}
+
+priv fn whose(mode: str) -> Whose {
+    if (try mode.strip_prefix("container:")) is .Ok(name) { return .Of(name.clone()) }
+    if mode == "host" { .Vm } else { .Own }
+}
+
+/// The kinds of namespaces that people can choose, with whose the container has.
+priv fn Terms.choices(t: Terms) -> [(str, Whose); 4] {
+    [("pid", whose(t.pid_mode)), ("ipc", whose(t.ipc_mode)), ("uts", whose(t.uts_mode)), ("cgroup", whose(t.cgroupns_mode))]
+}
+
+/// Fails for words that Docker doesn't know either.
+fn Terms.check_modes(t: Terms) fails { Problem } {
+    let pid_is_fine = t.pid_mode is "" | "host" || is_partner(t.pid_mode)
+    if !pid_is_fine { fail problem(400, "invalid PID mode: ${t.pid_mode}") }
+    let ipc_is_fine = t.ipc_mode is "" | "private" | "host" | "shareable" | "none" || is_partner(t.ipc_mode)
+    if !ipc_is_fine { fail problem(400, "invalid IPC mode: ${t.ipc_mode}") }
+    if !(t.uts_mode is "" | "host") { fail problem(400, "invalid UTS mode: ${t.uts_mode}") }
+    if !(t.cgroupns_mode is "" | "private" | "host") { fail problem(400, "invalid cgroup namespace mode: ${t.cgroupns_mode}") }
+}
+
+priv fn is_partner(mode: str) -> bool { mode.starts_with("container:") && mode != "container:" }
+
+/// Another container can use its shared memory, so that has to be somewhere both can reach.
+priv fn Terms.lends_memory(t: Terms) -> bool { t.ipc_mode == "shareable" }
+
+/// Where containers that ask for the VM's shared memory find it.
+const VM_MEMORY: str = "/run/shm"
+
+/// The containers whose things this one shares, by the names that were used.
+fn Terms.partners(t: Terms) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.mode() is .With(name) { out.push(name) }
+    for (_, choice) in t.choices() {
+        if choice is .Of(name) && !out.contains(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// What a container shares, once it's about to start.
+struct Shares {
+    /// The files that stand for the namespaces it joins, by kind. Empty means the VM's.
+    spaces: Vec<(str, str)>
+    /// The folder to show as `/dev/shm`. `.None` means one of its own.
+    memory: Option<str>
+}
+
+/// Finds those of a container, and makes its shared memory if others may use it.
+fn Engine.find_shares(e: Engine, c: u64) -> Shares needs { std.sys.Fs, linux.Sys } fails { Problem } {
+    let t = e.containers[c].terms
+    let out = Shares { spaces: [], memory: .None }
+    for (kind, choice) in t.choices() {
+        match choice {
+            .Own => {}
+            .Vm => {
+                out.spaces.push((kind.clone(), ""))
+                if kind == "ipc" { out.memory = .Some(VM_MEMORY) }
+            }
+            .Of(name) => {
+                let o = e.find_container(name)?
+                let id = e.containers[o].saved.id.clone()
+                let label = if kind == "pid" { "PID" } else { "IPC" }
+                if e.containers[o].state != .Running { fail problem(409, "failed to join $label namespace: container $id is not running") }
+                out.spaces.push((kind.clone(), "/proc/${e.programs[e.containers[o].program].pid}/ns/$kind"))
+                if kind == "ipc" {
+                    if !e.containers[o].terms.lends_memory() {
+                        fail problem(409, "failed to join IPC namespace: container $id: non-shareable IPC (hint: use IpcMode:shareable for the donor container)")
+                    }
+                    out.memory = .Some(memory_of(id))
+                }
+            }
+        }
+    }
+    let at = if out.memory == .Some(VM_MEMORY) { VM_MEMORY } else if t.lends_memory() { memory_of(e.containers[c].saved.id) } else { return out }
+    std.sys.Fs.make_dir_all(at) ?? fail problem(500, "could not make $at")
+    if at != VM_MEMORY { make_memory(at, t.memory_size()) ?? fail problem(500, "could not make shared memory at $at") }
+    out.memory = .Some(at)
+    out
+}
+
+fn Terms.memory_size(t: Terms) -> i64 { if t.shm_size > 0 { t.shm_size } else { 67108864 } }
+
+priv fn memory_of(id: str) -> str { "${run_folder(id)}/shm" }
+
+priv fn make_memory(at: str, size: i64) needs { linux.Sys } fails { std.os.Errno } {
+    let made = linux.new_filesystem("tmpfs", [("mode", .Some("1777")), ("size", .Some("$size"))], linux.NO_SUID | linux.NO_DEVICES | linux.NO_PROGRAMS)?
+    let folder = linux.open(at, linux.O_PATH | linux.O_DIRECTORY)?
+    linux.attach(made, folder)?
+    for fd in [made, folder] { let _ = linux.Sys.close(fd) }
+}
+
+/// The container is over. Others that use its memory keep it.
+fn Engine.drop_shares(e: Engine, c: u64) needs { linux.Sys } {
+    if e.containers[c].terms.lends_memory() { let _ = (try linux.unmount(memory_of(e.containers[c].saved.id))).ok() }
+}
+
+/// Changes what the runtime makes for a container, so that it shares what it should.
+fn Shares.apply(s: Shares, mut out: oci.Spec) {
+    for (kind, path) in s.spaces {
+        for n in 0..out.linux.namespaces.len() {
+            if out.linux.namespaces[n].kind == kind && !path.is_empty() { out.linux.namespaces[n].path = path.clone() }
+        }
+        if path.is_empty() { out.linux.namespaces.retain { n => n.kind != kind } }
+        // The VM's own name stays what it is.
+        if kind == "uts" {
+            out.hostname = ""
+            out.domainname = ""
+        }
+    }
+}
+
+/// Lets a container do anything, except leave its own files and processes.
+fn unlock(mut out: oci.Spec) {
+    out.linux.masked_paths = []
+    out.linux.readonly_paths = []
+    for n in 0..out.mounts.len() {
+        if !(out.mounts[n].kind is "sysfs" | "cgroup2") { continue }
+        let options: Vec<str> = []
+        for o in out.mounts[n].options {
+            if o != "ro" { options.push(o.clone()) }
+        }
+        out.mounts[n].options = options
+    }
+    out.linux.resources.devices = [oci.DeviceRule { allow: true, kind: "", major: .None, minor: .None, access: "rwm" }]
+}

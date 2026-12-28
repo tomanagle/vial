@@ -1,0 +1,582 @@
+namespace engine
+
+// What containers see that isn't in their image: volumes, files of the Mac, memory, and other images.
+// Docker calls these mounts, and has three ways to ask for them.
+
+/// One of them. It's part of what we remember about a container.
+@derive(std.Json)
+struct Mounted {
+    /// `volume`, `bind`, `tmpfs` or `image`.
+    kind: str
+    /// Where it is in the container.
+    at: str
+    /// The name of the volume or the image.
+    @std.Json(default: true)
+    name: str
+    /// The file or folder on the Mac.
+    @std.Json(default: true)
+    source: str
+    /// How it was asked for, which only people look at.
+    @std.Json(default: true)
+    mode: str
+    writable: bool
+    /// Nobody chose the volume's name, so it goes away with the container.
+    @std.Json(default: true)
+    nameless: bool
+    /// The source has to be there already.
+    @std.Json(default: true)
+    expected: bool
+    /// Don't fill the volume with what the image has there.
+    @std.Json(default: true)
+    bare: bool
+    /// The part of the volume or the image to show. Empty means all of it.
+    @std.Json(default: true)
+    part: str
+    /// Leave out what's mounted inside the source.
+    @std.Json(default: true)
+    shallow: bool
+    /// For memory.
+    @std.Json(default: true)
+    options: Vec<str>
+    /// For images.
+    @std.Json(default: true)
+    layers: Vec<str>
+}
+
+fn Mounted.new(kind: str, at: str) -> Mounted {
+    Mounted {
+        kind: kind.clone(), at: std.path.normalize(at), name: "", source: "", mode: "", writable: true, nameless: false, expected: false, bare: false
+        part: "", shallow: false, options: [], layers: []
+    }
+}
+
+/// The way that `--mount` asks.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct MountSetup {
+    @std.Json(rename: "Type", default: true)
+    kind: str
+    @std.Json(default: true)
+    source: str
+    @std.Json(default: true)
+    target: str
+    @std.Json(default: true)
+    read_only: bool
+    bind_options: Option<BindOptions>
+    volume_options: Option<VolumeOptions>
+    image_options: Option<ImageOptions>
+    tmpfs_options: Option<MemoryOptions>
+    @std.Json(raw: true, omit_empty: true)
+    cluster_options: str
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct BindOptions {
+    @std.Json(default: true)
+    propagation: str
+    @std.Json(default: true)
+    non_recursive: bool
+    @std.Json(default: true)
+    create_mountpoint: bool
+    @std.Json(default: true)
+    read_only_non_recursive: bool
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct VolumeOptions {
+    @std.Json(default: true)
+    no_copy: bool
+    labels: Option<Map<str, str>>
+    @std.Json(default: true)
+    driver_config: DriverChoice
+    @std.Json(default: true)
+    subpath: str
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct DriverChoice {
+    @std.Json(default: true)
+    name: str
+    options: Option<Map<str, str>>
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct ImageOptions {
+    @std.Json(default: true)
+    subpath: str
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct MemoryOptions {
+    @std.Json(default: true)
+    size_bytes: i64
+    @std.Json(default: true)
+    mode: u32
+    @std.Json(default: true)
+    options: Vec<Vec<str>>
+}
+
+/// A mount that someone asked for, and what its volume should be like if there's none with that name.
+struct Asked { mount: Mounted, volume: VolumeSetup }
+
+/// Reads `-v` and the like: `source:target:mode`, where only the target has to be there.
+fn read_bind(text: str, driver: str) -> Asked fails { Problem } {
+    let parts = text.split(":")
+    let wrong = "invalid volume specification: '$text'"
+    if parts.len() > 3 || parts[0].is_empty() || parts.len() == 2 && is_mode(parts[1]) { fail problem(400, wrong) }
+    let source = if parts.len() == 1 { "" } else { parts[0].clone() }
+    let target = if parts.len() == 1 { parts[0].clone() } else { parts[1].clone() }
+    let mode = if parts.len() == 3 { parts[2].clone() } else { "" }
+    if !is_mode(mode) { fail problem(400, "invalid mode: $mode") }
+    let words = mode.split(",")
+    let kind = if source.starts_with("/") { "bind" } else { "volume" }
+    let why = wrong_target(target)
+    if why.is_empty() {
+        for w in words {
+            if is_propagation(w) && kind == "volume" { why = "field BindOptions must not be specified" }
+            if w == "nocopy" && kind == "bind" { why = "field VolumeOptions must not be specified" }
+        }
+    }
+    if !why.is_empty() { fail problem(400, "$wrong: invalid mount config for type \"$kind\": $why") }
+    let m = Mounted.new(kind, target)
+    m.writable = !words.contains("ro")
+    m.bare = words.contains("nocopy")
+    m.mode = mode
+    let volume: VolumeSetup = std.Default.default()
+    if kind == "bind" {
+        m.source = std.path.normalize(source)
+        check_propagation(propagation_of(m))?
+    } else {
+        if m.mode.is_empty() { m.mode = "z" }
+        volume.name = source
+        volume.driver = driver.clone()
+    }
+    Asked { mount: m, volume }
+}
+
+priv fn is_propagation(word: str) -> bool { word is "private" | "rprivate" | "shared" | "rshared" | "slave" | "rslave" }
+
+/// Whether these are options that `-v` takes, and no two of the same kind.
+priv fn is_mode(mode: str) -> bool {
+    if mode.is_empty() { return true }
+    let seen: [bool; 5] = [false; 5]
+    for w in mode.split(",") {
+        let kind: u64 = match w {
+            "ro" | "rw" => 0
+            // For another way to protect files, which our Linux doesn't have.
+            "z" | "Z" => 1
+            "nocopy" => 2
+            // How fast changes had to show up in old versions of Docker for the Mac.
+            "consistent" | "cached" | "delegated" => 3
+            _ => if is_propagation(w) { 4 } else { return false }
+        }
+        if seen[kind] { return false }
+        seen[kind] = true
+    }
+    true
+}
+
+/// What's wrong with where a mount should go, or an empty text.
+priv fn wrong_target(target: str) -> str {
+    if target.is_empty() { return "field Target must not be empty" }
+    if !target.starts_with("/") { return "invalid mount path: '$target' mount path must be absolute" }
+    if std.path.normalize(target) == "/" { return "invalid specification: destination can't be '/'" }
+    ""
+}
+
+/// Whether mounts that a container makes should show elsewhere, and the other way round. Nobody but us
+/// mounts anything in the VM, so that only makes a difference for the first.
+priv fn check_propagation(how: str) fails { Problem } {
+    if how is "shared" | "rshared" { fail problem(501, "Vial doesn't support mounts that are $how yet") }
+}
+
+priv fn propagation_of(m: Mounted) -> str {
+    if m.kind is "volume" | "tmpfs" { return "" }
+    for w in m.mode.split(",") {
+        if is_propagation(w) { return w.clone() }
+    }
+    "rprivate"
+}
+
+/// Checks what `--mount` asks for.
+fn MountSetup.read(s: MountSetup) -> Asked fails { Problem } {
+    let why = s.mistake()
+    if !why.is_empty() { fail problem(400, "invalid mount config for type \"${s.kind}\": $why") }
+    let m = Mounted.new(s.kind, s.target)
+    m.writable = !s.read_only
+    let volume: VolumeSetup = std.Default.default()
+    match s.kind {
+        "bind" => {
+            let o = s.bind_options.clone() ?? std.Default.default()
+            m.source = std.path.normalize(s.source)
+            m.expected = !o.create_mountpoint
+            m.shallow = o.non_recursive
+            check_propagation(o.propagation)?
+        }
+        "volume" => {
+            let o = s.volume_options.clone() ?? std.Default.default()
+            m.mode = "z"
+            m.bare = o.no_copy
+            m.part = o.subpath.clone()
+            volume = VolumeSetup {
+                name: s.source.clone(), driver: o.driver_config.name.clone(), driver_opts: o.driver_config.options.clone(), labels: o.labels.clone(), cluster_volume_spec: ""
+            }
+        }
+        "image" => {
+            m.writable = false
+            m.name = s.source.clone()
+            m.part = (s.image_options.clone() ?? std.Default.default()).subpath.clone()
+        }
+        _ => {
+            let o = s.tmpfs_options.clone() ?? std.Default.default()
+            if s.read_only { m.options.push("ro") }
+            if o.size_bytes > 0 { m.options.push("size=${o.size_bytes}") }
+            if o.mode != 0 { m.options.push("mode=${octal(o.mode)}") }
+            for words in o.options { m.options.push(joined(words, "=")) }
+        }
+    }
+    Asked { mount: m, volume }
+}
+
+/// What's wrong with a mount, or an empty text.
+priv fn MountSetup.mistake(s: MountSetup) -> str {
+    if !(s.kind is "bind" | "volume" | "tmpfs" | "image") { return "mount type unknown" }
+    let target = wrong_target(s.target)
+    if !target.is_empty() { return target }
+    for (kind, name, there) in [
+        ("bind", "BindOptions", s.bind_options is .Some(_)), ("volume", "VolumeOptions", s.volume_options is .Some(_))
+        ("image", "ImageOptions", s.image_options is .Some(_)), ("tmpfs", "TmpfsOptions", s.tmpfs_options is .Some(_))
+    ] {
+        if there && kind != s.kind { return "field $name must not be specified" }
+    }
+    let part = ""
+    if s.volume_options is .Some(o) { part = o.subpath.clone() }
+    if s.image_options is .Some(o) { part = o.subpath.clone() }
+    if part.starts_with("/") || std.path.normalize("./$part").starts_with("..") { return "subpath must be a relative path within the ${s.kind}" }
+    match s.kind {
+        "bind" => {
+            if s.source.is_empty() { return "field Source must not be empty" }
+            if !s.source.starts_with("/") { return "invalid mount path: '${s.source}' mount path must be absolute" }
+            if s.bind_options is .Some(o) && !o.propagation.is_empty() && !is_propagation(o.propagation) {
+                return "invalid propagation mode: ${o.propagation}"
+            }
+        }
+        "image" => if s.source.is_empty() { return "field Source must not be empty" }
+        "tmpfs" => if !s.source.is_empty() { return "field Source must not be specified" }
+        _ => {
+            if s.source.is_empty() && s.read_only { return "must not set ReadOnly mode when using anonymous volumes" }
+            if s.source.is_empty() && !part.is_empty() { return "must not set Subpath when using anonymous volumes" }
+        }
+    }
+    ""
+}
+
+/// Three digits or more, the way modes are written.
+priv fn octal(n: u32) -> str {
+    let out = ""
+    for shift in [9u32, 6, 3, 0] {
+        let digit = n >> shift & 7
+        if digit != 0 || shift < 9 { out.push("$digit") }
+    }
+    out
+}
+
+/// Collects everything that a new container should see, whichever way it was asked for. Nothing has been
+/// made yet when it fails.
+fn Engine.read_mounts(e: Engine, t: Terms, s: Setup) -> Vec<Asked> needs { linux.Sys } fails { Problem } {
+    let out: Map<str, Asked> = Map.new()
+    for text in t.volumes_from { e.inherit_mounts(text, mut out)? }
+    let taken: Map<str, bool> = Map.new()
+    for at in t.tmpfs.keys() {
+        if !wrong_target(at).is_empty() { fail problem(400, "invalid mount config for type \"tmpfs\": ${wrong_target(at)}") }
+        taken.insert(std.path.normalize(at), true)
+    }
+    let asked: Vec<(str, Asked)> = []
+    for text in t.binds {
+        let w = read_bind(text, t.volume_driver)?
+        asked.push((w.mount.at.clone(), w))
+    }
+    for m in t.mounts { asked.push((m.target.clone(), m.read()?)) }
+    for (target, w) in asked {
+        if taken.contains(w.mount.at) { fail problem(400, "Duplicate mount point: $target") }
+        taken.insert(w.mount.at.clone(), true)
+        out.insert(w.mount.at.clone(), w.clone())
+    }
+    for target in s.volumes.keys() {
+        let at = std.path.normalize("/$target")
+        if at == "/" { fail problem(400, "invalid specification: destination can't be '/'") }
+        if !taken.contains(at) && !out.contains(at) { out.insert(at.clone(), Asked { mount: Mounted.new("volume", at), volume: std.Default.default() }) }
+    }
+    for w in out.values() {
+        match w.mount.kind {
+            "volume" => if w.mount.name.is_empty() { e.check_volume(w.volume)? }
+            "bind" => {
+                let path = place_in_vm(w.mount.source)?
+                if w.mount.expected && (try linux.look_at(linux.HERE, path)) is .Err(_) {
+                    fail problem(400, "invalid mount config for type \"bind\": bind source path does not exist: ${w.mount.source}")
+                }
+            }
+            "image" => { let _ = e.find_image(w.mount.name)? }
+            _ => {}
+        }
+    }
+    let all: Vec<Asked> = []
+    for w in out.values() { all.push(w.clone()) }
+    all
+}
+
+/// Adds what another container has: `name`, or `name:ro` to protect it from the new one.
+priv fn Engine.inherit_mounts(e: Engine, text: str, mut out: Map<str, Asked>) fails { Problem } {
+    let colon = text.find(":") ?? text.len()
+    let mode = if colon < text.len() { text[colon + 1..text.len()].clone() } else { "" }
+    if !is_mode(mode) { fail problem(400, "invalid mode: $mode") }
+    let found = try e.find_container(text[0..colon])
+    let c = match found {
+        .Ok(c) => c
+        .Err(p) => fail problem(400, p.why)
+    }
+    for m in e.containers[c].saved.mounts {
+        let copy = m.clone()
+        copy.mode = ""
+        copy.writable = m.writable && !mode.split(",").contains("ro")
+        copy.bare = true
+        copy.expected = false
+        out.insert(m.at.clone(), Asked { mount: copy, volume: std.Default.default() })
+    }
+}
+
+/// Makes the volumes that are missing. The result is what the container keeps.
+fn Engine.make_mounts(mut e: Engine, wanted: Vec<Asked>) -> Vec<Mounted> needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let out: Vec<Mounted> = []
+    let got = try {
+        for w in wanted {
+            let m = w.mount.clone()
+            if m.kind == "volume" && m.name.is_empty() {
+                m.nameless = w.volume.name.is_empty()
+                m.name = e.make_volume(w.volume)?
+            }
+            if m.kind == "image" { m.layers = e.images[e.find_image(m.name)?].layers.clone() }
+            out.push(m)
+        }
+    }
+    if got is .Err(p) {
+        e.drop_nameless(out)
+        fail p
+    }
+    out
+}
+
+/// Removes the volumes that were made for a container, unless another one uses them too.
+fn Engine.drop_nameless(mut e: Engine, mounts: Vec<Mounted>) needs { std.sys.Host, linux.Sys } {
+    for m in mounts {
+        if m.nameless { let _ = (try e.remove_volume(m.name)).ok() }
+    }
+}
+
+/// Where the VM has a file of the Mac.
+fn place_in_vm(path: str) -> str needs { linux.Sys } fails { Problem } {
+    if own_place(path) is .Some(own) { return own }
+    find_on_mac(path) ?? { fail problem(500, "Vial can't reach $path on the Mac") }
+}
+
+/// A few paths stand for the VM's own, since nobody who asks for these means the ones on the Mac, if
+/// there are any.
+fn own_place(path: str) -> Option<str> {
+    if path.ends_with("/docker.sock") { return .Some(SOCKET) }
+    for own in ["/dev", "/proc", "/sys", "/lib/modules", DOCKER_ROOT] {
+        if path == own || path.starts_with("$own/") { return .Some(path.clone()) }
+    }
+    .None
+}
+
+const MAC: str = linux.MAC
+
+/// Follows links the way the Mac does. What isn't there yet comes after the part that is.
+priv fn find_on_mac(path: str) -> str needs { linux.Sys } fails { std.os.Errno } {
+    let mac = linux.open(MAC, linux.O_PATH | linux.O_DIRECTORY)?
+    defer { let _ = linux.Sys.close(mac) }
+    let there = std.path.normalize(path)
+    let missing = ""
+    loop {
+        let got = try linux.open_in(mac, there, linux.O_PATH)
+        match got {
+            .Ok(fd) => {
+                let real = try linux.read_link(linux.HERE, "/proc/self/fd/$fd")
+                let _ = linux.Sys.close(fd)
+                return "${real?}$missing"
+            }
+            .Err(e) => {
+                if e.code != linux.ENOENT || there == "/" { fail e }
+                let slash = there.rfind("/") ?? 0
+                missing = "${there[slash..there.len()]}$missing"
+                there = if slash == 0 { "/" } else { there[0..slash].clone() }
+            }
+        }
+    }
+}
+
+/// Where programs in containers can reach us, if someone gives them this file.
+const SOCKET: str = "/run/docker.sock"
+
+/// Makes a folder that someone wants to mount, at `path` on the Mac. Returns where it is.
+priv fn make_source(source: str, path: str) -> str needs { std.sys.Fs, linux.Sys } fails { Problem } {
+    let own = "$ONLY_LINUX${std.path.normalize(source)}"
+    if (try linux.look_at(linux.HERE, own)) is .Ok(_) { return own }
+    if (try std.sys.Fs.make_dir_all(path)) is .Ok(_) { return path.clone() }
+    if is_place_of_mac(source) { fail problem(500, "error while creating mount source path '$source': macOS doesn't allow that") }
+    std.sys.Fs.make_dir_all(own) ?? fail problem(500, "error while creating mount source path '$source'")
+    own
+}
+
+/// Folders that people have containers use, but that only root can make on a Mac, such as `/etc/pihole`.
+const ONLY_LINUX: str = "/data/host"
+
+/// Whether a path means a place that only Macs have. When it can't be made there, it's a mistake.
+fn is_place_of_mac(path: str) -> bool {
+    for place in ["/Users", "/Volumes", "/Library", "/System", "/Applications", "/private", "/tmp"] {
+        if path == place || path.starts_with("$place/") { return true }
+    }
+    false
+}
+
+/// Where the sources of a container's mounts are in the VM, in the same order. Makes the folders that
+/// needn't be there.
+fn Engine.find_sources(e: Engine, mounts: Vec<Mounted>) -> Vec<str> needs { std.sys.Fs, linux.Sys } fails { Problem } {
+    let out: Vec<str> = []
+    for m in mounts {
+        let path = match m.kind {
+            "bind" => place_in_vm(m.source)?
+            "volume" => {
+                let v = e.volumes.get(m.name) ?? fail problem(404, "get ${m.name}: no such volume")
+                match v.saved.backing()? {
+                    .Mac { path } => place_in_vm(path)?
+                    _ => volume_files(m.name)
+                }
+            }
+            _ => ""
+        }
+        if m.kind == "bind" && !m.expected && (try linux.look_at(linux.HERE, path)) is .Err(_) { path = make_source(m.source, path)? }
+        if m.kind == "volume" && !m.part.is_empty() { check_part(path, m.part)? }
+        out.push(path)
+    }
+    out
+}
+
+/// Has Linux hear what programs on the Mac do with files that a container uses, for programs in it that wait
+/// for changes.
+fn Engine.watch_mac(mut e: Engine, c: u64, sources: Vec<str>) needs { linux.Sys } {
+    for path in sources {
+        if path.starts_with("$MAC/") && (try ask_to_watch(path, "1")) is .Ok(_) { e.containers[c].watched.push(path.clone()) }
+    }
+}
+
+fn Engine.stop_watching(mut e: Engine, c: u64) needs { linux.Sys } {
+    for path in std.mem.take(mut e.containers[c].watched) { let _ = (try ask_to_watch(path, "0")).ok() }
+}
+
+/// The Mac's side takes this attribute as a request, and doesn't keep it.
+priv fn ask_to_watch(path: str, how: str) needs { linux.Sys } fails { std.os.Errno } {
+    // Others, such as sockets, can't be opened.
+    let kind = linux.look_at(linux.HERE, path)?.mode & linux.S_IFMT
+    if kind != linux.S_IFDIR && kind != linux.S_IFREG { return }
+    let fd = linux.open(path, linux.O_RDONLY)?
+    defer { let _ = linux.Sys.close(fd) }
+    linux.set_attribute(fd, "trusted.vial.watch", how)?
+}
+
+/// The runtime looks it up again, but Docker has its own words for a part that isn't there.
+priv fn check_part(folder: str, part: str) needs { linux.Sys } fails { Problem } {
+    let got = try {
+        let at = linux.open(folder, linux.O_PATH | linux.O_DIRECTORY)?
+        let there = try linux.open_in(at, part, linux.O_PATH)
+        let _ = linux.Sys.close(at)
+        let _ = linux.Sys.close(there?)
+    }
+    if got is .Err(why) {
+        let path = "${folder.replace(DATA, DOCKER_ROOT)}/$part"
+        fail problem(404, "cannot access path $path: lstat $path: ${std.text.ascii_lower_str(std.sys.io_of(why.code, "").kind.message())}")
+    }
+}
+
+/// What the runtime has to do for it.
+fn Mounted.order(m: Mounted, source: str) -> oci.Mount {
+    let out = oci.new_mount(m.at, "bind", source)
+    match m.kind {
+        "tmpfs" => {
+            out = oci.new_mount(m.at, "tmpfs", "tmpfs")
+            out.options = ["nosuid", "nodev", "noexec"]
+            for o in m.options { out.options.push(o.clone()) }
+        }
+        "image" => {
+            out = oci.new_mount(m.at, "overlay", "overlay")
+            out.options = ["ro"]
+            for path in stack(m.layers) { out.options.push("lowerdir+=$path") }
+            // Linux doesn't put a single folder on nothing.
+            out.options.push("lowerdir+=$NO_FILES")
+        }
+        _ => {
+            out.options = [if m.shallow { "bind" } else { "rbind" }, "rprivate"]
+            if !m.writable {
+                out.options.push("ro")
+                if !m.shallow { out.options.push("rro") }
+            }
+        }
+    }
+    if !m.part.is_empty() { out.options.push("${oci.PART}${m.part}") }
+    out
+}
+
+/// A folder that stays empty.
+const NO_FILES: str = "/run/vial/empty"
+
+/// Puts a container's own mounts with the usual ones, which they can replace. Those that are inside
+/// others come later.
+fn merge_mounts(usual: Vec<oci.Mount>, own: Vec<oci.Mount>) -> Vec<oci.Mount> {
+    let out: Vec<oci.Mount> = []
+    let has_dev = false
+    for m in own { has_dev = has_dev || m.destination == "/dev" }
+    for u in usual {
+        let replaced = has_dev && u.destination.starts_with("/dev/")
+        for m in own { replaced = replaced || m.destination == u.destination }
+        if !replaced { out.push(u.clone()) }
+    }
+    let order: Vec<(u64, u64)> = []
+    for n in 0..own.len() { order.push((own[n].destination.split("/").len(), n)) }
+    std.slice.sort(mut order)
+    for (_, n) in order { out.push(own[n].clone()) }
+    out
+}
+
+/// What `docker inspect` says about a mount.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct MountFacts {
+    @std.Json(rename: "Type")
+    kind: str
+    @std.Json(omit_empty: true)
+    name: str
+    source: str
+    destination: str
+    @std.Json(omit_empty: true)
+    driver: str
+    mode: str
+    @std.Json(rename: "RW")
+    writable: bool
+    propagation: str
+}
+
+fn mount_facts(mounts: Vec<Mounted>) -> Vec<MountFacts> {
+    let out: Vec<MountFacts> = []
+    for m in mounts {
+        out.push(MountFacts {
+            kind: m.kind.clone(), name: m.name.clone(), source: if m.kind == "volume" { docker_path(m.name) } else { m.source.clone() }, destination: m.at.clone()
+            driver: if m.kind == "volume" { "local" } else { "" }, mode: m.mode.clone(), writable: m.writable, propagation: propagation_of(m)
+        })
+    }
+    out
+}

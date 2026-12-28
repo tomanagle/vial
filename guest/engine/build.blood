@@ -1,0 +1,452 @@
+namespace engine
+
+// `docker build` without BuildKit: the client sends the files and how to build them in one request, and
+// gets lines about it back. Only programs do that these days. BuildKit builds it all the same, but here
+// it's a process of ours that talks to it.
+
+/// What a `build` process has to do.
+@derive(std.Json)
+struct BuildJob {
+    /// How long the request's body is. `.None` when it comes in pieces.
+    size: Option<u64>
+    /// The files are in the request's body.
+    has_files: bool
+    /// Tells it from other builds.
+    id: str
+    /// The full names for the image.
+    names: Vec<str>
+    /// How to build it, in BuildKit's words.
+    options: Vec<Field>
+    /// Images that may have some of the steps already.
+    cache_from: Vec<str>
+    result: str
+    result_options: Vec<Field>
+    /// Where BuildKit can ask the client for files and passwords, or empty.
+    session: str
+    shares_network: bool
+    remembers: bool
+    /// How to sign in to registries, by their address.
+    logins: Map<str, Login>
+    /// The client wants to hear it from BuildKit itself.
+    raw: bool
+    /// It only wants to hear about failures.
+    quiet: bool
+}
+
+/// The client wants something else than an image.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct WantedResult {
+    @std.Json(rename: "Type")
+    kind: str
+    @std.Json(default: true)
+    attrs: Map<str, str>
+}
+
+/// Starts to build something, once BuildKit runs.
+fn Engine.start_build(mut e: Engine, n: u64, r: http1.Request, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let job = read_build(r, t)?
+    e.clients[n].build = t.value("buildid")
+    e.clients[n].files = job.id.clone()
+    e.ask_builder(n, "build", std.json.encode(job))?
+}
+
+/// Ends a build. Whoever waits for it notices when we hang up.
+fn Engine.cancel_build(mut e: Engine, id: str) needs { linux.Sys } {
+    for j in e.jobs {
+        if j.pid != 0 && j.client != NOBODY && j.what is .Build { .. } && e.clients[j.client].build == id { let _ = linux.Sys.kill(j.pid, linux.SIGKILL) }
+    }
+}
+
+/// Reads what someone wants to build, and how.
+fn read_build(r: http1.Request, t: http1.Target) -> BuildJob needs { std.sys.Random } fails { Problem } {
+    let from = t.value("remote")
+    let job = BuildJob {
+        size: size_of_body(r)?, has_files: from.is_empty(), id: random_hex(12), names: [], options: [], cache_from: read_list(t, "cachefrom")?, result: "moby", result_options: []
+        session: t.value("session"), shares_network: false, remembers: false, logins: read_logins(r.fields.get("x-registry-config") ?? ""), raw: false, quiet: t.is_on("q")
+    }
+    match t.value("version") {
+        "" | "1" => {}
+        "2" => job.raw = true
+        _ => fail problem(400, "invalid version \"${t.value("version")}\"")
+    }
+    if t.is_on("squash") { fail problem(400, "squash is only supported with experimental mode") }
+    if !t.values("securityopt").is_empty() { fail problem(400, "security options are not supported on linux") }
+    for name in t.values("t") {
+        if name.is_empty() { continue }
+        match (try oci.Reference.parse(name)) {
+            .Ok(full) if !full.digest.is_empty() => fail problem(400, "build tag cannot contain a digest")
+            .Ok(full) => if !job.names.contains(full.full()) { job.names.push(full.full()) }
+            .Err(why) => fail problem(400, why.why)
+        }
+    }
+    if !from.is_empty() && from != "client-session" { job.option("context", from) }
+    let file = t.value("dockerfile")
+    if !(file is "" | ".") { job.option("filename", file) }
+    if !t.value("target").is_empty() { job.option("target", t.value("target")) }
+    if t.is_on("nocache") { job.option("no-cache", "") }
+    job.option("image-resolve-mode", if t.is_on("pull") { "pull" } else { "default" })
+    if !t.value("platform").is_empty() { job.option("platform", t.value("platform")) }
+    match t.value("networkmode") {
+        "" | "default" | "bridge" => {}
+        "none" => job.option("force-network-mode", "none")
+        "host" => {
+            job.option("force-network-mode", "host")
+            job.shares_network = true
+        }
+        _ => fail problem(501, "Vial can't build in the network ${t.value("networkmode")} yet")
+    }
+    let values = t.value("buildargs")
+    if !values.is_empty() {
+        // A value that's missing only says that the name is known.
+        let all = std.json.decode<Map<str, Option<str>>>(values) ?? fail problem(400, "error reading build args")
+        for name in all.keys() {
+            let value = (all.get(name) ?? continue) ?? continue
+            job.option("build-arg:$name", value)
+            if name == "BUILDKIT_INLINE_CACHE" && value is "1" | "true" { job.remembers = true }
+        }
+    }
+    let labels = t.value("labels")
+    if !labels.is_empty() {
+        let all = std.json.decode<Map<str, str>>(labels) ?? fail problem(400, "error reading labels")
+        for name in all.keys() { job.option("label:$name", all.get(name) ?? "") }
+    }
+    let hosts: Vec<str> = []
+    for h in t.values("extrahosts") {
+        let parts = h.split_once(":") ?? fail problem(400, "invalid host $h")
+        if parts.before.is_empty() || parts.after.is_empty() { fail problem(400, "invalid host $h") }
+        hosts.push("${parts.before}=${if parts.after == "host-gateway" { linux.show_ip(ports.MAC) } else { parts.after.clone() }}")
+    }
+    if !hosts.is_empty() { job.option("add-hosts", std.text.join(hosts, ",")) }
+    if !(t.value("shmsize") is "" | "0") {
+        let size = std.num.parse_u64(t.value("shmsize")) ?? fail problem(400, "invalid shmsize: ${t.value("shmsize")}")
+        job.option("shm-size", "$size")
+    }
+    if !t.value("ulimits").is_empty() {
+        let limits: Vec<str> = []
+        for u in std.json.decode<Vec<Ulimit>>(t.value("ulimits")) ?? fail problem(400, "error reading ulimit settings") { limits.push("${u.name}=${u.soft}:${u.hard}") }
+        if !limits.is_empty() { job.option("ulimit", std.text.join(limits, ",")) }
+    }
+    if !t.value("outputs").is_empty() {
+        let all = std.json.decode<Vec<WantedResult>>(t.value("outputs")) ?? fail problem(400, "invalid outputs specified")
+        if all.len() > 1 { fail problem(400, "multiple outputs not supported") }
+        for o in all {
+            // That's Docker's word for no result at all.
+            job.result = if o.kind == "cacheonly" { "" } else { o.kind.clone() }
+            for name in o.attrs.keys() { job.result_options.push(Field { name: name.clone(), value: o.attrs.get(name) ?? "" }) }
+        }
+    }
+    job
+}
+
+priv fn BuildJob.option(mut j: BuildJob, name: str, value: str) { j.options.push(Field { name: name.clone(), value: value.clone() }) }
+
+/// Reads a list in a query.
+priv fn read_list(t: http1.Target, name: str) -> Vec<str> fails { Problem } {
+    let text = t.value(name)
+    if text.is_empty() || text == "null" { return [] }
+    std.json.decode<Vec<str>>(text) ?? fail problem(400, "error reading $name")
+}
+
+/// Reads the `X-Registry-Config` field: how to sign in to each registry, as JSON in base64. Docker doesn't
+/// mind if it's not valid.
+priv fn read_logins(field: str) -> Map<str, Login> {
+    if field.is_empty() { return Map.new() }
+    let bytes = std.enc.base64_decode_vec_with(field, .Url, .Lenient) ?? return Map.new()
+    oci.read_json<Map<str, Login>>(bytes) ?? Map.new()
+}
+
+/// Who to be at each registry, in the form that BuildKit asks for it.
+fn identities(logins: Map<str, Login>) -> Vec<buildkit.Identity> {
+    let out: Vec<buildkit.Identity> = []
+    for server in logins.keys() {
+        let l = logins.get(server) ?? continue
+        let host = host_of(registry_at(server))
+        if !l.identity_token.is_empty() {
+            out.push(buildkit.Identity { host, name: "", secret: l.identity_token.clone() })
+        } else if !l.username.is_empty() {
+            out.push(buildkit.Identity { host, name: l.username.clone(), secret: l.password.clone() })
+        }
+    }
+    out
+}
+
+/// A build that's going on.
+priv struct Building {
+    job: BuildJob
+    depot: buildkit.Depot
+    /// The answer. It's empty before there's something to say.
+    out: Vec<Outgoing>
+    /// What the client only wants to hear if it fails.
+    held: Vec<str>
+    /// The steps that it heard about, and whether also that we had them already.
+    steps: Map<str, bool>
+}
+
+/// One of the connections to BuildKit, each with one call.
+priv struct Conversation { fd: i32, talk: buildkit.Talk }
+
+const CALLS_CLIENT: u64 = 100
+/// How long BuildKit has to tell the rest, once the result is there.
+const LAST_WORDS_MS: u64 = 1000
+
+/// Builds something for a client.
+fn build() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let (errand, raw) = read_errand<BuilderErrand>()?
+    let job = errand.job<BuildJob>()?
+    let input = Incoming.new(job.size, raw)
+    let b = Building { job: job.clone(), depot: buildkit.Depot { address: errand.depot.clone() }, out: [], held: [], steps: Map.new() }
+    let got = try {
+        if job.has_files { save_files(mut input, job.id)? }
+        // Nobody answers before the request is over.
+        input.skip()?
+        b.run(errand.builder)?
+    }
+    if job.has_files { let _ = (try std.sys.Fs.remove(files_of(job.id))).ok() }
+    match got {
+        .Ok(_) => {}
+        .Err(p) => {
+            if p.status == CUT { fail p }
+            input.skip()?
+            for line in std.mem.take(mut b.held) { b.tell(line)? }
+            let (why, status, code) = if job.raw { (p.why.clone(), p.status, 0u64) } else { plain_failure(p.why, job.file()) }
+            if b.out.is_empty() { fail problem(status, why) }
+            let text = std.json.encode(why)
+            b.tell("{\"errorDetail\":{${if code != 0 { "\"code\":$code," } else { "" }}\"message\":$text},\"error\":$text}")?
+        }
+    }
+    if b.out.is_empty() { b.out.push(start_lines()?) }
+    b.out[0].end() ?? fail problem(CUT, "")
+}
+
+fn BuildJob.file(j: BuildJob) -> str {
+    for o in j.options { if o.name == "filename" { return o.value.clone() } }
+    "Dockerfile"
+}
+
+/// Writes the client's archive to where the depot finds it. BuildKit takes some for a Dockerfile unless
+/// they're compressed, so the others get the wrapping of one that is, in zstd's format, but with nothing in
+/// it made any smaller.
+priv fn save_files(mut input: Incoming, id: str) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    std.sys.Fs.make_dir_all(BUILDER_FILES) ?? fail problem(500, DISK_FAILED)
+    let part = std.bytes.Bytes.new()
+    // It takes this much to tell.
+    while part.len() < 4 && input.next(mut part)? {}
+    let packed = is_packed(part.view_of())
+    let out = std.bytes.Bytes.new()
+    let fd = linux.create_file(linux.HERE, files_of(id), 0o600) ?? fail problem(500, DISK_FAILED)
+    if !packed { out.push_bytes(WRAPPING) }
+    let got = try {
+        loop {
+            if packed { out.push_bytes(part.view_of()) } else { push_wrapped(mut out, part.view_of()) }
+            linux.write_all(fd, out.view_of()) ?? fail problem(500, DISK_FAILED)
+            out.clear()
+            part.clear()
+            if !input.next(mut part)? { break }
+        }
+        if !packed { linux.write_all(fd, WRAPPING_END) ?? fail problem(500, DISK_FAILED) }
+    }
+    let _ = linux.Sys.close(fd)
+    got?
+}
+
+/// Whether BuildKit can tell from the first bytes that it's an archive.
+priv fn is_packed(b: [u8]) -> bool { b.starts_with(b"BZh") || b.starts_with(b"\x1f\x8b\x08") || b.starts_with(b"\xfd7zX") || b.starts_with(b"\x28\xb5\x2f\xfd") }
+
+/// What identifies the format, and then that nobody has to remember more than 128 KB.
+const WRAPPING: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38]
+/// A last block with nothing in it.
+const WRAPPING_END: [u8; 3] = [0x01, 0x00, 0x00]
+const WRAPPED_MAX: u64 = 131072
+
+fn push_wrapped(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = std.num.min(bytes.len - at, WRAPPED_MAX)
+        // Its size, and then three bits: it's as it is, and not the last one.
+        for i in 0u64..3 { out.push_byte((n << 3 >> (i * 8) & 0xff).to_u8()) }
+        out.push_bytes(bytes[at..at + n])
+        at += n
+    }
+}
+
+/// Gives BuildKit the order, and passes on what it says.
+priv fn Building.run(mut b: Building, builder: i32) needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let session = b.job.session.clone()
+    let attendant: Vec<(buildkit.Attendant, buildkit.Tunnel)> = []
+    // Without one, BuildKit fails when a registry wants to know who it is.
+    if session.is_empty() {
+        session = b.job.id.clone()
+        attendant.push((buildkit.Attendant.new(identities(b.job.logins)), buildkit.Tunnel.new(buildkit.Attendant.about(session))))
+    }
+    let request = b.order(session)?
+    let lines: Vec<Conversation> = []
+    for (method, message) in [("Solve", request), ("Status", buildkit.status_request(b.job.id))] {
+        let l = Conversation { fd: reach_builder(builder)?, talk: buildkit.Talk.new(method, []) }
+        l.talk.send(message.view_of())
+        l.talk.finish()
+        lines.push(l)
+    }
+    let session_fd = if attendant.is_empty() { -1 } else { reach_builder(builder)? }
+    let poller = std.sys.Poll.open() ?? fail problem(500, "could not wait for events")
+    for (id, fd) in [(0u64, lines[0].fd), (1, lines[1].fd), (2, session_fd), (CALLS_CLIENT, LENT)] {
+        if fd >= 0 { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: id }, std.sys.Interest.empty().with(.Readable)) ?? fail problem(500, "could not wait for events") }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let part = std.bytes.Bytes.zeroed(IN_ONE_GO)
+    let digest = ""
+    let done_at: u64 = 0
+    loop {
+        for (a, tunnel) in mut attendant {
+            let said = std.mem.take(mut a.to_builder)
+            tunnel.hear_client(said.view_of())
+            send_to_builder(session_fd, mut tunnel.talk)?
+        }
+        for l in mut lines { if !l.talk.over { send_to_builder(l.fd, mut l.talk)? } }
+        if lines[0].talk.over {
+            if done_at == 0 { done_at = std.sys.Clock.now() }
+            if lines[1].talk.over || std.sys.Clock.now() - done_at > LAST_WORDS_MS * 1000000 { break }
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, if done_at == 0 { .None } else { .Some(LAST_WORDS_MS * 1000000) }) ?? fail problem(500, "could not wait for events")
+        for v in events {
+            if v.token.raw == CALLS_CLIENT {
+                // Someone who hangs up wants it to stop. That's what happens when we hang up too.
+                if (linux.Sys.receive(LENT, mut part.slice_mut(0, 1), linux.MSG_PEEK) ?? 0) == 0 { fail problem(CUT, "") }
+                let _ = (try std.sys.Poll.deregister(mut poller, LENT)).ok()
+                continue
+            }
+            let fd = if v.token.raw == 2 { session_fd } else { lines[v.token.raw].fd }
+            let size = (linux.Sys.receive(fd, mut part.slice_mut(0, IN_ONE_GO), 0) ?? 0).cast_unsigned()
+            if size == 0 {
+                let _ = (try std.sys.Poll.deregister(mut poller, fd)).ok()
+                if v.token.raw < 2 { lines[v.token.raw].talk.over = true }
+                continue
+            }
+            if v.token.raw == 2 {
+                for (a, tunnel) in mut attendant {
+                    tunnel.hear_builder(part.view_range(0, size)) ?? fail problem(500, UNCLEAR)
+                    let asked = std.mem.take(mut tunnel.to_client)
+                    a.hear(asked.view_of()) ?? fail problem(500, UNCLEAR)
+                }
+                continue
+            }
+            lines[v.token.raw].talk.hear(part.view_range(0, size)) ?? fail problem(500, UNCLEAR)
+            while lines[v.token.raw].talk.next() is .Some(m) {
+                if v.token.raw == 0 {
+                    digest = (buildkit.read_result(m.view_of()) ?? fail problem(500, UNCLEAR)).get("containerimage.digest") ?? ""
+                } else {
+                    b.show(m.view_of())?
+                }
+            }
+        }
+    }
+    if lines[0].talk.failure() is .Some(why) { fail problem(500, why) }
+    if !digest.is_empty() { b.finish(digest)? }
+}
+
+const UNCLEAR: str = "BuildKit's answer isn't valid"
+
+priv fn send_to_builder(fd: i32, mut t: buildkit.Talk) needs { linux.Sys } fails { Problem } {
+    linux.send_all(fd, t.to_builder.view_of()) ?? fail problem(500, "BuildKit stopped answering")
+    t.to_builder.clear()
+}
+
+priv fn Building.order(b: Building, session: str) -> std.bytes.Bytes needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let o = buildkit.Order.new(b.job.id)
+    o.session = session.clone()
+    if b.job.has_files { o.options.push(("context", "http://$DEPOT_HOST/files/${b.depot.address[DEPOT_HOST.len() + 1..b.depot.address.len()]}/${b.job.id}")) }
+    for f in b.job.options { o.options.push((f.name.clone(), f.value.clone())) }
+    let known: Vec<str> = []
+    for name in b.job.cache_from {
+        let r = oci.Reference.parse(name) ?? continue
+        known.push(if saved_image(r.full()) is .Some(_) { b.depot.name(r) } else { name.clone() })
+    }
+    if !known.is_empty() { o.options.push(("cache-from", std.text.join(known, ","))) }
+    o.result = b.job.result.clone()
+    for f in b.job.result_options { o.result_options.push((f.name.clone(), f.value.clone())) }
+    if b.job.result is "moby" | "image" && !b.job.names.is_empty() { o.result_options.push(("name", std.text.join(b.job.names, ","))) }
+    o.shares_network = b.job.shares_network
+    o.remembers = b.job.remembers
+    o.request(b.depot, servable_images()) ?? fail problem(500, "could not put the build in BuildKit's words")
+}
+
+/// Sends a line, whether the client wants to hear much or not.
+priv fn Building.tell(mut b: Building, json: str) needs { linux.Sys } fails { Problem } {
+    if b.out.is_empty() { b.out.push(start_lines()?) }
+    b.out[0].say(json)?
+}
+
+priv fn Building.say(mut b: Building, json: str) needs { linux.Sys } fails { Problem } {
+    if b.job.quiet { b.held.push(json.clone()) } else { b.tell(json)? }
+}
+
+priv fn Building.stream(mut b: Building, text: str) needs { linux.Sys } fails { Problem } { b.say("{\"stream\":${std.json.encode(text)}}")? }
+
+/// Tells the client what happened.
+priv fn Building.show(mut b: Building, m: [u8]) needs { linux.Sys } fails { Problem } {
+    let clean = buildkit.clean_status(m, b.depot) ?? fail problem(500, UNCLEAR)
+    if b.job.raw {
+        b.say("{\"id\":\"moby.buildkit.trace\",\"aux\":\"${std.enc.base64_str(clean.view_of(), .Standard)}\"}")?
+        return
+    }
+    let p = buildkit.read_progress(clean.view_of()) ?? fail problem(500, UNCLEAR)
+    for s in p.steps {
+        if !s.started && !s.cached { continue }
+        let (place, what) = split_step(s.name) ?? continue
+        if !b.steps.contains(s.id) { b.stream("Step $place : $what\n")? }
+        if s.cached && !(b.steps.get(s.id) ?? false) { b.stream(" ---> Using cache\n")? }
+        b.steps.insert(s.id.clone(), s.cached)
+    }
+    for o in p.output {
+        let text = o.text.clone().into_str_lossy()
+        b.stream(if o.errors { "\u{1b}[91m$text\u{1b}[0m" } else { text })?
+    }
+}
+
+/// Takes a name such as `[build 2/3] RUN make` apart. The others are about what BuildKit does on its own.
+fn split_step(name: str) -> Option<(str, str)> {
+    if !name.starts_with("[") { return .None }
+    let end = name.find("] ") ?? return .None
+    // The name of the stage may be first.
+    let inside = name[1..end].clone()
+    let place = if (try inside.rfind(" ")) is .Ok(at) { inside[at + 1..inside.len()].clone() } else { inside }
+    if is_place(place) { .Some((place, name[end + 2..name.len()].clone())) } else { .None }
+}
+
+priv fn is_place(text: str) -> bool {
+    let parts = text.split_once("/") ?? return false
+    let (n, of): (Option<u64>, Option<u64>) = (try std.num.parse_u64(parts.before), try std.num.parse_u64(parts.after))
+    n.is_some() && of.is_some()
+}
+
+/// The image is there.
+priv fn Building.finish(mut b: Building, id: str) needs { linux.Sys } fails { Problem } {
+    if b.job.raw {
+        b.tell("{\"id\":\"moby.image.id\",\"aux\":{\"ID\":\"$id\"}}")?
+        return
+    }
+    if b.job.quiet {
+        b.tell("{\"stream\":\"$id\\n\"}")?
+        return
+    }
+    b.tell("{\"aux\":{\"ID\":\"$id\"}}")?
+    b.stream("Successfully built ${hex_of(id)[0..12]}\n")?
+    for name in b.job.names { b.stream("Successfully tagged ${short_name(name)}\n")? }
+}
+
+/// Puts a failure in the words that programs look for, with a status for when it's the whole answer, and
+/// what a command returned.
+fn plain_failure(why: str, file: str) -> (str, u16, u64) {
+    let ended = "\" did not complete successfully: exit code: "
+    if (try why.strip_prefix("process \"")) is .Ok(rest) {
+        if (try rest.split_once(ended)) is .Ok(parts) {
+            let command = parts.before.replace("\\\"", "\"").replace("\\\\", "\\")
+            let digits = parts.after[0..std.text.find_byte_from(parts.after, 0) { c => c < '0' || c > '9' } ?? parts.after.len()].clone()
+            return ("The command '$command' returned a non-zero code: $digits", 500, std.num.parse_u64(digits) ?? 1)
+        }
+    }
+    if why.starts_with("failed to read dockerfile: ") && why.contains("no such file") { return ("Cannot locate specified Dockerfile: $file", 500, 0) }
+    if why.starts_with("dockerfile parse error") || why.starts_with("target stage ") { return (why.clone(), 400, 0) }
+    (why.clone(), 500, 0)
+}

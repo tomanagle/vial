@@ -1,0 +1,511 @@
+namespace engine
+
+// How containers are plugged into their networks. A container's own network is made before it starts,
+// and has a link for each network it's on.
+
+/// A container's place on a network.
+@derive(std.Json)
+struct Endpoint {
+    network: str
+    /// Empty until the network was there.
+    network_id: str
+    /// What the container asked for.
+    wanted_ip: str
+    wanted_hardware: str
+    /// More names that others on the network can reach it by.
+    aliases: Vec<str>
+    /// What only this one calls others, such as `shop-db-1:db`.
+    @std.Json(default: true)
+    links: Vec<str>
+    options: Map<str, str>
+    priority: i64
+
+    // The rest is only there while the container runs.
+
+    id: str
+    ip: u32
+    /// What the link is called in the container.
+    link: str
+}
+
+/// Whether the container is plugged in here right now.
+fn Endpoint.is_live(p: Endpoint) -> bool { !p.id.is_empty() }
+
+fn Endpoint.hardware(p: Endpoint) -> Vec<u8> { read_hardware(p.wanted_hardware) ?? hardware_of(p.ip) }
+
+/// The name of the VM's end of the link.
+priv fn Endpoint.far_link(p: Endpoint) -> str { "v${p.id[0..14]}" }
+
+fn read_hardware(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for part in text.replace("-", ":").split(":") {
+        if part.len() != 2 { return .None }
+        out.push((std.enc.hex_decode_vec(part) ?? return .None).get(0) ?? return .None)
+    }
+    // Those with the lowest bit set are for groups.
+    if out.len() == 6 && out[0] & 1 == 0 { .Some(out) } else { .None }
+}
+
+fn show_hardware(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        if !out.is_empty() { out.push(":") }
+        out.push(std.enc.hex_str([b]))
+    }
+    out
+}
+
+/// Whose network a container has.
+enum Mode {
+    /// Its own, which joins the ones it's on.
+    Joined
+    /// Its own, which leads nowhere.
+    Alone
+    /// The one for everyone who asked for the host's.
+    Host
+    /// The same as another container.
+    With(str)
+}
+
+fn Terms.mode(t: Terms) -> Mode {
+    match t.network_mode {
+        "none" => .Alone
+        "host" => .Host
+        other => {
+            if (try other.strip_prefix("container:")) is .Ok(name) { return .With(name.clone()) }
+            .Joined
+        }
+    }
+}
+
+/// The network that a container is on first of all.
+fn Terms.main_network(t: Terms) -> str { if t.network_mode is "" | "default" { DEFAULT } else { t.network_mode.clone() } }
+
+/// Works out which networks a new container will be on.
+fn Engine.read_endpoints(e: Engine, t: Terms, asked: Map<str, EndpointSettings>) -> Vec<Endpoint> fails { Problem } {
+    let out: Vec<Endpoint> = []
+    if t.mode() is .With(_) { return out }
+    let main = t.main_network()
+    let settings: Vec<(str, EndpointSettings)> = [(main.clone(), std.Default.default())]
+    for name in asked.keys() {
+        let s = asked.get(name) ?? continue
+        if e.same_network(name, main) { settings[0].1 = s } else { settings.push((name.clone(), s)) }
+    }
+    if settings[0].1.links.is_empty() { settings[0].1.links = t.links.clone() }
+    if !t.links.is_empty() && t.mode() is .Host { fail problem(400, "conflicting options: host type networking can't be used with links. This would result in undefined behavior") }
+    if main == DEFAULT {
+        for l in t.links { let _ = e.find_container(split_link(l).0) ?? fail problem(400, "could not get container for ${split_link(l).0}: No such container: ${split_link(l).0}") }
+    }
+    if settings.len() > 1 && t.mode() is .Alone | .Host { fail problem(400, "conflicting options: cannot attach both user-defined and non-user-defined network-modes") }
+    for (name, s) in settings {
+        let p = try e.new_endpoint(name, s)
+        match move p {
+            .Ok(p) => out.push(p)
+            .Err(why) => fail problem(why.status, "invalid config for network $name: ${why.why}")
+        }
+    }
+    out
+}
+
+priv fn Engine.same_network(e: Engine, a: str, b: str) -> bool {
+    if a == b { return true }
+    let one = e.find_network(a) ?? return false
+    let other = e.find_network(b) ?? return false
+    one == other
+}
+
+/// Checks what a container wants on a network. The network needn't be there yet.
+fn Engine.new_endpoint(e: Engine, network: str, s: EndpointSettings) -> Endpoint fails { Problem } {
+    let p = Endpoint {
+        network: network.clone(), network_id: "", wanted_ip: s.ipam_config.ipv4_address.clone(), wanted_hardware: s.mac_address.clone()
+        aliases: s.aliases.clone(), links: s.links.clone(), options: s.driver_opts.clone(), priority: s.gw_priority, id: "", ip: 0, link: ""
+    }
+    if !s.ipam_config.ipv6_address.is_empty() { fail problem(501, "Vial doesn't support IPv6 addresses (--ip6) yet") }
+    if !p.wanted_hardware.is_empty() && read_hardware(p.wanted_hardware) is .None { fail problem(400, "invalid MAC address: ${p.wanted_hardware}") }
+    let found = try e.find_network(network)
+    let name = network.clone()
+    if found is .Ok(n) {
+        name = e.networks[n].saved.name.clone()
+        p.network = name.clone()
+        p.network_id = e.networks[n].saved.id.clone()
+    }
+    let problems: Vec<str> = []
+    if is_predefined(name) && !p.aliases.is_empty() { problems.push("network-scoped aliases are only supported for user-defined networks") }
+    if !p.wanted_ip.is_empty() {
+        let ip = read_ip(p.wanted_ip) ?? fail problem(400, "invalid IPv4 address: ${p.wanted_ip}")
+        if is_predefined(name) { problems.push("user-specified IP address is supported on user-defined networks only") }
+        if found is .Ok(n) && !e.networks[n].block.has(ip) { problems.push("no configured subnet contains IP address ${p.wanted_ip}") }
+    }
+    if problems.len() == 1 { fail problem(400, "invalid endpoint settings:\n${problems[0]}") }
+    if problems.len() > 1 {
+        let all = "invalid endpoint settings:"
+        for why in problems { all.push("\n* $why") }
+        fail problem(400, all)
+    }
+    p
+}
+
+/// Gives a container its network. The runtime starts it in there. Returns the path of the network's
+/// file, or nothing if the runtime should make one that leads nowhere.
+fn Engine.plug_in(mut e: Engine, c: u64) -> str needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let got = try e.plug_all(c)
+    if got is .Err(p) {
+        e.unplug(c)
+        fail problem(p.status, "failed to set up container networking: ${p.why}")
+    }
+    if e.containers[c].net < 0 { "" } else { "/proc/${linux.Sys.getpid()}/fd/${e.containers[c].net}" }
+}
+
+priv fn Engine.plug_all(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    match e.containers[c].terms.mode() {
+        .Alone => {
+            e.containers[c].saved.endpoints[0].id = random_hex(32)
+            e.joined(c, 0)
+            return
+        }
+        .With(other) => {
+            let o = e.find_container(other)?
+            if e.containers[o].state != .Running { fail problem(409, "cannot join network of a non running container: ${e.containers[o].saved.id}") }
+            e.containers[c].net = e.network_file(o)?
+            return
+        }
+        .Host => {
+            e.containers[c].net = e.host_network()?
+            e.containers[c].saved.endpoints[0].id = random_hex(32)
+            e.joined(c, 0)
+            return
+        }
+        .Joined => e.check_links(c)?
+    }
+    e.wait_for_agent()?
+    // The first one becomes `eth0`, and it's the one that leads outside.
+    let order: Vec<(bool, i64, str, u64)> = []
+    for i in 0..e.containers[c].saved.endpoints.len() {
+        let n = e.join(c, i)?
+        let p = e.containers[c].saved.endpoints[i]
+        order.push((e.networks[n].saved.internal, -p.priority, p.network.clone(), i))
+    }
+    std.slice.sort(mut order)
+    let (inside, here) = linux.start_network() ?? fail problem(500, "could not make a network for the container")
+    e.containers[c].net = inside
+    let got = try {
+        prepare_network()?
+        for k in 0..order.len() { e.wire(c, order[k].3, "eth$k")? }
+        e.set_routes(c)?
+    }
+    come_back(here)
+    if got is .Err(why) { fail problem(500, "could not connect the container: ${reason(why)}") }
+    e.publish_all(c)?
+    e.tell_agent()
+    // Those that link to this one may have found it elsewhere before.
+    for x in 0..e.containers.len() {
+        if x != c && e.containers[x].state == .Running && !e.containers[x].saved.endpoints.is_empty() && !e.link_lines(x).is_empty() { e.write_hosts(x) }
+    }
+}
+
+priv fn reason(e: std.os.Errno) -> str { std.sys.io_of(e.code, "").kind.message() }
+
+/// Returns the engine to the VM's own network, whatever happened elsewhere.
+fn come_back(here: i32) needs { linux.Sys } {
+    let got = try linux.go_back(here)
+    assert got is .Ok(_)
+}
+
+/// Settings for a new network, and for links that are made in it from now on. We have no IPv6. And a container may
+/// pass on packets of others, as with Docker, for example to have them go through a VPN.
+priv fn prepare_network() needs { linux.Sys } fails { std.os.Errno } {
+    linux.write_setting(linux.HERE, "/proc/sys/net/ipv4/ip_forward", "1")?
+    linux.write_setting(linux.HERE, "/proc/sys/net/ipv6/conf/default/disable_ipv6", "1")?
+}
+
+/// A file that stands for the network of a running container.
+priv fn Engine.network_file(e: Engine, c: u64) -> i32 needs { linux.Sys } fails { Problem } {
+    let pid = e.programs[e.containers[c].program].pid
+    linux.open("/proc/$pid/ns/net", linux.O_RDONLY) ?? fail problem(409, "container ${e.containers[c].saved.id} is not running")
+}
+
+/// Gives a container an address on a network, which gets its bridge if it has none.
+priv fn Engine.join(mut e: Engine, c: u64, i: u64) -> u64 needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let p = e.containers[c].saved.endpoints[i].clone()
+    // Another one with the same name will do.
+    let known = try e.find_network(if p.network_id.is_empty() { p.network } else { p.network_id })
+    let n = match known {
+        .Ok(n) => n
+        .Err(_) => e.find_network(p.network)?
+    }
+    let built = try e.build_bridge(n)
+    if built is .Err(why) { fail problem(500, "could not make the bridge ${e.networks[n].bridge_name()}: ${reason(why)}") }
+    let ip = if p.wanted_ip.is_empty() { e.pick_address(n)? } else {
+        let ip = read_ip(p.wanted_ip) ?? 0
+        if !e.networks[n].block.has(ip) { fail problem(400, "invalid endpoint settings:\nno configured subnet contains IP address ${p.wanted_ip}") }
+        let taken = ip == e.networks[n].gateway
+        for (other, k) in e.members_of(n) { taken = taken || e.containers[other].saved.endpoints[k].ip == ip }
+        if taken { fail problem(403, "Address already in use") }
+        ip
+    }
+    e.containers[c].saved.endpoints[i].network = e.networks[n].saved.name.clone()
+    e.containers[c].saved.endpoints[i].network_id = e.networks[n].saved.id.clone()
+    e.containers[c].saved.endpoints[i].id = random_hex(32)
+    e.containers[c].saved.endpoints[i].ip = ip
+    e.joined(c, i)
+    n
+}
+
+priv fn Engine.joined(mut e: Engine, c: u64, i: u64) needs { std.sys.Clock } {
+    e.network_event("connect", c, i)
+}
+
+/// Puts a link between a container and a network's bridge. This process is in the container's network
+/// here.
+priv fn Engine.wire(mut e: Engine, c: u64, i: u64, name: str) needs { linux.Sys } fails { std.os.Errno } {
+    e.containers[c].saved.endpoints[i].link = name.clone()
+    let p = e.containers[c].saved.endpoints[i]
+    let n = e.networks[e.network_of(p)]
+    linux.add_pair(e.routes, p.far_link(), n.link, e.containers[c].link_group(), e.containers[c].net, name, p.hardware(), n.mtu())?
+    let link = linux.find_link(name)?
+    let routes = linux.open_netlink(linux.ROUTES)?
+    let got = try {
+        linux.add_address(routes, link, p.ip, n.block.bits)?
+        linux.start_link(routes, link)?
+    }
+    let _ = linux.Sys.close(routes)
+    if got is .Err(why) { fail why }
+}
+
+fn Engine.network_of(e: Engine, p: Endpoint) -> u64 {
+    for n in 0..e.networks.len() {
+        if !e.networks[n].gone && e.networks[n].saved.id == p.network_id { return n }
+    }
+    0
+}
+
+/// The endpoint that leads outside. `.None` if there's none.
+fn Engine.way_out(e: Engine, c: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let all = e.containers[c].saved.endpoints
+    for i in 0..all.len() {
+        if !all[i].is_live() || all[i].ip == 0 || e.networks[e.network_of(all[i])].saved.internal { continue }
+        if best is .Some(b) && (-all[b].priority, all[b].network.clone()) < (-all[i].priority, all[i].network.clone()) { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Tells a container where everything else is. Without a way out, it still reaches the name server.
+/// This process is in the container's network here.
+priv fn Engine.set_routes(e: Engine, c: u64) needs { linux.Sys } fails { std.os.Errno } {
+    let out = e.way_out(c)
+    let i = out ?? 0
+    if e.containers[c].saved.endpoints.is_empty() { return }
+    let p = e.containers[c].saved.endpoints[i]
+    let gateway = e.networks[e.network_of(p)].gateway
+    let link = linux.find_link(p.link)?
+    let routes = linux.open_netlink(linux.ROUTES)?
+    let got = try linux.add_route(routes, if out is .Some(_) {
+        linux.Route { gateway, link }
+    } else {
+        linux.Route { to: ports.NAMES_BEHIND, bits: 31, gateway, link }
+    })
+    let _ = linux.Sys.close(routes)
+    if got is .Err(why) { fail why }
+}
+
+/// The network that all containers with `--network host` share, as a new file. On other systems,
+/// that's the computer's own. Ours has nothing for them in it.
+priv fn Engine.host_network(mut e: Engine) -> i32 needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let again: i32 = 1030
+    if e.host_net < 0 {
+        e.wait_for_agent()?
+        let n = e.find_network(HOST)?
+        let made = try e.build_bridge(n)
+        if made is .Err(why) { fail problem(500, "could not make the host's network: ${reason(why)}") }
+        let (inside, here) = linux.start_network() ?? fail problem(500, "could not make the host's network")
+        let sockets: i32 = -1
+        let got = try {
+            prepare_network()?
+            linux.start_loopback()?
+            sockets = linux.open_netlink(linux.SOCKETS)?
+            let network = e.networks[n]
+            let ip = network.gateway + 1
+            linux.add_pair(e.routes, "vhost", network.link, 0, inside, "eth0", hardware_of(ip), network.mtu())?
+            let link = linux.find_link("eth0")?
+            let routes = linux.open_netlink(linux.ROUTES)?
+            linux.add_address(routes, link, ip, network.block.bits)?
+            linux.start_link(routes, link)?
+            linux.add_route(routes, linux.Route { gateway: network.gateway, link })?
+            let _ = linux.Sys.close(routes)
+        }
+        come_back(here)
+        if got is .Err(why) {
+            let _ = linux.Sys.close(inside)
+            fail problem(500, "could not connect the host's network: ${reason(why)}")
+        }
+        e.host_net = inside
+        e.host_sockets = sockets
+        e.tell_agent()
+    }
+    linux.Sys.file_control(e.host_net, again, 0) ?? fail problem(500, "could not open the host's network")
+}
+
+/// Takes a container that doesn't run any more off its networks.
+fn Engine.unplug(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    e.unpublish(c)
+    let changed = false
+    for i in 0..e.containers[c].saved.endpoints.len() {
+        if e.containers[c].saved.endpoints[i].ip != 0 {
+            changed = true
+            e.pull_out(c, i)
+        } else if e.containers[c].saved.endpoints[i].is_live() {
+            e.network_event("disconnect", c, i)
+        }
+        e.containers[c].saved.endpoints[i].id = ""
+    }
+    if e.containers[c].net >= 0 { let _ = linux.Sys.close(e.containers[c].net) }
+    e.containers[c].net = -1
+    if changed { e.tell_agent() }
+    e.update_host_ports(c)
+}
+
+/// Pulls out one of a container's links. Removing it would take long, so we leave that to Linux, which
+/// does it in the background once the network that has the container's end is gone.
+priv fn Engine.pull_out(mut e: Engine, c: u64, i: u64) needs { linux.Sys, std.sys.Clock } {
+    e.network_event("disconnect", c, i)
+    let _ = (try linux.free_link(e.routes, e.containers[c].saved.endpoints[i].far_link())).ok()
+    e.containers[c].saved.endpoints[i].id = ""
+    e.containers[c].saved.endpoints[i].ip = 0
+    e.containers[c].saved.endpoints[i].link = ""
+}
+
+/// Puts a container on one more network, now if it's running, and otherwise when it starts.
+fn Engine.connect_container(mut e: Engine, n: u64, c: u64, s: EndpointSettings) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let (network, name) = (e.networks[n].saved.clone(), e.containers[c].saved.name.clone())
+    match e.containers[c].terms.mode() {
+        .With(_) => fail problem(403, "container sharing network namespace with another container or host cannot be connected to any other network")
+        .Host => fail problem(403, "container sharing network namespace with another container or host cannot be connected to any other network")
+        .Alone => fail problem(400, "container cannot be connected to multiple networks with one of the networks in private (none) mode")
+        .Joined => {}
+    }
+    if network.name == HOST { fail problem(400, "cannot connect container to host network - container must be created in host network mode") }
+    if network.name == NONE { fail problem(400, "container cannot be connected to multiple networks with one of the networks in private (none) mode") }
+    for p in e.containers[c].saved.endpoints {
+        if p.network == network.name || p.network_id == network.id { fail problem(403, "endpoint with name $name already exists in network ${network.name}") }
+    }
+    let i = e.containers[c].saved.endpoints.len()
+    e.containers[c].saved.endpoints.push(e.new_endpoint(network.id, s)?)
+    if e.containers[c].state.is_live() {
+        let before = e.way_out(c)
+        let got = try e.plug_one(c, i)
+        if got is .Err(p) {
+            if e.containers[c].saved.endpoints[i].is_live() { e.pull_out(c, i) }
+            let _ = (try e.containers[c].saved.endpoints.pop()).ok()
+            fail p
+        }
+        e.moved(c, before != e.way_out(c))
+    }
+    e.keep(c)
+}
+
+priv fn Engine.plug_one(mut e: Engine, c: u64, i: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    e.wait_for_agent()?
+    let _ = e.join(c, i)?
+    // The first name that no other link has.
+    let k: u64 = 0
+    let taken: Vec<str> = []
+    for p in e.containers[c].saved.endpoints { taken.push(p.link.clone()) }
+    while taken.contains("eth$k") { k += 1 }
+    let here = linux.enter_network(e.containers[c].net) ?? fail problem(500, "could not enter the container's network")
+    let got = try {
+        e.wire(c, i, "eth$k")?
+        e.set_routes(c)?
+    }
+    come_back(here)
+    if got is .Err(why) { fail problem(500, "could not connect the container: ${reason(why)}") }
+}
+
+/// Takes a container off a network.
+fn Engine.disconnect_container(mut e: Engine, n: u64, c: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let network = e.networks[n].saved.clone()
+    if e.containers[c].terms.mode() is .Host { fail problem(403, "container cannot be disconnected from host network or connected to host network") }
+    let found: Option<u64> = .None
+    for i in 0..e.containers[c].saved.endpoints.len() {
+        let p = e.containers[c].saved.endpoints[i]
+        if p.network == network.name || p.network_id == network.id { found = .Some(i) }
+    }
+    let i = found ?? fail problem(500, "container ${e.containers[c].saved.id} is not connected to network ${network.name}")
+    let live = e.containers[c].state.is_live() && e.containers[c].net >= 0
+    let was_out = e.way_out(c) == .Some(i)
+    if live {
+        let taken = try linux.take_link(e.containers[c].net, e.containers[c].saved.endpoints[i].link)
+        if taken is .Err(why) { fail problem(500, "could not disconnect the container: ${std.sys.io_of(why.code, "").kind.message()}") }
+        e.pull_out(c, i)
+    }
+    let _ = e.containers[c].saved.endpoints.try_remove(i)
+    if live {
+        if was_out && (try linux.enter_network(e.containers[c].net)) is .Ok(here) {
+            let _ = (try e.set_routes(c)).ok()
+            come_back(here)
+        }
+        e.moved(c, was_out)
+    }
+    e.keep(c)
+}
+
+/// Lets everyone know that a running container's addresses are different now.
+priv fn Engine.moved(mut e: Engine, c: u64, other_way_out: bool) needs { std.sys.Host, linux.Sys } {
+    e.tell_agent()
+    e.write_hosts(c)
+    if other_way_out { e.publish_again(c) }
+}
+
+/// Changes the `/etc/hosts` of a running container.
+priv fn Engine.write_hosts(e: Engine, c: u64) needs { linux.Sys } {
+    let text = hosts_file(e.containers[c].terms, e.containers[c].saved, e.link_lines(c))
+    // The container has this very file mounted, so it can't be replaced.
+    let _ = (try linux.write_file("${run_folder(e.containers[c].saved.id)}/hosts", text, 0o644)).ok()
+}
+
+/// The container that a link is to, and what it's called there.
+fn split_link(link: str) -> (str, str) {
+    let colon = link.rfind(":") ?? return (link.clone(), link.clone())
+    (link[0..colon].clone(), link[colon + 1..link.len()].clone())
+}
+
+/// The containers that a container links to on one of its networks: what it calls them, which they are, and
+/// their addresses.
+fn Engine.linked(e: Engine, c: u64, i: u64) -> Vec<(str, u64, u32)> {
+    let out: Vec<(str, u64, u32)> = []
+    let mine = e.containers[c].saved.endpoints[i]
+    for l in mine.links {
+        let (name, alias) = split_link(l)
+        let o = e.find_container(name) ?? continue
+        for p in e.containers[o].saved.endpoints {
+            if p.network == mine.network && p.is_live() && p.ip != 0 { out.push((alias.clone(), o, p.ip)) }
+        }
+    }
+    out
+}
+
+/// The part of `/etc/hosts` for links. Only the default network needs it. On others, the name server knows.
+fn Engine.link_lines(e: Engine, c: u64) -> str {
+    let out = ""
+    if !(e.containers[c].terms.mode() is .Joined) || e.containers[c].terms.main_network() != DEFAULT { return out }
+    for (alias, o, ip) in e.linked(c, 0) {
+        let s = e.containers[o].saved
+        out.push("${linux.show_ip(ip)}\t$alias ${s.id[0..12]}${if alias == s.name { "" } else { " ${s.name}" }}\n")
+    }
+    out
+}
+
+/// On the default network, containers only start once those that they link to are there.
+priv fn Engine.check_links(e: Engine, c: u64) fails { Problem } {
+    if e.containers[c].terms.main_network() != DEFAULT { return }
+    for l in e.containers[c].saved.endpoints[0].links {
+        let (name, alias) = split_link(l)
+        let o = e.find_container(name)?
+        let s = e.containers[o].saved
+        if !e.containers[o].state.is_live() { fail problem(500, "Cannot link to a non running container: /${s.name} AS /${e.containers[c].saved.name}/$alias") }
+        let there = false
+        for p in s.endpoints { there = there || p.network == DEFAULT }
+        if !there { fail problem(500, "container ${s.id} not attached to default bridge network") }
+    }
+}

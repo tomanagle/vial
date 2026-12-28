@@ -1,0 +1,6 @@
+namespace engine
+
+test "addresses in Linux's table of connections" {
+    assert name_in_table(linux.Place { ip: 0x7f000001, port: 41 }) == "0100007F:0029"
+    assert name_in_table(linux.Place { ip: 0xc0a80afe, port: 65530 }) == "FE0AA8C0:FFFA"
+}

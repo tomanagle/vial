@@ -1,0 +1,196 @@
+namespace engine
+
+// Health checks: a program that runs in the container every now and then, and says by how it ends
+// whether the container works. Compose waits for that before it starts what depends on it.
+
+/// What to run, and how often. Times are in nanoseconds, and 0 stands for the usual.
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct HealthSetup {
+    /// `CMD` and a command, `CMD-SHELL` and a line for the shell, or `NONE`.
+    @std.Json(omit_empty: true, rename: "Test")
+    words: Vec<str>
+    @std.Json(default: true)
+    interval: i64
+    @std.Json(default: true)
+    timeout: i64
+    @std.Json(default: true)
+    start_period: i64
+    @std.Json(default: true)
+    start_interval: i64
+    @std.Json(default: true)
+    retries: i64
+}
+
+/// How a container is doing.
+struct Health {
+    setup: HealthSetup
+    word: Fitness
+    /// How often it failed in a row.
+    streak: i64
+    /// The last few answers.
+    log: Vec<Answer>
+    /// The check that's running, by its place in `execs`, or -1.
+    exec: i64
+    /// When it began.
+    since: i64
+    late: bool
+    /// It was time for the next check while the container slept.
+    held: bool
+}
+
+@derive(Copy, Eq)
+enum Fitness { Unknown, Starting, Healthy, Unhealthy }
+
+fn Fitness.word(f: Fitness) -> str {
+    match f {
+        .Unknown => "none"
+        .Starting => "starting"
+        .Healthy => "healthy"
+        .Unhealthy => "unhealthy"
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Answer { start: str, end: str, exit_code: i64, output: str }
+
+/// What `docker inspect` shows.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct HealthFacts { status: str, failing_streak: i64, log: Vec<Answer> }
+
+const ANSWERS_KEPT: u64 = 5
+const ANSWER_LONGEST: u64 = 4096
+
+/// Reads what someone asked for, and fills in the rest from the image. Empty when there's nothing to check.
+fn read_health(json: str, image: str) -> HealthSetup fails { Problem } {
+    let own: HealthSetup = if json is "" | "null" { std.Default.default() } else { oci.read_json<HealthSetup>(json) ?? fail problem(400, "invalid Healthcheck") }
+    let usual: HealthSetup = if image is "" | "null" { std.Default.default() } else { oci.read_json<HealthSetup>(image) ?? std.Default.default() }
+    let least: i64 = 1000000
+    for (name, value) in [("Interval", own.interval), ("Timeout", own.timeout), ("StartPeriod", own.start_period), ("StartInterval", own.start_interval)] {
+        if value != 0 && value < least { fail problem(400, "$name in Healthcheck cannot be less than 1ms") }
+    }
+    if own.retries < 0 { fail problem(400, "Retries in Healthcheck cannot be negative") }
+    if own.words.is_empty() { own.words = usual.words.clone() }
+    if own.interval == 0 { own.interval = usual.interval }
+    if own.timeout == 0 { own.timeout = usual.timeout }
+    if own.start_period == 0 { own.start_period = usual.start_period }
+    if own.start_interval == 0 { own.start_interval = usual.start_interval }
+    if own.retries == 0 { own.retries = usual.retries }
+    if !own.words.is_empty() && !(own.words[0] is "CMD" | "CMD-SHELL" | "NONE") { fail problem(400, "Unknown healthcheck type '${own.words[0]}' (expected 'CMD')") }
+    own
+}
+
+fn Health.new(move setup: HealthSetup) -> Health { Health { setup, word: .Unknown, streak: 0, log: [], exec: -1, since: 0, late: false, held: false } }
+
+priv fn Health.is_checked(h: Health) -> bool { h.setup.words.len() > 1 && h.setup.words[0] != "NONE" }
+
+fn Health.facts(h: Health) -> Option<HealthFacts> {
+    if h.word == .Unknown { return .None }
+    .Some(HealthFacts { status: h.word.word(), failing_streak: h.streak, log: h.log.clone() })
+}
+
+priv fn usual(value: i64, seconds: i64) -> i64 { if value == 0 { seconds * 1000000000 } else { value } }
+
+/// The container has just started.
+fn Engine.start_checks(mut e: Engine, c: u64) needs { std.sys.Host } {
+    if !e.containers[c].health.is_checked() { return }
+    e.containers[c].health.word = .Starting
+    e.containers[c].health.streak = 0
+    e.containers[c].health.exec = -1
+    e.next_check(c)
+}
+
+/// The container has ended, so it isn't healthy.
+fn Engine.stop_checks(mut e: Engine, c: u64) {
+    if e.containers[c].health.word != .Unknown { e.containers[c].health.word = .Unhealthy }
+    e.containers[c].health.exec = -1
+}
+
+fn Engine.next_check(mut e: Engine, c: u64) needs { std.sys.Host } {
+    let h = e.containers[c].health
+    let young = h.word == .Starting && std.sys.Clock.wall().ns - e.containers[c].saved.started < h.setup.start_period
+    let wait = if young { usual(h.setup.start_interval, 5) } else { usual(h.setup.interval, 30) }
+    e.later((wait / 1000000).cast_unsigned(), .Check, c)
+}
+
+/// Runs the check, unless the container is paused. When it sleeps, the check waits until it's awake.
+fn Engine.check_health(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    if e.is_resting(c) {
+        e.containers[c].health.held = true
+        return
+    }
+    if e.containers[c].paused {
+        e.next_check(c)
+        return
+    }
+    let words = e.containers[c].health.setup.words.clone()
+    let command: Vec<str> = if words[0] == "CMD-SHELL" { ["/bin/sh", "-c"] } else { [] }
+    for i in 1..words.len() { command.push(words[i].clone()) }
+    e.containers[c].health.since = std.sys.Clock.wall().ns
+    e.containers[c].health.late = false
+    let x = e.add_exec(c, ExecSetup { cmd: command, attach_stdout: true, attach_stderr: true, ..std.Default.default() })
+    e.execs[x].check = true
+    e.containers[c].health.exec = x.cast_signed()
+    let got = try e.run_exec(x, false)
+    if got is .Err(p) {
+        e.execs[x].container = NOWHERE
+        e.health_answer(c, -1, p.why)
+        return
+    }
+    e.later((usual(e.containers[c].health.setup.timeout, 30) / 1000000).cast_unsigned(), .CheckLate, c)
+}
+
+/// Ends a check that takes too long.
+fn Engine.check_is_late(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    let h = e.containers[c].health
+    let limit = usual(h.setup.timeout, 30)
+    // It may be about an earlier one.
+    if h.exec < 0 || std.sys.Clock.wall().ns - h.since < limit - 1000000 { return }
+    let x = h.exec.cast_unsigned()
+    if e.execs[x].pid <= 0 {
+        // It hasn't even started.
+        e.later(100, .CheckLate, c)
+        return
+    }
+    e.containers[c].health.late = true
+    let _ = linux.Sys.kill(e.execs[x].pid, linux.SIGKILL)
+}
+
+/// The check `x` has ended.
+fn Engine.check_over(mut e: Engine, c: u64, x: u64, why: str) needs { std.sys.Host, linux.Sys } {
+    let code = e.execs[x].exit_code ?? 0
+    let said = std.text.from_utf8_lossy(e.execs[x].said.view_of())
+    e.execs[x].said.clear()
+    e.execs[x].container = NOWHERE
+    if c == NOWHERE || e.containers[c].health.exec != x.cast_signed() { return }
+    if e.containers[c].health.late {
+        let limit = short_duration(usual(e.containers[c].health.setup.timeout, 30))
+        e.health_answer(c, -1, if said.is_empty() { "Health check exceeded timeout ($limit)" } else { "Health check exceeded timeout ($limit): $said" })
+    } else {
+        e.health_answer(c, code, if why.is_empty() { said } else { why.clone() })
+    }
+    // That may be what its project was waiting for.
+    if e.is_resting(c) { e.fall_asleep(e.containers[c].project) }
+}
+
+priv fn Engine.health_answer(mut e: Engine, c: u64, exit_code: i64, output: str) needs { std.sys.Host } {
+    let start = e.containers[c].health.since
+    let was = e.containers[c].health.word
+    e.containers[c].health.exec = -1
+    if e.containers[c].health.log.len() >= ANSWERS_KEPT { let _ = e.containers[c].health.log.try_remove(0) }
+    e.containers[c].health.log.push(Answer { start: time_words(start), end: time_words(std.sys.Clock.wall().ns), exit_code, output: output.clone() })
+    if exit_code == 0 {
+        e.containers[c].health.streak = 0
+        e.containers[c].health.word = .Healthy
+    } else if was != .Starting || start - e.containers[c].saved.started >= e.containers[c].health.setup.start_period {
+        // While it starts, failing doesn't count.
+        e.containers[c].health.streak += 1
+        let most = e.containers[c].health.setup.retries
+        if e.containers[c].health.streak >= (if most == 0 { 3 } else { most }) { e.containers[c].health.word = .Unhealthy }
+    }
+    let now = e.containers[c].health.word
+    if now != was { e.container_event(c, "health_status: ${now.word()}", []) }
+    e.next_check(c)
+}

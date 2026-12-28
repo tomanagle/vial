@@ -1,0 +1,112 @@
+namespace engine
+
+// The devices of the VM that containers and machines get.
+
+/// Everything about the graphics card is in here.
+const GRAPHICS: str = "/dev/dri"
+
+/// The number that Linux has for graphics cards.
+const GRAPHICS_MAJOR: u32 = 226
+
+/// What programs that use the graphics card need to know. Mesa has drivers for many cards and tries them all. The one
+/// for Apple's, which is for Linux without a VM below it, crashes when it finds another card in Mesa 25.2, and that's what
+/// Ubuntu 24.04 has. It could never work in here, so Vulkan leaves it out.
+const FOR_GRAPHICS: [str; 1] = ["VK_LOADER_DRIVERS_DISABLE=*asahi*"]
+
+fn has_graphics(devices: Vec<Lent>) -> bool {
+    for d in devices { if d.device.kind == "c" && d.device.major == GRAPHICS_MAJOR { return true } }
+    false
+}
+
+/// Finds out what the devices are that a container asked for.
+fn find_devices(terms: Terms) -> Vec<Lent> needs { std.sys.Fs, linux.Sys } fails { Problem } {
+    let out: Vec<Lent> = []
+    if terms.privileged { add_devices("/dev", "/dev", "rwm", mut out) }
+    for d in terms.devices {
+        let wrong = "error gathering device information while adding custom device \"${d.path_on_host}\""
+        let facts = linux.look_at(linux.HERE, d.path_on_host) ?? fail problem(400, "$wrong: no such file or directory")
+        let inside = if d.path_in_container.is_empty() { d.path_on_host } else { d.path_in_container }
+        let access = if d.cgroup_permissions.is_empty() { "rwm" } else { d.cgroup_permissions }
+        if facts.mode & linux.S_IFMT == linux.S_IFDIR {
+            let before = out.len()
+            add_devices(d.path_on_host, inside, access, mut out)
+            if out.len() == before { fail problem(400, "$wrong: not a device node") }
+            continue
+        }
+        out.push(Lent { device: read_device(d.path_on_host, inside) ?? fail problem(400, "$wrong: not a device node"), access: access.clone() })
+    }
+    for r in terms.device_requests ?? [] {
+        check_request(r)?
+        let before = out.len()
+        add_devices(GRAPHICS, GRAPHICS, "rwm", mut out)
+        if out.len() == before { fail no_driver(r) }
+    }
+    out
+}
+
+/// Fails unless the VM's graphics card is what someone asks for. It's the only device with a driver that Docker would
+/// have to choose.
+fn check_request(r: DeviceRequest) fails { Problem } {
+    let fits = false
+    for all in r.capabilities ?? [] {
+        let graphics = false
+        let other = false
+        for c in all {
+            match c {
+                "gpu" => graphics = true
+                "graphics" | "compute" => {}
+                _ => other = true
+            }
+        }
+        if graphics && !other { fits = true }
+    }
+    if !fits || !r.driver.is_empty() { fail no_driver(r) }
+    if r.count > 1 { fail problem(400, "there is only one GPU, not ${r.count}") }
+    for id in r.device_ids ?? [] { if id != "0" { fail problem(400, "there is no GPU \"$id\", only \"0\"") } }
+}
+
+/// What Docker says, too.
+priv fn no_driver(r: DeviceRequest) -> Problem {
+    let lists: Vec<str> = []
+    for all in r.capabilities ?? [] { lists.push("[${std.text.join(all, " ")}]") }
+    problem(500, "could not select device driver \"${r.driver}\" with capabilities: [${std.text.join(lists, " ")}]")
+}
+
+/// What programs in machines need besides the usual: Docker's networks and VPNs, file systems that are programs, and
+/// the graphics card.
+fn machine_devices() -> Vec<Lent> needs { std.sys.Fs, linux.Sys } {
+    let out: Vec<Lent> = []
+    for path in ["/dev/fuse", "/dev/net/tun"] {
+        let d = read_device(path, path) ?? continue
+        d.file_mode = .Some(0o666)
+        out.push(Lent { device: d, access: "rwm" })
+    }
+    add_devices(GRAPHICS, GRAPHICS, "rwm", mut out)
+    out
+}
+
+/// Adds the devices in a folder of the VM and those below it. Terminals aren't among them, because containers have
+/// their own.
+priv fn add_devices(folder: str, inside: str, access: str, mut out: Vec<Lent>) needs { std.sys.Fs, linux.Sys } {
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${entry.name}"
+        if entry.kind == .Dir {
+            if !(folder == "/dev" && entry.name is "pts" | "shm" | "fd" | "mqueue") { add_devices(path, "$inside/${entry.name}", access, mut out) }
+            continue
+        }
+        if path == "/dev/console" { continue }
+        out.push(Lent { device: read_device(path, "$inside/${entry.name}") ?? continue, access: access.clone() })
+    }
+}
+
+/// Finds out what device is at `path` in the VM. `.None` if that isn't one.
+priv fn read_device(path: str, inside: str) -> Option<oci.Device> needs { linux.Sys } {
+    let facts = linux.look_at(linux.HERE, path) ?? return .None
+    let kind = match facts.mode & linux.S_IFMT {
+        linux.S_IFCHR => "c"
+        linux.S_IFBLK => "b"
+        _ => return .None
+    }
+    let (major, minor) = linux.device_parts(facts.device)
+    .Some(oci.Device { path: inside.clone(), kind, major, minor, file_mode: .Some(facts.mode & 0o777), uid: 0, gid: 0 })
+}

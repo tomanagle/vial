@@ -1,0 +1,163 @@
+namespace engine
+
+// Lets processes of ours answer clients directly.
+
+/// What a client wants with a container's files.
+priv struct FileRequest { what: Purpose, path: str, strict: bool, owned: bool }
+
+/// Whether a request comes with more than `serve` should read. Its body stays where it is until
+/// something else reads it.
+fn is_stream(r: http1.Request) -> bool {
+    let path = r.target[0..r.target.find("?") ?? r.target.len()].clone()
+    match r.method {
+        "PUT" => path.contains("/containers/") && path.ends_with("/archive")
+        "POST" => path.ends_with("/build") || path.ends_with("/images/load") || path.ends_with("/images/create") && r.target.contains("fromSrc=-")
+        _ => false
+    }
+}
+
+/// How long a request's body is. `.None` when it comes in pieces.
+fn size_of_body(r: http1.Request) -> Option<u64> fails { Problem } {
+    match r.body() ?? fail problem(400, "that isn't a valid request") {
+        .Sized { left } => .Some(left)
+        _ => .None
+    }
+}
+
+/// Answers requests to copy files into a container or out of it.
+fn Engine.answer_about_files(mut e: Engine, n: u64, r: http1.Request, t: http1.Target, c: u64, name: str) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let wanted = if t.path[t.path.len() - 1] == "export" {
+        FileRequest { what: .TakeAll, path: "/", strict: false, owned: false }
+    } else {
+        let path = t.value("path")
+        if path.is_empty() { fail problem(400, "bad parameter: path cannot be empty") }
+        let what: Purpose = match r.method {
+            "PUT" => .Put
+            "HEAD" => .Look
+            _ => .Take
+        }
+        FileRequest { what, path, strict: t.is_on("noOverwriteDirNonDir"), owned: t.is_on("copyUIDGID") }
+    }
+    let size = size_of_body(r)?
+    let places: Vec<Place> = []
+    for m in e.containers[c].saved.mounts {
+        if m.kind != "tmpfs" { places.push(Place { at: m.at.clone(), writable: m.writable }) }
+    }
+    let user = e.containers[c].saved.setup.user.clone()
+    let owner: Option<Owner> = if wanted.owned && !user.is_empty() { .Some(read_owner(user)?) } else { .None }
+    let errand = Errand {
+        what: wanted.what, root: "", pid: 0, path: wanted.path, name: name.clone(), size, strict: wanted.strict, owner
+        protected: e.containers[c].terms.readonly_rootfs, places
+    }
+    e.send_visitor(n, c, errand)?
+}
+
+/// `uid:gid`. A name would have to be looked up in the container.
+priv fn read_owner(user: str) -> Owner fails { Problem } {
+    let parts = user.split(":")
+    let uid = std.num.parse_u32(parts[0]) ?? fail problem(501, "Vial can't give files to a user by name yet, and the container's user is $user")
+    let gid = if parts.len() > 1 { std.num.parse_u32(parts[1]) ?? fail problem(501, "Vial can't give files to a group by name yet, and the container's user is $user") } else { 0 }
+    Owner { uid, gid }
+}
+
+/// This program. The runtime turns into it, so a path that means whoever uses it won't do.
+const ENGINE: str = "/bin/engine"
+
+/// Starts the process that sees the container's files. If the container doesn't run, the runtime has to
+/// put them together first.
+priv fn Engine.send_visitor(mut e: Engine, n: u64, c: u64, move errand: Errand) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let id = e.containers[c].saved.id.clone()
+    let command: Vec<str> = [ENGINE, "visit"]
+    let file = ""
+    match e.containers[c].state {
+        .Starting => fail problem(409, "container $id is starting")
+        .Running => {
+            errand.pid = e.programs[e.containers[c].program].pid
+            errand.root = "/proc/${errand.pid}/root"
+        }
+        _ => {
+            errand.root = ROOT
+            e.mount_volumes(c)?
+            let sources = e.find_sources(e.containers[c].saved.mounts)?
+            file = "$RUN/visit-${random_hex(8)}.json"
+            let spec = view_recipe(e.containers[c].saved, sources, command, errand.what is .TakeAll)
+            linux.write_file(file, std.json.encode(spec), 0o600) ?? fail problem(500, "could not write $file")
+            command = [RUNTIME, "look", file.clone()]
+        }
+    }
+    let put = errand.what is .Put
+    let action = match errand.what {
+        .Put => "extract-to-dir"
+        .Take => "archive-path"
+        .TakeAll => "export"
+        .Look => ""
+    }
+    let kind: JobKind = .Visit { container: c, id, file, put }
+    if put { e.lend_with_body(n, command, std.json.encode(errand), kind)? } else {
+        let input = std.bytes.Bytes.new()
+        input.push_str(std.json.encode(errand))
+        e.lend_client(n, command, input, kind)?
+    }
+    e.containers[c].visits += 1
+    if !action.is_empty() { e.container_event(c, action, []) }
+}
+
+/// Starts a job that gets the client's connection.
+fn Engine.lend_client(mut e: Engine, n: u64, command: Vec<str>, input: std.bytes.Bytes, move what: JobKind) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let fd = e.clients[n].fd
+    // Nothing here may touch it until it's given back.
+    e.clients[n].watching = e.watch(fd, token(CLIENT, n), e.clients[n].watching, Wish { read: false, write: false })
+    e.start_job(n, command, input.view_of(), [fd], what)?
+    e.clients[n].doing = .Lent
+}
+
+/// The same for one that also gets the request's body. `read_errand` reads both.
+fn Engine.lend_with_body(mut e: Engine, n: u64, command: Vec<str>, errand: str, move what: JobKind) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let input = std.bytes.Bytes.new()
+    input.push_str("$errand\n")
+    input.push_bytes(e.clients[n].input.view_of())
+    e.lend_client(n, command, input, what)?
+    e.clients[n].input.clear()
+}
+
+/// A process that had a client's connection is done. `said` is why it failed, or empty.
+fn Engine.client_back(mut e: Engine, n: u64, said: str, answered: bool) needs { std.sys.Host, linux.Sys } {
+    if n == NOBODY { return }
+    let _ = (try linux.never_wait(e.clients[n].fd)).ok()
+    if said.is_empty() {
+        if answered { e.answered(n) } else { e.respond(n, 200, "") }
+        return
+    }
+    let p = read_failure(said)
+    if p.status == CUT {
+        e.drop_client(n)
+        return
+    }
+    // If it broke, nobody knows how much of the request is still coming.
+    if !said.starts_with("failed ") { e.clients[n].last = true }
+    e.refuse(n, p)
+}
+
+/// Reads what `ended` wrote.
+priv fn read_failure(said: str) -> Problem {
+    if (try said.strip_prefix("failed ")) is .Ok(rest) {
+        if (try rest.split_once(" ")) is .Ok(parts) { return problem(std.num.parse_u16(parts.before) ?? 500, parts.after) }
+        // Without a reason, there's nothing to tell.
+        return problem(CUT, "")
+    }
+    problem(500, said)
+}
+
+/// A process that looked at a container's files is done.
+fn Engine.visit_over(mut e: Engine, c: u64, id: str, file: str) needs { std.sys.Host, linux.Sys } {
+    if !file.is_empty() { let _ = (try std.sys.Fs.remove(file)).ok() }
+    if e.containers[c].gone || e.containers[c].saved.id != id { return }
+    e.containers[c].visits -= 1
+    if !file.is_empty() && !e.containers[c].state.is_live() && e.containers[c].visits == 0 { e.unmount_volumes(c) }
+    if e.containers[c].visits > 0 || !e.containers[c].waits_to_start { return }
+    e.containers[c].waits_to_start = false
+    let got = try e.start_container(c)
+    if got is .Err(p) {
+        for i in e.waiting_for(c, .Start) { e.refuse(i, p) }
+    }
+}

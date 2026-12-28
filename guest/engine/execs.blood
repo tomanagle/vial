@@ -1,0 +1,163 @@
+namespace engine
+
+/// Another program for a running container, which `docker exec` starts.
+struct Exec {
+    id: str
+    /// `NOWHERE` once the container is gone.
+    container: u64
+    setup: ExecSetup
+    stage: Stage
+    program: u64
+    exit_code: Option<i64>
+    pid: i32
+    /// When it ended, on the clock that never goes back.
+    ended: u64
+    /// Rows and columns of its terminal.
+    size: (u16, u16)
+    /// It's a health check, and this is what it wrote.
+    check: bool
+    said: std.bytes.Bytes
+}
+
+@derive(Copy, Eq)
+enum Stage { Made, Running, Over }
+
+/// How long people can still ask how a program ended.
+const REMEMBERED: u64 = 300000000000
+
+fn Engine.create_exec(mut e: Engine, c: u64, body: [u8]) -> u64 needs { std.sys.Host } fails { Problem } {
+    let setup = oci.read_json<ExecSetup>(body) ?? fail problem(400, "invalid exec config")
+    e.check_running(c)?
+    if setup.cmd.is_empty() || setup.cmd[0].is_empty() { fail problem(400, "No exec command specified") }
+    e.add_exec(c, setup)
+}
+
+fn Engine.add_exec(mut e: Engine, c: u64, move setup: ExecSetup) -> u64 needs { std.sys.Host } {
+    let x = Exec { id: random_hex(32), container: c, setup, stage: .Made, program: 0, exit_code: .None, pid: 0, ended: 0, size: (0, 0), check: false, said: std.bytes.Bytes.new() }
+    e.exec_event(c, x, "exec_create")
+    let now = std.sys.Clock.now()
+    for n in 0..e.execs.len() {
+        if e.execs[n].stage == .Running { continue }
+        if e.execs[n].container == NOWHERE || e.execs[n].stage == .Over && now - e.execs[n].ended > REMEMBERED {
+            e.execs[n] = x
+            return n
+        }
+    }
+    e.execs.push(x)
+    e.execs.len() - 1
+}
+
+/// Docker has the command in the name of the event.
+priv fn Engine.exec_event(mut e: Engine, c: u64, x: Exec, action: str) needs { std.sys.Clock } {
+    e.container_event(c, "$action: ${joined(x.setup.cmd, " ")}", [("execID", x.id.clone())])
+}
+
+fn Engine.check_running(e: Engine, c: u64) fails { Problem } {
+    let id = e.containers[c].saved.id
+    if e.containers[c].state != .Running { fail problem(409, "container $id is not running") }
+    if e.containers[c].paused { fail problem(409, "container $id is paused, unpause the container before exec") }
+}
+
+fn Engine.find_exec(e: Engine, id: str) -> u64 fails { Problem } {
+    for n in 0..e.execs.len() {
+        if e.execs[n].id == id && e.execs[n].container != NOWHERE { return n }
+    }
+    fail problem(404, "No such exec instance: $id")
+}
+
+/// Starts the program for the client `n`, which hears about it or is attached to it.
+fn Engine.start_exec(mut e: Engine, n: u64, x: u64, how: ExecStart, upgrade: bool) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let id = e.execs[x].id.clone()
+    if e.execs[x].stage != .Made { fail problem(409, "exec command $id has already run") }
+    let c = e.execs[x].container
+    e.check_running(c)?
+    e.need(c)
+    let size = if how.console_size.len() == 2 { how.console_size.clone() } else { e.execs[x].setup.console_size.clone() }
+    if size.len() == 2 { e.execs[x].size = (size[0], size[1]) }
+    let input = e.execs[x].setup.attach_stdin && !how.detach
+    e.run_exec(x, input)?
+    e.clients[n].container = c
+    e.clients[n].exec = x.cast_signed()
+    if how.detach {
+        e.clients[n].doing = .Start
+        return
+    }
+    e.clients[n].sends_input = input
+    e.clients[n].streams = (e.execs[x].setup.attach_stdout, e.execs[x].setup.attach_stderr)
+    e.clients[n].framed = !e.execs[x].setup.tty
+    e.attach(n, upgrade)
+}
+
+/// Has the runtime start the program.
+fn Engine.run_exec(mut e: Engine, x: u64, input: bool) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let c = e.execs[x].container
+    let id = e.execs[x].id.clone()
+    let folder = run_folder(e.containers[c].saved.id)
+    let spec = oci.read_json<oci.Spec>(std.sys.Fs.read("$folder/config.json") ?? []) ?? fail problem(500, "could not read the container's config")
+    let s = e.execs[x].setup
+    spec.process.args = s.cmd.clone()
+    spec.process.terminal = s.tty
+    if s.privileged {
+        let rights = every_right()
+        spec.process.capabilities = oci.Capabilities { bounding: rights.clone(), effective: rights.clone(), inheritable: [], permitted: rights, ambient: [] }
+    }
+    if !s.user.is_empty() { spec.process.user.username = s.user.clone() }
+    if !s.working_dir.is_empty() { spec.process.cwd = s.working_dir.clone() }
+    let env = s.env.clone()
+    if s.tty && !has_variable(env, "TERM") { env.push("TERM=xterm") }
+    for v in spec.process.env {
+        if !has_variable(s.env, name_of(v)) && !(s.tty && name_of(v) == "TERM") { env.push(v.clone()) }
+    }
+    spec.process.env = env
+    let file = "$folder/exec-$id.json"
+    linux.write_file(file, std.json.encode(spec), 0o600) ?? fail problem(500, "could not write $file")
+    let pid = e.programs[e.containers[c].program].pid
+    e.execs[x].program = e.launch(c, x.cast_signed(), [RUNTIME, "exec", "--pid", "$pid", file], Streams { terminal: s.tty, input })?
+    e.execs[x].stage = .Running
+}
+
+fn Engine.exec_started(mut e: Engine, n: u64) needs { std.sys.Clock } {
+    let x = e.programs[n].exec
+    let done = e.execs[x.cast_unsigned()].clone()
+    if done.container != NOWHERE { e.exec_event(done.container, done, "exec_start") }
+    e.execs[x.cast_unsigned()].pid = e.programs[n].pid
+    for c in 0..e.clients.len() {
+        if e.clients[c].fd >= 0 && e.clients[c].doing == .Start && e.clients[c].exec == x { e.respond(c, 200, "") }
+    }
+}
+
+fn Engine.exec_over(mut e: Engine, p: Program) needs { std.sys.Host, linux.Sys } {
+    let x = p.exec.cast_unsigned()
+    e.execs[x].stage = .Over
+    e.execs[x].ended = std.sys.Clock.now()
+    e.execs[x].exit_code = .Some(match p.failure {
+        .Some((status, _)) => if status == 125 { 126 } else { status }
+        .None => linux.exit_status(p.ended ?? 0).to_i64()
+    })
+    let _ = (try std.sys.Fs.remove("${run_folder(e.containers[p.container].saved.id)}/exec-${e.execs[x].id}.json")).ok()
+    let why = match p.failure {
+        .Some((_, words)) => "could not start the program: $words"
+        .None => ""
+    }
+    if e.execs[x].container != NOWHERE {
+        e.container_event(p.container, "exec_die", [("execID", e.execs[x].id.clone()), ("exitCode", "${e.execs[x].exit_code ?? 0}")])
+    }
+    if e.execs[x].check {
+        e.check_over(e.execs[x].container, x, why)
+        return
+    }
+    for c in 0..e.clients.len() {
+        if e.clients[c].fd < 0 || e.clients[c].exec != p.exec { continue }
+        match e.clients[c].doing {
+            .Start => e.refuse(c, problem(400, why))
+            .Attached => {
+                if !why.is_empty() {
+                    if e.clients[c].framed { push_frame(mut e.clients[c].output, 2, why.len() + 2) }
+                    e.clients[c].output.push_str("$why\r\n")
+                }
+                e.clients[c].closing = true
+            }
+            _ => {}
+        }
+    }
+}

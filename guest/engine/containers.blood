@@ -1,0 +1,639 @@
+namespace engine
+
+/// A container, whether it runs or not.
+struct Container {
+    /// It was removed, so this entry can be used again.
+    gone: bool
+    saved: Saved
+    terms: Terms
+    state: State
+    paused: bool
+    /// Where its program is in `programs`, while it's starting or running.
+    program: u64
+    /// Goes up with each start and stop, so that a timer knows whether it still applies.
+    run: u64
+    log: Log
+    /// A file that stands for its network while it runs, or -1.
+    net: i32
+    ports: Vec<Published>
+    /// Rows and columns of its terminal.
+    size: (u16, u16)
+    /// Where the VM has files of the Mac that it uses, while it runs.
+    watched: Vec<str>
+    health: Health
+    /// Someone asked it to end, so it isn't started again by itself.
+    ending: bool
+    /// They asked for it to stop, and perhaps to start again, and didn't just send a signal.
+    stops: bool
+    starts_over: bool
+    /// Remove it once it has ended.
+    doomed: bool
+    /// When it's removed, the volumes that only it had go as well.
+    takes_volumes: bool
+    /// How long to wait before it's started again.
+    pause_ms: u64
+    /// Something to tell whoever makes it.
+    warning: str
+    /// How many of our processes are looking at its files, and whether it should start after that.
+    visits: u64
+    waits_to_start: bool
+    /// Where the containers that it sleeps and wakes with are in `projects`, or `NOWHERE` while it doesn't run.
+    project: u64
+    /// How much time its programs had used when we last looked, in nanoseconds.
+    worked: u64
+}
+
+@derive(Copy, Eq)
+enum State { Making, Created, Starting, Running, Restarting, Exited }
+
+fn State.is_live(s: State) -> bool { s == .Starting || s == .Running }
+
+fn State.word(s: State) -> str {
+    match s {
+        .Making | .Created | .Starting => "created"
+        .Running => "running"
+        .Restarting => "restarting"
+        .Exited => "exited"
+    }
+}
+
+/// Whether Docker's commands show it: it's all there, and it isn't one that we have for ourselves, or a machine.
+fn Container.is_visible(c: Container) -> bool { !c.gone && c.state != .Making && c.saved.is_docker() }
+
+fn Container.word(c: Container) -> str { if c.paused { "paused" } else { c.state.word() } }
+
+fn Container.new(move saved: Saved, move terms: Terms, state: State) -> Container {
+    let health = Health.new(oci.read_json<HealthSetup>(saved.setup.healthcheck) ?? std.Default.default())
+    // Programs may look at once, before `docker` says it again.
+    let size: (u16, u16) = if terms.console_size.len() == 2 { (terms.console_size[0], terms.console_size[1]) } else { (0, 0) }
+    Container {
+        gone: false, saved, terms, state, paused: false, program: 0, run: 0, log: Log.closed(), net: -1, ports: [], watched: [], size, health
+        ending: false, stops: false, starts_over: false, doomed: false, takes_volumes: false
+        pause_ms: RESTART_FIRST, warning: "", visits: 0, waits_to_start: false, project: NOWHERE, worked: 0
+    }
+}
+
+/// How long to wait before a container is started again: longer each time, unless it ran for a while.
+const RESTART_FIRST: u64 = 100
+const RESTART_LAST: u64 = 60000
+const RAN_FINE: i64 = 10000000000
+const STOP_PATIENCE: i64 = 10
+
+/// The control group with all containers.
+const CGROUPS: str = "/sys/fs/cgroup/vial"
+
+fn Engine.has_running(e: Engine) -> bool {
+    for c in e.containers {
+        if !c.gone && c.state.is_live() { return true }
+    }
+    false
+}
+
+/// Finds a container by its name, its number, or how the number starts.
+fn Engine.find_container(e: Engine, wanted: str) -> u64 fails { Problem } {
+    let name = wanted.strip_prefix("/") ?? wanted.clone()
+    let found: Option<u64> = .None
+    for n in 0..e.containers.len() {
+        if !e.shows(e.containers[n]) { continue }
+        if e.containers[n].saved.id == name || e.containers[n].saved.name == name { return n }
+    }
+    for n in 0..e.containers.len() {
+        if !e.shows(e.containers[n]) || name.is_empty() || !e.containers[n].saved.id.starts_with(name) { continue }
+        if found is .Some(_) { fail problem(400, "multiple IDs found with provided prefix: $name") }
+        found = .Some(n)
+    }
+    found ?? fail problem(404, "No such ${if e.for_machines { "machine" } else { "container" }}: $name")
+}
+
+/// Writes down what we know about a container.
+fn Engine.keep(e: Engine, c: u64) needs { linux.Sys, std.sys.Stdio } {
+    let saved = e.containers[c].saved
+    let got = try save("${container_folder(saved.id)}/container.json", std.json.encode(saved))
+    if got is .Err(why) { std.sys.Stdio.eprintln("engine: could not save container ${saved.id}: ${std.sys.io_of(why.code, "").kind.message()}") }
+}
+
+/// Reads what the last run of the VM left behind, and starts what should be running.
+fn Engine.load_containers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    for entry in std.sys.Fs.list(CGROUPS) ?? [] {
+        // An earlier engine may have ended without its containers.
+        if entry.kind == .Dir { e.chore([RUNTIME, "clean", "vial/${entry.name}"]) }
+    }
+    let left: Vec<Mounted> = []
+    for entry in std.sys.Fs.list(CONTAINERS) ?? [] {
+        let folder = "$CONTAINERS/${entry.name}"
+        let bytes = std.sys.Fs.read("$folder/container.json") ?? {
+            discard(folder)
+            continue
+        }
+        let saved = oci.read_json<Saved>(bytes) ?? {
+            std.sys.Stdio.eprintln("engine: could not read $folder/container.json")
+            continue
+        }
+        let terms: Terms = oci.read_json<Terms>(saved.terms) ?? std.Default.default()
+        // One that was about to start may not have it in writing yet. What it wrote wasn't saved with any care.
+        if terms.auto_remove && (saved.started > 0 || (try std.sys.Fs.stat("$folder/work/${oci.PASSING}")) is .Ok(_)) {
+            discard(folder)
+            for m in saved.mounts { left.push(m.clone()) }
+            continue
+        }
+        if saved.running {
+            // It was cut off, so there's nobody to ask how it ended.
+            saved.running = false
+            saved.exit_code = 255
+            saved.finished = std.sys.Clock.wall().ns
+        }
+        for p in mut saved.endpoints {
+            p.id = ""
+            p.ip = 0
+        }
+        let state: State = if saved.started > 0 { .Exited } else { .Created }
+        let ours = saved.ours
+        e.containers.push(Container.new(saved, terms, state))
+        let c = e.containers.len() - 1
+        if ours && !e.adopt_builder(c) { e.remove_container(c) } else { e.keep(c) }
+    }
+    e.drop_nameless(left)
+    for c in 0..e.containers.len() {
+        if e.containers[c].state != .Exited || !e.containers[c].starts_again() { continue }
+        let got = try e.start_container(c)
+        if got is .Err(p) { std.sys.Stdio.eprintln("engine: could not start ${e.containers[c].saved.name}: ${p.why}") }
+    }
+}
+
+/// Whether the container should run although its program ended.
+priv fn Container.starts_again(c: Container) -> bool {
+    match c.terms.restart_policy.name {
+        "always" => true
+        "unless-stopped" => !c.saved.stopped
+        "on-failure" => {
+            let most = c.terms.restart_policy.maximum_retry_count
+            c.saved.exit_code != 0 && !c.saved.stopped && (most == 0 || c.saved.restarts < most)
+        }
+        _ => false
+    }
+}
+
+/// Makes a container and returns where it is in `containers`. Its volumes may have to be filled before
+/// it's ready. `given` is the image, if it isn't one that people have.
+fn Engine.create_container(mut e: Engine, name: str, body: [u8], platform: Option<oci.Platform>, given: Option<Image>) -> u64 needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let setup = oci.read_json<Setup>(body) ?? fail problem(400, "invalid container config")
+    let extras = oci.read_json<Extras>(body) ?? fail problem(400, "invalid container config")
+    let terms: Terms = if extras.host_config.is_empty() || extras.host_config == "null" {
+        std.Default.default()
+    } else {
+        oci.read_json<Terms>(extras.host_config) ?? fail problem(400, "invalid HostConfig")
+    }
+    if terms.clone().unsupported() is .Some(option) { fail problem(501, "Vial doesn't support $option yet") }
+    terms.check_modes()?
+    if terms.uts_mode == "host" && !setup.hostname.is_empty() { fail problem(400, "conflicting options: hostname and the UTS mode") }
+    terms.restart_policy.check()?
+    if terms.auto_remove && !(terms.restart_policy.name is "" | "no") { fail problem(400, "can't create 'AutoRemove' container with restart policy") }
+    if !setup.stop_signal.is_empty() && signal_number(setup.stop_signal) is .None { fail problem(400, "invalid signal: ${setup.stop_signal}") }
+
+    let image = given.clone() ?? e.images[e.find_image(setup.image)?].choose(platform)?
+    let config = read_config(image)?
+    setup.complete(config.config)
+    let _ = read_nap(setup.labels)?
+    let health = read_health(setup.healthcheck, config.config.healthcheck)?
+    setup.healthcheck = if health.words.is_empty() { "" } else { std.json.encode(health) }
+    let command = setup.entrypoint.clone()
+    for word in setup.cmd { command.push(word.clone()) }
+    if command.is_empty() || command[0].is_empty() { fail problem(400, "no command specified") }
+
+    if terms.mode() is .With(_) {
+        if !setup.hostname.is_empty() { fail problem(400, "conflicting options: hostname and the network mode") }
+        if !terms.dns.is_empty() { fail problem(400, "conflicting options: dns and the network mode") }
+        if !terms.extra_hosts.is_empty() { fail problem(400, "conflicting options: custom host-to-IP mapping and the network mode") }
+        if !terms.port_bindings.is_empty() || terms.publish_all_ports { fail problem(400, "conflicting options: port publishing and the container type network mode") }
+    }
+    for w in wanted_ports(terms, setup)? { let _ = setup.exposed_ports.put("${w.inside}/${w.kind}", oci.Nothing {}) }
+    let endpoints = e.read_endpoints(terms, extras.networking_config.endpoints_config)?
+    let mounts = e.read_mounts(terms, setup)?
+
+    let id = random_hex(32)
+    if e.for_machines { check_machine_name(name)? }
+    let named = e.pick_name(name)?
+    for other in terms.partners() {
+        // It could be renamed.
+        let o = e.find_container(other) ?? fail problem(400, "No such container: $other")
+        let id = e.containers[o].saved.id.clone()
+        extras.host_config = extras.host_config.replace("\"container:$other\"", "\"container:$id\"")
+        let (before, after) = ("container:$other", "container:$id")
+        if terms.network_mode == before { terms.network_mode = after.clone() }
+        if terms.pid_mode == before { terms.pid_mode = after.clone() }
+        if terms.ipc_mode == before { terms.ipc_mode = after }
+    }
+    // People who ask see what they get, even if they didn't choose it.
+    for mode in ["IpcMode", "CgroupnsMode"] { extras.host_config = extras.host_config.replace("\"$mode\":\"\"", "\"$mode\":\"private\"") }
+    if terms.network_mode is "" | "default" {
+        extras.host_config = extras.host_config.replace("\"NetworkMode\":\"default\"", "\"NetworkMode\":\"$DEFAULT\"")
+    }
+    if setup.hostname.is_empty() { setup.hostname = id[0..12].clone() }
+    let saved = Saved {
+        id: id.clone(), name: named, created: std.sys.Clock.wall().ns, image: image.id.clone(), manifest: image.manifest.clone(), config: image.config.clone(), layers: image.layers.clone()
+        setup, terms: if extras.host_config.is_empty() { "{}" } else { extras.host_config }, command
+        started: 0, finished: 0, exit_code: 0, error: "", out_of_memory: false, running: false, stopped: false, restarts: 0
+        endpoints, mounts: [], ours: false, machine: e.for_machines
+    }
+    // This finds mistakes in the terms now, and not when someone starts it.
+    let _ = recipe(saved, terms, e.profile, Surroundings {
+        devices: find_devices(terms)?, network: "", hostname: "", files: "/", sources: [], shares: Shares { spaces: [], memory: .None }
+    })?
+    saved.mounts = e.make_mounts(mounts)?
+
+    let folder = container_folder(id)
+    let parts: Vec<str> = if saved.machine { ["root"] } else { ["upper", "work"] }
+    let made = try {
+        for part in parts { std.sys.Fs.make_dir_all("$folder/$part")? }
+    }
+    // Programs look for this to find out that they're in a container.
+    let marked = try { if !saved.machine { linux.write_file("$folder/upper/.dockerenv", [], 0o755)? } }
+    if made is .Err(_) || marked is .Err(_) {
+        discard(folder)
+        e.untidy = true
+        e.drop_nameless(saved.mounts)
+        fail problem(500, "could not make $folder")
+    }
+    let c = Container.new(saved, terms, .Making)
+    let at = e.containers.len()
+    for n in 0..e.containers.len() {
+        if e.containers[n].gone { at = n }
+    }
+    if at == e.containers.len() {
+        e.containers.push(c)
+    } else {
+        // Timers of the one that was here before mustn't apply to this one.
+        c.run = e.containers[at].run + 1
+        e.containers[at] = c
+    }
+    at
+}
+
+/// A new container has everything it needs, so people can use it.
+fn Engine.container_made(mut e: Engine, c: u64) needs { linux.Sys, std.sys.Stdio, std.sys.Clock } {
+    e.containers[c].state = .Created
+    e.keep(c)
+    e.container_event(c, "create", [])
+}
+
+fn RestartPolicy.check(p: RestartPolicy) fails { Problem } {
+    match p.name {
+        "" | "no" | "always" | "unless-stopped" | "on-failure" => {}
+        other => fail problem(400, "invalid restart policy: unknown policy '$other'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'")
+    }
+}
+
+/// Checks a name that someone chose, or makes one up.
+fn Engine.pick_name(e: Engine, wanted: str) -> str needs { std.sys.Random } fails { Problem } {
+    let name = wanted.strip_prefix("/") ?? wanted.clone()
+    if name.is_empty() {
+        for _ in 0..20 {
+            name = made_up_name(std.sys.Random.bytes(2) ?? [0, 0])
+            if e.name_taken(name) is .None { return name }
+        }
+        return "${name}_${random_hex(4)}"
+    }
+    if !is_name(name) {
+        fail problem(400, "Invalid container name ($name), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")
+    }
+    if e.name_taken(name) is .Some(id) {
+        fail problem(409, "Conflict. The container name \"/$name\" is already in use by container \"$id\". You have to remove (or rename) that container to be able to reuse that name.")
+    }
+    name
+}
+
+/// Whether containers and volumes can be called this. The names end up in paths.
+fn is_name(name: str) -> bool {
+    let odd = std.text.find_byte_from(name, 0) { c => !is_letter(c) && c != '_' && c != '.' && c != '-' }
+    name.len() >= 2 && odd is .None && is_letter(name.byte(0))
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+priv fn Engine.name_taken(e: Engine, name: str) -> Option<str> {
+    for c in e.containers {
+        if !c.gone && !c.saved.ours && c.saved.machine == e.for_machines && c.saved.name == name { return .Some(c.saved.id.clone()) }
+    }
+    .None
+}
+
+/// Has the runtime start a container. Clients that wait for that hear about it later.
+fn Engine.start_container(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if e.containers[c].saved.is_docker() { e.enter_project(c) }
+    let got = try {
+        let network = e.plug_in(c)?
+        e.run_container(c, network)?
+    }
+    if got is .Err(p) {
+        e.never_started(c, p.why)
+        fail p
+    }
+}
+
+/// Tells everyone but the one who asked for it that a container couldn't start.
+priv fn Engine.never_started(mut e: Engine, c: u64, why: str) needs { std.sys.Host, linux.Sys } {
+    e.leave_project(c)
+    e.unplug(c)
+    e.unmount_volumes(c)
+    e.drop_shares(c)
+    e.stop_watching(c)
+    e.containers[c].saved.exit_code = 128
+    e.containers[c].saved.error = why.clone()
+    for n in 0..e.clients.len() {
+        if e.clients[n].watches(c, -1) { e.clients[n].closing = true }
+    }
+    e.tell_waiting(c, false)
+    if e.containers[c].terms.auto_remove { e.remove_container(c) } else { e.keep(c) }
+}
+
+priv fn Engine.run_container(mut e: Engine, c: u64, network: str) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let id = e.containers[c].saved.id.clone()
+    let folder = run_folder(id)
+    e.mount_volumes(c)?
+    e.volume_events(c, "mount")
+    let sources = e.find_sources(e.containers[c].saved.mounts)?
+    e.watch_mac(c, sources)
+    let around = Surroundings {
+        devices: if e.containers[c].saved.machine { machine_devices() } else { find_devices(e.containers[c].terms)? }, network: network.clone(), hostname: e.containers[c].saved.setup.hostname.clone(), files: folder.clone(), sources
+        shares: e.find_shares(c)?
+    }
+    if e.containers[c].terms.mode() is .With(other) {
+        let o = e.find_container(other)?
+        around.hostname = e.containers[o].saved.setup.hostname.clone()
+        around.files = run_folder(e.containers[o].saved.id)
+    }
+    let spec = recipe(e.containers[c].saved, e.containers[c].terms, e.profile, around)?
+    std.sys.Fs.make_dir_all(folder) ?? fail problem(500, "could not make $folder")
+    let made = try {
+        for (name, text) in [
+            ("config.json", std.json.encode(spec))
+            ("hostname", "${e.containers[c].saved.setup.hostname}\n")
+            ("hosts", hosts_file(e.containers[c].terms, e.containers[c].saved, e.link_lines(c)))
+            ("resolv.conf", resolv_file(e.containers[c].terms))
+        ] { linux.write_file("$folder/$name", text, 0o644)? }
+    }
+    if made is .Err(why) { fail problem(500, "could not write to $folder: ${std.sys.io_of(why.code, "").kind.message()}") }
+    let log = Log.open("${container_folder(id)}/log") ?? fail problem(500, "could not open the container's log")
+    let how = Streams { terminal: e.containers[c].saved.setup.tty, input: e.containers[c].saved.setup.open_stdin }
+    let n = try e.launch(c, -1, [RUNTIME, "start", "--bundle", folder, id], how)
+    match n {
+        .Ok(n) => e.containers[c].program = n
+        .Err(p) => {
+            let _ = linux.Sys.close(log.fd)
+            fail problem(p.status, p.why)
+        }
+    }
+    e.containers[c].log = log
+    e.containers[c].state = .Starting
+    e.containers[c].run += 1
+    e.containers[c].ending = false
+}
+
+/// The container's program has taken over from the runtime.
+fn Engine.program_started(mut e: Engine, n: u64) needs { std.sys.Host, linux.Sys } {
+    if e.programs[n].exec >= 0 {
+        e.exec_started(n)
+        return
+    }
+    let c = e.programs[n].container
+    e.containers[c].state = .Running
+    let s = std.sys.Clock.wall().ns
+    e.containers[c].saved.started = s
+    e.containers[c].saved.finished = 0
+    e.containers[c].saved.exit_code = 0
+    e.containers[c].saved.error = ""
+    e.containers[c].saved.out_of_memory = false
+    e.containers[c].saved.running = true
+    e.containers[c].saved.stopped = false
+    e.keep(c)
+    e.container_event(c, "start", [])
+    if e.containers[c].starts_over {
+        e.containers[c].starts_over = false
+        e.container_event(c, "restart", [])
+    }
+    e.start_checks(c)
+    if e.containers[c].saved.machine || e.containers[c].terms.mode() is .Host { e.follow_host_ports(c) }
+    if c == e.builder.container { e.builder_started() }
+    for i in e.waiting_for(c, .Start) { e.respond(i, 204, "") }
+    // Someone changed their mind while it was starting.
+    if e.containers[c].ending { e.signal_container(c, linux.SIGKILL) }
+}
+
+/// The clients that wait for the same thing to happen to a container.
+fn Engine.waiting_for(e: Engine, c: u64, what: Doing) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..e.clients.len() {
+        if e.clients[n].fd >= 0 && e.clients[n].doing == what && e.clients[n].container == c && e.clients[n].exec < 0 { out.push(n) }
+    }
+    out
+}
+
+/// Sends a signal to the container's first program. It fails only if that has just ended.
+fn Engine.signal_container(mut e: Engine, c: u64, signal: i32) needs { std.sys.Host, linux.Sys } {
+    e.need(c)
+    let pid = e.programs[e.containers[c].program].pid
+    if !e.containers[c].state.is_live() || pid <= 0 || e.programs[e.containers[c].program].ended is .Some(_) { return }
+    let _ = linux.Sys.kill(pid, signal)
+    e.container_event(c, "kill", [("signal", "$signal")])
+}
+
+/// Asks a container to end, and makes it after `seconds`. Without a limit, it can take as long as it
+/// wants.
+fn Engine.end_container(mut e: Engine, c: u64, signal: i32, seconds: i64) needs { std.sys.Host, linux.Sys } {
+    e.need(c)
+    e.containers[c].ending = true
+    e.containers[c].saved.stopped = true
+    if e.containers[c].state == .Restarting {
+        e.containers[c].run += 1
+        e.containers[c].state = .Exited
+        e.keep(c)
+        return
+    }
+    if e.containers[c].paused { e.set_paused(c, false) }
+    e.signal_container(c, signal)
+    if seconds >= 0 && signal != linux.SIGKILL { e.later(seconds.cast_unsigned().saturating_mul(1000), .Kill, c) }
+}
+
+/// The signal that a container wants to be stopped with, and how many seconds it gets.
+fn Engine.stop_terms(e: Engine, n: u64) -> (i32, i64) needs { linux.Sys } {
+    let c = e.containers[n]
+    if c.saved.machine && c.state.is_live() { return (signal_to_turn_off(e.programs[c.program].pid), MACHINE_PATIENCE) }
+    let usual: i32 = 15
+    (signal_number(c.saved.setup.stop_signal) ?? usual, c.saved.setup.stop_timeout ?? STOP_PATIENCE)
+}
+
+/// Stops or continues all of a container's programs at once.
+fn Engine.set_paused(mut e: Engine, c: u64, paused: bool) needs { std.sys.Host, linux.Sys } {
+    e.need(c)
+    if (try linux.write_setting(linux.HERE, "${e.containers[c].group()}/cgroup.freeze", if paused { "1" } else { "0" })) is .Err(_) { return }
+    e.containers[c].paused = paused
+    e.container_event(c, if paused { "pause" } else { "unpause" }, [])
+}
+
+/// A container ended, or never started. Tells everyone who wants to know, and does what comes next.
+fn Engine.container_over(mut e: Engine, p: Program) needs { std.sys.Host, linux.Sys } {
+    let c = p.container
+    let id = e.containers[c].saved.id.clone()
+    let now = std.sys.Clock.wall().ns
+    e.containers[c].log.close(now)
+    e.leave_project(c)
+    e.unplug(c)
+    e.unmount_volumes(c)
+    e.drop_shares(c)
+    e.volume_events(c, "unmount")
+    e.stop_watching(c)
+    e.stop_checks(c)
+    let group = e.containers[c].group()
+    if p.started {
+        e.containers[c].saved.exit_code = linux.exit_status(p.ended ?? 0).to_i64()
+        e.containers[c].saved.out_of_memory = ran_out_of_memory(group)
+        e.containers[c].saved.finished = now
+        if e.containers[c].saved.machine && !e.containers[c].ending && was_turned_off(p.ended ?? 0) {
+            // Someone in it did that, and then it stays off, like a computer. If it was us, that's settled already.
+            e.containers[c].ending = true
+            e.containers[c].saved.stopped = true
+        }
+        if e.containers[c].saved.out_of_memory { e.container_event(c, "oom", []) }
+        if e.containers[c].stops { e.container_event(c, "stop", []) }
+        e.container_event(c, "die", [("execDuration", "${(now - e.containers[c].saved.started) / 1000000000}"), ("exitCode", "${e.containers[c].saved.exit_code}")])
+    }
+    e.containers[c].stops = false
+    if p.failure is .Some((status, why)) {
+        e.containers[c].saved.exit_code = status
+        e.containers[c].saved.error = why.clone()
+    }
+    // Everything in it ended with its first process.
+    if p.pid != 0 && (try linux.remove_directory(group)) is .Err(_) { e.chore([RUNTIME, "clean", cgroup_of(id)]) }
+    let _ = (try std.sys.Fs.remove_tree(run_folder(id))).ok()
+    e.containers[c].saved.running = false
+    e.containers[c].paused = false
+    e.containers[c].run += 1
+    e.containers[c].state = if e.containers[c].saved.started > 0 { .Exited } else { .Created }
+
+    for n in 0..e.clients.len() {
+        if e.clients[n].watches(c, -1) { e.clients[n].closing = true }
+        if e.clients[n].fd >= 0 && e.clients[n].doing == .Logs && e.clients[n].container == c && e.clients[n].log.follow {
+            e.clients[n].log.follow = false
+            e.clients[n].log.end = e.containers[c].log.size
+        }
+    }
+    if p.failure is .Some((status, why)) {
+        for n in e.waiting_for(c, .Start) { e.refuse(n, problem(if status == 126 || status == 127 { 400 } else { 500 }, "could not start the container: $why")) }
+    }
+    e.tell_waiting(c, false)
+    for n in e.waiting_for(c, .Stop) { e.respond(n, 204, "") }
+
+    let restarting = e.waiting_for(c, .Restart)
+    if !restarting.is_empty() && !e.stopping && !e.containers[c].doomed {
+        let got = try e.start_container(c)
+        e.containers[c].starts_over = got is .Ok(_)
+        for n in restarting {
+            if got is .Err(problem) { e.refuse(n, problem) } else { e.clients[n].doing = .Start }
+        }
+        return
+    }
+    if e.containers[c].doomed || e.containers[c].terms.auto_remove {
+        e.remove_container(c)
+        return
+    }
+    if c == e.builder.container {
+        e.keep(c)
+        e.builder_over(if p.failure is .Some((_, why)) { why.clone() } else { "" })
+        return
+    }
+    if p.started && !e.containers[c].ending && !e.stopping && e.containers[c].starts_again() {
+        if now - e.containers[c].saved.started > RAN_FINE { e.containers[c].pause_ms = RESTART_FIRST }
+        e.containers[c].state = .Restarting
+        e.later(e.containers[c].pause_ms, .Restart, c)
+        e.containers[c].pause_ms = std.num.min(e.containers[c].pause_ms * 2, RESTART_LAST)
+    }
+    e.keep(c)
+}
+
+/// Tells clients of `docker wait` how the container ended.
+priv fn Engine.tell_waiting(mut e: Engine, c: u64, removed: bool) {
+    let answer = "{\"StatusCode\":${e.containers[c].saved.exit_code}}\n"
+    for n in e.waiting_for(c, .Wait) {
+        if e.clients[n].removed && !removed { continue }
+        http1.push_piece(mut e.clients[n].output, answer)
+        e.finish_response(n)
+    }
+}
+
+/// Whether Linux ended one of the group's programs because it used too much memory.
+priv fn ran_out_of_memory(group: str) -> bool needs { linux.Sys } {
+    let events = linux.read_setting(linux.HERE, "$group/memory.events") ?? return false
+    for line in events.split("\n") {
+        if (try line.strip_prefix("oom_kill ")) is .Ok(count) { return count != "0" }
+    }
+    false
+}
+
+/// Forgets a container that doesn't run, with everything it wrote.
+fn Engine.remove_container(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } {
+    e.container_event(c, "destroy", [])
+    e.containers[c].gone = true
+    e.containers[c].run += 1
+    e.containers[c].state = .Exited
+    discard(container_folder(e.containers[c].saved.id))
+    e.untidy = true
+    if e.containers[c].takes_volumes || e.containers[c].terms.auto_remove { e.drop_nameless(e.containers[c].saved.mounts) }
+    e.tell_waiting(c, true)
+    for n in e.waiting_for(c, .Remove) { e.respond(n, 204, "") }
+    for n in e.waiting_for(c, .Stats) { e.finish_response(n) }
+    for n in e.waiting_for(c, .Start) { e.refuse(n, problem(404, "No such container: ${e.containers[c].saved.id}")) }
+    // They can still read what's left of the log, because they have it open.
+    for x in 0..e.execs.len() {
+        if e.execs[x].container == c { e.execs[x].container = NOWHERE }
+    }
+}
+
+/// A container that's no longer there.
+const NOWHERE: u64 = 0xffffffff
+
+fn Engine.time_is_up(mut e: Engine, t: Timer) needs { std.sys.Host, linux.Sys } {
+    let c = t.container
+    match t.what {
+        .Kill => e.signal_container(c, linux.SIGKILL)
+        .Check => e.check_health(c)
+        .CheckLate => e.check_is_late(c)
+        .Idle => e.rest_builder()
+        .HostPorts => {
+            e.update_host_ports(c)
+            e.follow_host_ports(c)
+        }
+        .Restart => {
+            e.containers[c].saved.restarts += 1
+            let got = try e.start_container(c)
+            if got is .Err(p) {
+                e.containers[c].state = .Exited
+                e.containers[c].saved.error = p.why.clone()
+                e.keep(c)
+            }
+        }
+    }
+}
+
+/// A container may ask for years to stop in. Nobody who turns Vial off can wait for that.
+const LAST_PATIENCE: i64 = 120
+
+/// Ends every container, and then `serve`. The connection closes when that's done.
+fn Engine.stop_everything(mut e: Engine, fd: i32) needs { std.sys.Host, linux.Sys } {
+    let n = e.add_client(fd)
+    e.clients[n].doing = .Shutdown
+    if e.stopping { return }
+    e.stopping = true
+    for c in 0..e.containers.len() {
+        if e.containers[c].gone { continue }
+        let by_hand = e.containers[c].saved.stopped
+        let (signal, seconds) = e.stop_terms(c)
+        if seconds < 0 || seconds > LAST_PATIENCE { seconds = LAST_PATIENCE }
+        if e.containers[c].state.is_live() || e.containers[c].state == .Restarting { e.end_container(c, signal, seconds) }
+        // It runs again when the VM does.
+        e.containers[c].saved.stopped = by_hand
+    }
+}
+
+fn Engine.size_of(e: Engine, n: u64) -> (u16, u16) {
+    if e.programs[n].exec < 0 { e.containers[e.programs[n].container].size } else { e.execs[e.programs[n].exec.cast_unsigned()].size }
+}

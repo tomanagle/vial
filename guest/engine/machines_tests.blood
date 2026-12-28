@@ -1,0 +1,35 @@
+namespace engine
+
+test "a machine gets what an init needs, and nothing that's everyone's" {
+    let c = Saved {
+        id: "abc", name: "box", created: 1, image: "sha256:1", manifest: "sha256:2", config: "", layers: ["sha256:bottom"]
+        setup: oci.read_json<Setup>(r#"{"Hostname":"box","WorkingDir":"/","Tty":true}"#)?
+        terms: "{}", command: ["/sbin/init"], started: 0, finished: 0, exit_code: 0, error: "", out_of_memory: false, running: false, stopped: false, restarts: 0
+        endpoints: [], mounts: [], ours: false, machine: true
+    }
+    let profile = oci.read_json<oci.Profile>(r#"{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}"#)?
+    let around = Surroundings { devices: [], network: "/net", hostname: "box", files: "/run/vial/abc", sources: [], shares: Shares { spaces: [], memory: .None } }
+    let s = recipe(c, std.Default.default(), profile, around)?
+    assert s.root.path == "/data/containers/abc/root" && s.root.layers.is_empty() && s.linux.seccomp is .None
+    let rights = s.process.capabilities.bounding
+    assert rights.contains("CAP_SYS_ADMIN") && rights.contains("CAP_NET_ADMIN") && !rights.contains("CAP_SYS_MODULE") && !rights.contains("CAP_SYS_TIME")
+    let hidden = s.linux.readonly_paths
+    assert hidden.contains("/proc/sys/kernel") && hidden.contains("/proc/sys/vm") && hidden.contains("/proc/sysrq-trigger")
+    assert !hidden.contains("/proc/sys") && !hidden.contains("/proc/sys/net")
+    let places: Vec<str> = []
+    for m in s.mounts {
+        places.push(m.destination.clone())
+        if m.destination == "/sys/fs/cgroup" { assert !m.options.contains("ro") }
+        if m.destination == "/sys" { assert m.options.contains("ro") }
+    }
+    assert places.contains("/dev/.vial/proc") && !places.contains("/etc/hosts") && !places.contains("/etc/resolv.conf")
+}
+
+test "a machine's name is one for a computer" {
+    for name in ["ubuntu", "dev-2", "a1"] { check_machine_name(name)? }
+    for name in ["", "a", "Dev", "my_box", "a.b", "-a", "a-", "/x"] { assert (try check_machine_name(name)) is .Err(e) && e.status == 400 }
+}
+
+test "how a machine ended" {
+    assert was_turned_off(2) && !was_turned_off(1) && !was_turned_off(0) && !was_turned_off(9) && !was_turned_off(130 << 8)
+}

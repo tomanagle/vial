@@ -1,0 +1,341 @@
+namespace engine
+
+// Copies files into and out of containers, and says what they are. This happens in a process of its own,
+// which has the client's connection meanwhile, so what's in the files never goes through `serve`.
+
+/// What the process has to do.
+@derive(std.Json)
+struct Errand {
+    what: Purpose
+    /// Where the container's files are.
+    root: str
+    /// A process that sees them, or 0 when the container doesn't run.
+    pid: i32
+    /// The path that the client asked for, and what it calls the container.
+    path: str
+    name: str
+    /// How long the request's body is. `.None` when it comes in pieces.
+    size: Option<u64>
+    /// A folder can't take the place of something else, or the other way round.
+    strict: bool
+    /// Who gets the files, if it isn't who the archive says.
+    owner: Option<Owner>
+    /// The root directory can't be changed, and neither can these places. Others are a volume's or the Mac's.
+    protected: bool
+    places: Vec<Place>
+}
+
+@derive(std.Json, Copy, Eq)
+enum Purpose { Look, Take, TakeAll, Put }
+
+@derive(std.Json, Copy)
+struct Owner { uid: u32, gid: u32 }
+
+@derive(std.Json)
+struct Place { at: str, writable: bool }
+
+fn visit() needs { linux.Sys } fails { Problem } {
+    let (errand, raw) = read_errand<Errand>()?
+    let _ = linux.Sys.umask(0)
+    let root = errand.open_root()?
+    match errand.what {
+        .Put => {
+            let input = Unwrapped.new(Incoming.new(errand.size, raw))
+            let got = try put(errand, root, mut input)
+            if got is .Err(p) {
+                input.input.skip()?
+                fail p
+            }
+        }
+        .TakeAll => take_all(root)?
+        .Look | .Take => take(errand, root)?
+    }
+}
+
+priv fn Errand.open_root(r: Errand) -> i32 needs { linux.Sys } fails { Problem } {
+    let got = try {
+        if r.what is .TakeAll && r.pid > 0 {
+            // From inside, Linux lets us have the files without what's mounted on them.
+            let space = linux.open("/proc/${r.pid}/ns/mnt", linux.O_RDONLY)?
+            let _ = linux.Sys.join_namespaces(space, linux.NEW_MOUNTS.to_i32())?
+            linux.copy_mount(linux.HERE, "/", false)?
+        } else {
+            linux.open(r.root, linux.O_PATH | linux.O_DIRECTORY)?
+        }
+    }
+    match got {
+        .Ok(root) => root
+        .Err(_) => fail problem(409, "container ${r.name} isn't there any more")
+    }
+}
+
+/// Unpacks an archive into a folder of the container.
+priv fn put(errand: Errand, root: i32, mut input: Unwrapped) needs { linux.Sys } fails { Problem } {
+    let missing = "Could not find the file ${errand.path} in container ${errand.name}"
+    let folder = linux.open_in(root, "/${errand.path}", linux.O_PATH) ?? fail problem(404, missing)
+    if !(linux.look_at(folder, "") ?? fail problem(404, missing)).is_folder() { fail problem(400, "extraction point is not a directory") }
+    errand.check_place(place_of(errand, folder))?
+    let files = Unpacker.new(errand.root)?
+    files.below = clean_path("${errand.path}") ?? fail problem(404, missing)
+    files.layered = false
+    files.strict = errand.strict
+    files.owner = errand.owner
+    let tar = oci.Layer.new()
+    while input.next()? { files.take(mut tar, input.bytes())? }
+    if !tar.may_end() { fail problem(500, "unexpected EOF") }
+    files.finish()
+}
+
+/// The path in the container of something that's open, without links.
+priv fn place_of(errand: Errand, fd: i32) -> str needs { linux.Sys } {
+    let path = linux.read_link(linux.HERE, "/proc/self/fd/$fd") ?? return "/"
+    if errand.pid > 0 { return path }
+    let inside = (path.strip_prefix(errand.root) ?? path.clone()).clone()
+    if inside.is_empty() { "/" } else { inside }
+}
+
+priv fn Errand.check_place(r: Errand, path: str) fails { Problem } {
+    let best: u64 = 0
+    let writable = !r.protected
+    let mounted = false
+    for p in r.places {
+        if path != p.at && !path.starts_with("${p.at}/") || p.at.len() < best { continue }
+        best = p.at.len()
+        writable = p.writable
+        mounted = true
+    }
+    if !writable { fail problem(403, if mounted { "mounted volume is marked read-only" } else { "container rootfs is marked read-only" }) }
+}
+
+/// Sends a file or folder of the container as an archive, or just says what it is.
+priv fn take(errand: Errand, root: i32) needs { linux.Sys } fails { Problem } {
+    let missing = "Could not find the file ${errand.path} in container ${errand.name}"
+    let path = "/${errand.path}"
+    while path.starts_with("//") { path = path[1..path.len()].clone() }
+    let cut = path.rfind("/") ?? 0
+    let (above, last) = (path[0..cut + 1].clone(), path[cut + 1..path.len()].clone())
+    let parent = linux.open_in(root, above, linux.O_PATH | linux.O_DIRECTORY) ?? fail problem(404, missing)
+    // With a slash or a dot at the end, it's the folder that a link leads to.
+    let itself = last.is_empty() || last == "." || last == ".."
+    let there = if last == ".." { linux.open_in(root, path, linux.O_PATH) ?? fail problem(404, missing) } else { parent }
+    let facts = linux.look_at(there, if itself { "" } else { last }) ?? fail problem(404, missing)
+    let name = if last.is_empty() { std.path.file_name(above) ?? "/" } else { last.clone() }
+    let link = if facts.mode & linux.S_IFMT == linux.S_IFLNK { leads_to(errand, root, parent, above, last) } else { "" }
+
+    let fields = usual_fields()
+    let about = std.json.encode(PathFacts {
+        name: name.clone(), size: facts.size, mode: go_mode(facts.mode), mtime: time_words(facts.seconds * 1000000000 + facts.nanoseconds.to_i64()), link_target: link
+    })
+    fields.push(("X-Docker-Container-Path-Stat", std.enc.base64_str(about, .Standard)))
+    fields.push(("Content-Type", "application/x-tar"))
+    let out = Outgoing.start(fields, errand.what is .Take)?
+    if errand.what is .Look { return }
+    let p = Packer { out, known: Map.new(), from: disk_kind(there) }
+    let top = std.bytes.Bytes.new()
+    if last == ".." { name = std.path.file_name(place_of(errand, there)) ?? "/" }
+    if name != "/" { top.push_str(name) }
+    if !itself && facts.is_folder() {
+        // Someone who asks for a folder in memory wants what's in it.
+        let folder = linux.open_in(root, path, linux.O_PATH) ?? parent
+        if disk_kind(folder) == TMPFS { p.from = TMPFS }
+    }
+    let got = try {
+        if itself {
+            let folder = linux.open_in(root, path, linux.O_DIRECTORY)?
+            p.add_folder(folder, facts, top)?
+        } else {
+            p.add(parent, last, facts, top)?
+        }
+        p.out.finish()?
+    }
+    if got is .Err(_) { fail problem(CUT, "") }
+}
+
+/// Where a link leads, as a path in the container.
+priv fn leads_to(errand: Errand, root: i32, parent: i32, above: str, name: str) -> str needs { linux.Sys } {
+    if (try linux.open_in(root, "$above$name", linux.O_PATH)) is .Ok(fd) { return place_of(errand, fd) }
+    let text = linux.read_link(parent, name) ?? return ""
+    std.path.normalize(if text.starts_with("/") { text } else { "$above$text" })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PathFacts { name: str, size: u64, mode: u32, mtime: str, link_target: str }
+
+/// The kind and rights of a file, the way that programs written in Go have them.
+fn go_mode(mode: u32) -> u32 {
+    let kind: u32 = match mode & linux.S_IFMT {
+        linux.S_IFDIR => 1 << 31
+        linux.S_IFLNK => 1 << 27
+        linux.S_IFBLK => 1 << 26
+        linux.S_IFCHR => 1 << 26 | 1 << 21
+        linux.S_IFIFO => 1 << 25
+        linux.S_IFREG => 0
+        _ => 1 << 24
+    }
+    let out = kind | mode & 0o777
+    for (bit, theirs) in [(0o4000u32, 23u32), (0o2000, 22), (0o1000, 20)] {
+        if mode & bit != 0 { out |= 1 << theirs }
+    }
+    out
+}
+
+/// Sends all of the container's files, without what's mounted on them.
+priv fn take_all(root: i32) needs { linux.Sys } fails { Problem } {
+    let fields = usual_fields()
+    fields.push(("Content-Type", "application/x-tar"))
+    let out = Outgoing.start(fields, true)?
+    let p = Packer { out, known: Map.new(), from: 0 }
+    let got = try {
+        for name in sorted(linux.list_folder(linux.open_in(root, "/", linux.O_DIRECTORY)?)?) {
+            p.add(root, name.view_of(), linux.look_at(root, name.view_of())?, name)?
+        }
+        p.out.finish()?
+    }
+    if got is .Err(_) { fail problem(CUT, "") }
+}
+
+/// Makes an archive of files.
+struct Packer {
+    out: Outgoing
+    /// Where files with several names went first, by where they are.
+    known: Map<(u64, u64), std.bytes.Bytes>
+    /// The kind of file system that it started in.
+    from: u64
+}
+
+/// Adds `name` in the folder `parent`, with all that's in it. `path` is what the archive calls it.
+fn Packer.add(mut p: Packer, parent: i32, name: [u8], facts: linux.Facts, path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    let kind = facts.mode & linux.S_IFMT
+    if kind == linux.S_IFDIR {
+        let folder = linux.open_below(parent, name, linux.O_DIRECTORY | O_NOFOLLOW)?
+        let got = try p.add_folder(folder, facts, path)
+        let _ = linux.Sys.close(folder)
+        if got is .Err(e) { fail e }
+        return
+    }
+    let what: oci.Kind = match kind {
+        linux.S_IFREG => .File
+        linux.S_IFLNK => .Link
+        linux.S_IFCHR => .Character
+        linux.S_IFBLK => .Block
+        linux.S_IFIFO => .Pipe
+        // Archives have no sockets.
+        _ => return
+    }
+    let e = entry_of(facts, what, path)
+    if facts.names > 1 {
+        if p.known.lookup(facts.place) is .Some(first) {
+            e.kind = .HardLink
+            e.link = first.clone()
+            e.size = 0
+            oci.push_entry(mut p.out.part, e)
+            return
+        }
+        p.known.insert(facts.place, path.clone())
+    }
+    if what is .Link { e.link = linux.link_target(parent, name)? }
+    if !(what is .File) {
+        oci.push_entry(mut p.out.part, e)
+        return
+    }
+    let fd = linux.open_below(parent, name, O_NOFOLLOW)?
+    let got = try p.add_file(fd, e)
+    let _ = linux.Sys.close(fd)
+    if got is .Err(why) { fail why }
+}
+
+priv fn Packer.add_file(mut p: Packer, fd: i32, move e: oci.Entry) needs { linux.Sys } fails { std.os.Errno } {
+    e.attributes = rights_of(fd)
+    oci.push_entry(mut p.out.part, e)
+    let left = e.size
+    let part = std.bytes.Bytes.zeroed(if left < IN_ONE_GO { left } else { IN_ONE_GO })
+    while left > 0 {
+        let want = std.num.min(left, part.len())
+        let size = linux.Sys.read(fd, mut part.slice_mut(0, want))?.to_u64()
+        if size == 0 {
+            // It got shorter meanwhile, but the archive already says how long it is.
+            for _ in 0..want { p.out.part.push_byte(0) }
+            size = want
+        } else {
+            p.out.part.push_bytes(part.view_range(0, size))
+        }
+        left -= size
+        p.out.settle()?
+    }
+    oci.push_padding(mut p.out.part, e.size)
+    p.out.settle()?
+}
+
+/// The folder itself, without what's in it.
+fn Packer.add_folder_only(mut p: Packer, folder: i32, facts: linux.Facts, path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    let named = path.clone()
+    named.push_byte('/')
+    let e = entry_of(facts, .Folder, named)
+    e.attributes = rights_of(folder)
+    oci.push_entry(mut p.out.part, e)
+    p.out.settle()?
+}
+
+/// Marks that `name` in a folder isn't there any more, for a layer.
+fn Packer.add_mark(mut p: Packer, folder: std.bytes.Bytes, name: [u8]) {
+    let path = folder.clone()
+    if !path.is_empty() { path.push_byte('/') }
+    path.push_bytes(HIDES)
+    path.push_bytes(name)
+    oci.push_entry(mut p.out.part, oci.Entry {
+        kind: .File, path, link: std.bytes.Bytes.new(), size: 0, mode: 0, uid: 0, gid: 0, seconds: 0, nanoseconds: 0, major: 0, minor: 0, attributes: []
+    })
+}
+
+priv fn Packer.add_folder(mut p: Packer, folder: i32, facts: linux.Facts, path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    p.add_folder_only(folder, facts, path)?
+    let named = path.clone()
+    named.push_byte('/')
+    let kind = disk_kind(folder)
+    if kind != p.from && is_special(kind) { return }
+    for name in sorted(linux.list_folder(folder)?) {
+        let inner = named.clone()
+        inner.push_bytes(name.view_of())
+        // It may be gone by now.
+        let about = linux.look_at(folder, name.view_of()) ?? continue
+        p.add(folder, name.view_of(), about, inner)?
+    }
+}
+
+fn sorted(move names: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> {
+    names.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+    names
+}
+
+fn entry_of(facts: linux.Facts, kind: oci.Kind, path: std.bytes.Bytes) -> oci.Entry {
+    let (major, minor) = if kind is .Character | .Block { linux.device_parts(facts.device) } else { (0u32, 0u32) }
+    oci.Entry {
+        kind, path: path.clone(), link: std.bytes.Bytes.new(), size: if kind is .File { facts.size } else { 0 }, mode: facts.mode & 0o7777
+        uid: facts.uid, gid: facts.gid, seconds: facts.seconds, nanoseconds: 0, major, minor, attributes: []
+    }
+}
+
+/// The rights that a program gets from its file. Other attributes are about this computer.
+fn rights_of(fd: i32) -> Vec<(str, std.bytes.Bytes)> needs { linux.Sys } {
+    let out: Vec<(str, std.bytes.Bytes)> = []
+    for (name, value) in linux.attributes(fd) ?? [] {
+        if name == "security.capability" { out.push((name.clone(), value.clone())) }
+    }
+    out
+}
+
+/// The kind of file system that a folder is in, or 0.
+priv fn disk_kind(folder: i32) -> u64 needs { linux.Sys } { linux.disk_kind("/proc/self/fd/$folder") ?? 0 }
+
+const TMPFS: u64 = 0x01021994
+
+/// Whether a kind of file system is only in memory, or is Linux telling about itself. Copies of a
+/// container leave these out, and some of them never end.
+priv fn is_special(kind: u64) -> bool {
+    // proc, sysfs, cgroup2, devpts and mqueue
+    for k in [TMPFS, 0x9fa0, 0x62656572, 0x63677270, 0x1cd1, 0x19800202] {
+        if kind == k { return true }
+    }
+    false
+}

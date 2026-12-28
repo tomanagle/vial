@@ -1,0 +1,127 @@
+namespace engine
+
+// Linux machines. A machine is a container with a whole Linux in it, which people keep: its first program is an `init`,
+// it has its own users, and people install packages in it. So its files aren't those of an image with changes on top,
+// but a folder of its own that started as a copy. Docker works in there too, which has to put layers on top of each
+// other itself, and the image can go.
+//
+// The requests for containers also work for machines, below `/vial/machines`. Neither kind shows up in the other's, so
+// nobody deletes a machine with `docker rm $(docker ps -aq)`.
+
+/// Everything that a machine has written.
+fn machine_root(id: str) -> str { "${container_folder(id)}/root" }
+
+/// Whether the request that we're answering gets to see a container.
+fn Engine.shows(e: Engine, c: Container) -> bool { !c.gone && c.state != .Making && !c.saved.ours && c.saved.machine == e.for_machines }
+
+/// Answers `/vial/machines/containers` and `/vial/machines/exec`.
+fn Engine.answer_about_machines(mut e: Engine, n: u64, r: http1.Request, t: http1.Target, path: Vec<str>, body: std.bytes.Bytes) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let rest: Vec<str> = []
+    for i in 1..path.len() { rest.push(path[i].clone()) }
+    e.for_machines = true
+    let got = try {
+        match path[0] {
+            // These are about an image's layers, or about containers that nobody needs.
+            "containers" if !(rest[rest.len() - 1] is "changes" | "prune") => e.answer_about_containers(n, r, t, rest, body)?
+            "exec" => e.answer_about_execs(n, r, t, rest, body)?
+            _ => fail unknown(r.method, t)
+        }
+    }
+    e.for_machines = false
+    if got is .Err(p) { fail p }
+}
+
+/// The name of a machine is also what it calls itself, so it has to be one for a computer.
+fn check_machine_name(name: str) fails { Problem } {
+    let odd = std.text.find_byte_from(name, 0) { c => !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') }
+    if name.len() < 2 || name.len() > 63 || odd is .Some(_) || name.starts_with("-") || name.ends_with("-") {
+        fail problem(400, "Invalid machine name ($name), only a-z, 0-9 and - are allowed")
+    }
+}
+
+/// Rights that would change the VM for everyone: its kernel, its hardware and its clock.
+const NOT_FOR_MACHINES: [str; 7] = ["CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_TIME", "CAP_MAC_ADMIN", "CAP_MAC_OVERRIDE", "CAP_WAKE_ALARM", "CAP_BLOCK_SUSPEND"]
+
+/// The settings of the whole VM, without those of a network, which a machine has for itself.
+const SETTINGS: [str; 7] = ["abi", "debug", "dev", "fs", "kernel", "user", "vm"]
+
+/// Lets a machine do what an `init` has to, and Docker, but nothing that changes something for everyone.
+fn open_machine(mut out: oci.Spec) {
+    let rights: Vec<str> = []
+    for r in every_right() { if !is_one_of(r, NOT_FOR_MACHINES) { rights.push(r.clone()) } }
+    out.process.capabilities.bounding = rights.clone()
+    out.process.capabilities.effective = rights.clone()
+    out.process.capabilities.permitted = rights
+    out.linux.seccomp = .None
+    // systemd and OpenRC look at this to leave out what only a real computer needs. It's the one that both know.
+    out.process.env.push("container=lxc")
+    let paths: Vec<str> = []
+    for p in out.linux.readonly_paths { if p != "/proc/sys" { paths.push(p.clone()) } }
+    for s in SETTINGS { paths.push("/proc/sys/$s") }
+    out.linux.readonly_paths = paths
+    for n in 0..out.mounts.len() {
+        match out.mounts[n].destination {
+            // It divides its own group among its services.
+            "/sys/fs/cgroup" => out.mounts[n].options = [o.clone() for o in out.mounts[n].options if o != "ro"]
+            "/dev/shm" => out.mounts[n].options = ["nosuid", "nodev", "mode=1777"]
+            _ => {}
+        }
+    }
+    // Linux only lets people without rights make a `proc` of their own, as sandboxes do, if there's one with nothing
+    // hidden in it.
+    let whole = oci.new_mount("/dev/.vial/proc", "proc", "proc")
+    whole.options = ["nosuid", "noexec", "nodev"]
+    out.mounts.push(whole)
+}
+
+priv fn is_one_of(word: str, all: [str]) -> bool {
+    for a in all { if a == word { return true } }
+    false
+}
+
+/// Writes the files that say who a new machine is and who it can ask for names. From then on they're its own.
+fn furnish(saved: Saved) needs { linux.Sys } fails { Problem } {
+    let name = saved.name
+    let files = [
+        ("hostname", "$name\n")
+        ("hosts", "127.0.0.1\tlocalhost\n127.0.1.1\t$name\n::1\tlocalhost ip6-localhost ip6-loopback\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n")
+        ("resolv.conf", "nameserver ${linux.show_ip(ports.NAMES)}\n")
+    ]
+    let got = try {
+        let root = linux.open(machine_root(saved.id), linux.O_PATH | linux.O_DIRECTORY)?
+        defer { let _ = linux.Sys.close(root) }
+        let etc = linux.open_in(root, "/etc", linux.O_DIRECTORY)?
+        defer { let _ = linux.Sys.close(etc) }
+        for (file, text) in files {
+            // It could be a link.
+            let _ = (try linux.remove_file(etc, file)).ok()
+            let fd = linux.create_file(etc, file, 0o644)?
+            let written = try linux.write_all(fd, text)
+            let _ = linux.Sys.close(fd)
+            written?
+        }
+        let _ = linux.Sys.sync_disk(etc)?
+    }
+    if got is .Err(why) {
+        if why.code == std.os.ENOENT { fail problem(500, "there's no /etc in this image, so it isn't a Linux distribution") }
+        fail problem(500, "could not write to /etc of $name: ${std.sys.io_of(why.code, "").kind.message()}")
+    }
+}
+
+/// How long the services of a machine have to end.
+const MACHINE_PATIENCE: i64 = 60
+/// `SIGRTMIN+3`, with which systemd turns the computer off.
+const TURN_OFF: i32 = 37
+
+/// What tells a machine's first program to turn it off.
+fn signal_to_turn_off(pid: i32) -> i32 needs { linux.Sys } {
+    match (linux.read_setting(linux.HERE, "/proc/$pid/comm") ?? "").trim() {
+        "systemd" => TURN_OFF
+        // BusyBox's.
+        "init" => linux.SIGUSR2
+        _ => linux.SIGTERM
+    }
+}
+
+/// Whether the first program ended because it asked Linux to turn off the computer. After a restart, it's `SIGHUP`.
+fn was_turned_off(status: i32) -> bool { status & 0x7f == linux.SIGINT }

@@ -1,0 +1,48 @@
+namespace engine
+
+fn version(platform: str) -> Version {
+    let p = oci.Platform.parse(platform) ?? std.Default.default()
+    Version { platform: p, manifest: "sha256:m-$platform", config: "sha256:c-$platform", layers: ["sha256:shared", "sha256:$platform"], download: 1, unpacked: 10 }
+}
+
+fn image_for(platforms: str) -> Image {
+    let versions: Vec<Version> = []
+    for p in platforms.split(" ") { versions.push(version(p)) }
+    let i = Image { id: "sha256:index", names: ["docker.io/library/a:1"], ..std.Default.default() }
+    i.set_versions(versions)
+    i
+}
+
+fn kinds(i: Image) -> str {
+    let names: Vec<str> = []
+    for v in i.versions() { names.push(v.platform.show()) }
+    std.text.join(names, " ")
+}
+
+test "the version that runs best comes first" {
+    for (there, want) in [
+        ("linux/amd64 linux/arm64", "linux/arm64 linux/amd64"), ("linux/386 linux/amd64", "linux/amd64 linux/386")
+        ("windows/amd64 linux/s390x", "linux/s390x windows/amd64"), ("linux/amd64", "linux/amd64")
+    ] { assert kinds(image_for(there)) == want }
+}
+
+test "versions of the same image come together" {
+    let i = image_for("linux/amd64")
+    assert !i.add_versions([version("linux/amd64")]) && kinds(i) == "linux/amd64"
+    assert i.add_versions([version("linux/arm64")]) && kinds(i) == "linux/arm64 linux/amd64"
+    assert i.manifest == "sha256:m-linux/arm64" && i.id == "sha256:index" && i.names.len() == 1
+    assert i.all_layers() == ["sha256:shared", "sha256:linux/arm64", "sha256:linux/amd64"] && i.sizes() == (2, 20)
+}
+
+test "people get the version they ask for, or hear that it isn't there" {
+    let i = image_for("linux/amd64 linux/arm64")
+    assert kinds(i.choose(.None)?) == "linux/arm64" && kinds(i.choose(read_platform("linux/amd64")?)?) == "linux/amd64"
+    assert (try i.choose(read_platform("linux/s390x")?)) is .Err(p) && p.status == 404 && p.why == "image with reference a:1 was found but does not provide the specified platform (linux/s390x)"
+    assert kinds(i.narrow([])?) == "linux/arm64 linux/amd64" && kinds(i.narrow(read_platforms(["amd64"])?)?) == "linux/amd64"
+}
+
+test "requests have platforms in two ways" {
+    assert read_platform("")? is .None
+    for text in ["linux/arm64/v8", "arm64", r#"{"os":"linux","architecture":"arm64","variant":"v8"}"#] { assert read_platform(text)? is .Some(p) && p.show() == "linux/arm64" }
+    for text in ["{}", "{", r#"{"os":"linux"}"#, "a/b/c/d", "nothing"] { assert (try read_platform(text)) is .Err(p) && p.status == 400 }
+}

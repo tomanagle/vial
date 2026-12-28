@@ -1,0 +1,176 @@
+namespace engine
+
+// What BuildKit keeps to make later builds faster. Only it knows about that, so a process of ours asks it.
+
+/// What a process has to do that asks BuildKit something for a client.
+@derive(std.Json)
+struct BuilderErrand {
+    /// BuildKit's own process.
+    builder: i32
+    /// The address of the depot.
+    depot: str
+    /// The rest depends on the program. It's JSON too.
+    job: str
+}
+
+fn BuilderErrand.job<T: std.Json>(e: BuilderErrand) -> T fails { Problem } { std.json.decode<T>(e.job) ?? fail problem(500, "could not read what to do") }
+
+/// What a `cache-use` process has to do.
+@derive(std.Json)
+struct CacheUseJob {
+    /// The rest of the answer.
+    rest: str
+    /// The client only wants the newer form.
+    newer: bool
+}
+
+/// What a `cache-prune` process has to do.
+@derive(std.Json, Default)
+struct CachePruneJob { filter: str, all: bool, keep_ns: u64, reserved: u64, at_most: u64, leave_free: u64 }
+
+/// Something that BuildKit keeps. The space in the second name is a mistake of Docker's that nobody can
+/// correct any more.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct CacheRecord {
+    @std.Json(rename: "ID")
+    id: str
+    @std.Json(rename: " Parents", omit_empty: true)
+    parents: Vec<str>
+    @std.Json(rename: "Type")
+    kind: str
+    description: str
+    in_use: bool
+    shared: bool
+    size: u64
+    created_at: str
+    last_used_at: Option<str>
+    usage_count: u64
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct CacheUse { active_count: u64, items: Vec<CacheRecord>, reclaimable: u64, total_count: u64, total_size: u64 }
+
+fn CacheUse.of(all: Vec<buildkit.Kept>) -> CacheUse {
+    let out: CacheUse = std.Default.default()
+    for k in all {
+        out.total_count += 1
+        out.total_size += k.size
+        if k.in_use { out.active_count += 1 } else if !k.shared { out.reclaimable += k.size }
+        out.items.push(CacheRecord {
+            id: k.id.clone(), parents: k.parents.clone(), kind: k.kind.clone(), description: k.about.clone(), in_use: k.in_use, shared: k.shared, size: k.size
+            created_at: time_words(k.created ?? 0), last_used_at: if k.last_used is .Some(ns) { .Some(time_words(ns)) } else { .None }, usage_count: k.uses
+        })
+    }
+    out
+}
+
+/// Adds it to the rest of what `docker system df` shows.
+fn CacheUse.add_to(u: CacheUse, rest: str, newer: bool) -> str {
+    let out = rest[0..rest.len() - 1].clone()
+    if rest.len() > 2 { out.push(",") }
+    if !newer { out.push("\"BuildCache\":${std.json.encode(u.items)},") }
+    out.push("\"BuildCacheUsage\":${std.json.encode(u)}}")
+    out
+}
+
+/// Asks BuildKit one thing, and waits for all of its answer.
+fn ask_buildkit(e: BuilderErrand, method: str, message: [u8]) -> Vec<std.bytes.Bytes> needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let fd = reach_builder(e.builder)?
+    let t = buildkit.Talk.new(method, [])
+    t.send(message)
+    t.finish()
+    let part = std.bytes.Bytes.zeroed(IN_ONE_GO)
+    let out: Vec<std.bytes.Bytes> = []
+    while !t.over {
+        linux.send_all(fd, t.to_builder.view_of()) ?? fail problem(500, "BuildKit stopped answering")
+        t.to_builder.clear()
+        let size = (linux.Sys.receive(fd, mut part.slice_mut(0, IN_ONE_GO), 0) ?? fail problem(500, "BuildKit stopped answering")).to_u64()
+        if size == 0 { break }
+        t.hear(part.view_range(0, size)) ?? fail problem(500, "BuildKit's answer isn't valid")
+        while t.next() is .Some(m) { out.push(m) }
+    }
+    let _ = linux.Sys.close(fd)
+    if t.failure() is .Some(why) { fail problem(500, why) }
+    out
+}
+
+/// Finds out what BuildKit keeps, and answers the client.
+fn show_cache() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let e = read_job<BuilderErrand>()?
+    let job = e.job<CacheUseJob>()?
+    let all: Vec<buildkit.Kept> = []
+    for m in ask_buildkit(e, "DiskUsage", [])? {
+        for k in buildkit.read_usage(m.view_of()) ?? fail problem(500, "BuildKit's answer isn't valid") { all.push(k.clone()) }
+    }
+    answer_client(200, CacheUse.of(all).add_to(job.rest, job.newer))?
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+struct CachePruned { caches_deleted: Vec<str>, space_reclaimed: u64 }
+
+/// Has BuildKit remove some of it.
+fn prune_cache() needs { linux.Sys, std.sys.Host } fails { Problem } {
+    let e = read_job<BuilderErrand>()?
+    let j = e.job<CachePruneJob>()?
+    let what = buildkit.Clearing { filter: j.filter.clone(), all: j.all, keep_ns: j.keep_ns, reserved: j.reserved, at_most: j.at_most, leave_free: j.leave_free }
+    let out: CachePruned = std.Default.default()
+    for m in ask_buildkit(e, "Prune", what.request().view_of())? {
+        let k = buildkit.read_kept(m.view_of()) ?? fail problem(500, "BuildKit's answer isn't valid")
+        out.caches_deleted.push(k.id.clone())
+        out.space_reclaimed += k.size
+    }
+    ask_engine("/vial/builder/prune", "{\"reclaimed\":${out.space_reclaimed}}")?
+    answer_client(200, std.json.encode(out))?
+}
+
+/// `docker builder prune`
+fn Engine.prune_builder(mut e: Engine, n: u64, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let job = read_cache_prune(t)?
+    if e.builder.container == NOWHERE {
+        let nothing: CachePruned = std.Default.default()
+        e.event("builder", "prune", "", [("reclaimed", "0")])
+        e.respond(n, 200, std.json.encode(nothing))
+        return
+    }
+    e.ask_builder(n, "cache-prune", std.json.encode(job))?
+}
+
+fn read_cache_prune(t: http1.Target) -> CachePruneJob needs { std.sys.Clock } fails { Problem } {
+    let job: CachePruneJob = std.Default.default()
+    job.all = t.is_on("all")
+    job.reserved = read_bytes(t, "reserved-space")?
+    // Older clients call it this.
+    if job.reserved == 0 { job.reserved = read_bytes(t, "keep-storage")? }
+    job.at_most = read_bytes(t, "max-used-space")?
+    job.leave_free = read_bytes(t, "min-free-space")?
+    let conditions: Vec<str> = []
+    let ages: Vec<str> = []
+    for (name, values) in read_filters(t.value("filters"))? {
+        match name {
+            "until" | "unused-for" => for v in values {
+                if !ages.is_empty() { fail problem(400, if ages[0] == name { "filters expect only one value" } else { "conflicting filters: \"until\" and \"unused-for\"" }) }
+                ages.push(name.clone())
+                let at = read_age(v) ?? fail problem(400, "\"$name\" filter expects a duration (e.g., '24h') or a timestamp")
+                job.keep_ns = std.num.max(std.sys.Clock.wall().ns - at, 0).cast_unsigned()
+            }
+            // BuildKit's cache has no labels.
+            "label" | "label!" => {}
+            "id" | "parent" | "type" | "description" | "inuse" | "shared" | "private" => {
+                if values.len() > 1 { fail problem(400, "filters expect only one value") }
+                conditions.push(if values.is_empty() { name.clone() } else { "$name${if name == "id" { "~=" } else { "==" }}${values[0]}" })
+            }
+            _ => fail problem(400, "invalid filter '$name'")
+        }
+    }
+    job.filter = std.text.join(conditions, ",")
+    job
+}
+
+priv fn read_bytes(t: http1.Target, name: str) -> u64 fails { Problem } {
+    let text = t.value(name)
+    if text.is_empty() { return 0 }
+    std.num.parse_u64(text) ?? fail problem(400, "$name is in bytes and expects an integer, got $text")
+}

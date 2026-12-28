@@ -1,0 +1,207 @@
+namespace engine
+
+// `docker commit -c` and `docker import -c` change what an image runs, with lines from a Dockerfile.
+
+/// Changes a config the way the lines say.
+fn apply_instructions(mut s: oci.Defaults, lines: Vec<str>) fails { Problem } {
+    let has_cmd = false
+    for text in lines {
+        for line in text.split("\n") {
+            let whole = line.trim()
+            if whole.is_empty() || whole.starts_with("#") { continue }
+            let end = std.text.find_byte_from(whole, 0) { c => is_gap(c) } ?? whole.len()
+            let rest = whole[end..whole.len()].clone().trim()
+            let word = whole[0..end].clone()
+            let name = http1.lower(word)
+            if name == "cmd" { has_cmd = true }
+            // The image's own command would make no sense to another entrypoint.
+            if name == "entrypoint" && !has_cmd { s.cmd = [] }
+            if !(name is "cmd" | "entrypoint" | "env" | "label" | "expose" | "volume" | "user" | "workdir" | "stopsignal" | "onbuild" | "healthcheck") {
+                fail problem(400, "$word is not a valid change command")
+            }
+            apply_instruction(mut s, name, rest)?
+        }
+    }
+}
+
+priv fn is_gap(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+priv fn apply_instruction(mut s: oci.Defaults, name: str, rest: str) fails { Problem } {
+    let full = std.text.ascii_upper_str(name)
+    if rest.is_empty() && !(name is "cmd" | "entrypoint") { fail problem(400, "$full requires at least one argument") }
+    match name {
+        "cmd" => s.cmd = read_command(rest)
+        "entrypoint" => s.entrypoint = read_command(rest)
+        "env" => for (key, value) in read_pairs(full, rest, s.env)? { set_variable(mut s.env, key, value) }
+        "label" => for (key, value) in read_pairs(full, rest, s.env)? { let _ = s.labels.put(key.clone(), value.clone()) }
+        "expose" => for word in read_words(rest, s.env, true)? {
+            for port in read_ports(word)? { let _ = s.exposed_ports.put(port.clone(), oci.Nothing {}) }
+        }
+        "volume" => {
+            let places = std.json.decode<Vec<str>>(rest) ?? read_words(rest, s.env, true)?
+            for path in places { let _ = s.volumes.put(path.clone(), oci.Nothing {}) }
+        }
+        "user" => s.user = joined(read_words(rest, s.env, false)?, "")
+        "workdir" => {
+            let path = joined(read_words(rest, s.env, false)?, "")
+            s.working_dir = std.path.normalize(if path.starts_with("/") { path } else { "${if s.working_dir.is_empty() { "/" } else { s.working_dir.clone() }}/$path" })
+        }
+        "stopsignal" => {
+            s.stop_signal = joined(read_words(rest, s.env, false)?, "")
+            if signal_number(s.stop_signal) is .None { fail problem(400, "invalid signal: ${s.stop_signal}") }
+        }
+        "onbuild" => {
+            let first = http1.lower(rest[0..rest.find(" ") ?? rest.len()].clone())
+            if first is "onbuild" | "from" | "maintainer" { fail problem(400, "${std.text.ascii_upper_str(first)} isn't allowed as an ONBUILD trigger") }
+            s.on_build.push(rest.clone())
+        }
+        _ => s.healthcheck = std.json.encode(read_check(rest)?)
+    }
+}
+
+/// A list of words in JSON is the command itself. Anything else is for a shell.
+priv fn read_command(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    std.json.decode<Vec<str>>(text) ?? ["/bin/sh", "-c", text.clone()]
+}
+
+fn set_variable(mut all: Vec<str>, name: str, value: str) {
+    for n in 0..all.len() {
+        if name_of(all[n]) == name {
+            all[n] = "$name=$value"
+            return
+        }
+    }
+    all.push("$name=$value")
+}
+
+/// `one=1 two="2 3"`, or `one 1` for a single one.
+priv fn read_pairs(what: str, text: str, env: Vec<str>) -> Vec<(str, str)> fails { Problem } {
+    let out: Vec<(str, str)> = []
+    let first = text[0..std.text.find_byte_from(text, 0) { c => is_gap(c) } ?? text.len()].clone()
+    if !first.contains("=") {
+        if first.len() == text.len() { fail problem(400, "$what must have two arguments") }
+        return [(first.clone(), joined(read_words(text[first.len()..text.len()].clone().trim(), env, false)?, ""))]
+    }
+    for word in read_words(text, env, true)? {
+        let pair = word.split_once("=") ?? fail problem(400, "Syntax error - can't find = in \"$word\". Must be of the form: name=value")
+        if pair.before.is_empty() { fail problem(400, "$what names can not be blank") }
+        out.push((pair.before, pair.after))
+    }
+    out
+}
+
+/// Takes quotes away and fills in variables, the way a Dockerfile does. Only with `splits` do spaces
+/// between words separate them.
+fn read_words(text: str, env: Vec<str>, splits: bool) -> Vec<str> fails { Problem } {
+    let b = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b.byte(at)
+        at += 1
+        if splits && quote == 0 && is_gap(c) {
+            if started { out.push(word.clone().into_str_lossy()) }
+            word.clear()
+            started = false
+            continue
+        }
+        started = true
+        if quote != 0 && c == quote {
+            quote = 0
+        } else if quote == 0 && (c == '"' || c == '\'') {
+            quote = c
+        } else if c == '\\' && quote != '\'' && at < b.len() {
+            let next = b.byte(at)
+            if quote == '"' && next != '"' && next != '$' && next != '\\' { word.push_byte(c) }
+            word.push_byte(next)
+            at += 1
+        } else if c == '$' && quote != '\'' {
+            word.push_str(read_variable(b.view_of(), mut at, env)?)
+        } else {
+            word.push_byte(c)
+        }
+    }
+    if quote != 0 { fail problem(400, "unexpected end of statement while looking for matching ${if quote == '"' { "double" } else { "single" }}-quote") }
+    if started { out.push(word.into_str_lossy()) }
+    out
+}
+
+/// Reads what comes after a `$`: `NAME`, `{NAME}`, `{NAME:-other}` or `{NAME:+other}`.
+priv fn read_variable(b: [u8], mut at: u64, env: Vec<str>) -> str fails { Problem } {
+    let braces = at < b.len && b[at] == '{'
+    if braces { at += 1 }
+    let start = at
+    while at < b.len && (b[at] == '_' || is_letter(b[at])) { at += 1 }
+    let name = std.text.from_utf8_lossy(b[start..at])
+    if name.is_empty() && !braces { return "$$" }
+    let value = ""
+    for e in env {
+        if name_of(e) == name { value = e[std.num.min(name.len() + 1, e.len())..e.len()].clone() }
+    }
+    if !braces { return value }
+    let end = std.bytes.find_byte(b, at, b.len, '}')
+    if end == b.len { fail problem(400, "syntax error: missing '}'") }
+    let more = std.text.from_utf8_lossy(b[at..end])
+    at = end + 1
+    if more.is_empty() { return value }
+    if (try more.strip_prefix(":-")) is .Ok(other) { return if value.is_empty() { other.clone() } else { value } }
+    if (try more.strip_prefix(":+")) is .Ok(other) { return if value.is_empty() { "" } else { other.clone() } }
+    fail problem(400, "unsupported modifier ($more) in substitution")
+}
+
+/// `80`, `80/udp` or `8000-8010/tcp`, as single ports with their kind.
+priv fn read_ports(word: str) -> Vec<str> fails { Problem } {
+    let wrong = "invalid containerPort: $word"
+    let slash = word.find("/") ?? word.len()
+    let kind = if slash < word.len() { http1.lower(word[slash + 1..word.len()].clone()) } else { "tcp" }
+    if !(kind is "tcp" | "udp" | "sctp") { fail problem(400, wrong) }
+    let range = word[0..slash].clone()
+    let dash = range.find("-") ?? range.len()
+    let first = std.num.parse_u16(range[0..dash].clone()) ?? fail problem(400, wrong)
+    let last = if dash < range.len() { std.num.parse_u16(range[dash + 1..range.len()].clone()) ?? fail problem(400, wrong) } else { first }
+    if first == 0 || last < first { fail problem(400, wrong) }
+    let out: Vec<str> = []
+    for port in first.to_u64()..last.to_u64() + 1 { out.push("$port/$kind") }
+    out
+}
+
+/// `NONE`, or options and then `CMD` with a command.
+priv fn read_check(text: str) -> HealthSetup fails { Problem } {
+    let out: HealthSetup = std.Default.default()
+    let rest = text.clone()
+    while rest.starts_with("--") {
+        let end = std.text.find_byte_from(rest, 0) { c => is_gap(c) } ?? rest.len()
+        let option = rest[2..end].clone()
+        let pair = option.split_once("=") ?? fail problem(400, "Unknown flag: $option")
+        rest = rest[end..rest.len()].clone().trim()
+        if pair.before == "retries" {
+            out.retries = std.num.parse_i64(pair.after) ?? fail problem(400, "invalid number of retries: ${pair.after}")
+            continue
+        }
+        let ns = read_duration(pair.after) ?? fail problem(400, "invalid duration: ${pair.after}")
+        match pair.before {
+            "interval" => out.interval = ns
+            "timeout" => out.timeout = ns
+            "start-period" => out.start_period = ns
+            "start-interval" => out.start_interval = ns
+            _ => fail problem(400, "Unknown flag: ${pair.before}")
+        }
+    }
+    let end = std.text.find_byte_from(rest, 0) { c => is_gap(c) } ?? rest.len()
+    let command = rest[end..rest.len()].clone().trim()
+    match http1.lower(rest[0..end].clone()) {
+        "none" => out.words = ["NONE"]
+        "cmd" => {
+            if command.is_empty() { fail problem(400, "Missing command after HEALTHCHECK CMD") }
+            let given = try std.json.decode<Vec<str>>(command)
+            out.words = [if given is .Ok(_) { "CMD" } else { "CMD-SHELL" }]
+            out.words.append_move(given.ok() ?? [command])
+        }
+        _ => fail problem(400, "Unknown type \"${rest[0..end]}\" in HEALTHCHECK (try CMD)")
+    }
+    out
+}

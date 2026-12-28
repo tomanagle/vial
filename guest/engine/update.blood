@@ -1,0 +1,106 @@
+namespace engine
+
+/// The limits that can change while a container runs, by the names in its terms.
+const CHANGEABLE: [str; 10] = [
+    "CpuShares", "Memory", "NanoCpus", "CpuPeriod", "CpuQuota", "CpusetCpus", "CpusetMems", "MemoryReservation", "MemorySwap", "PidsLimit"
+]
+/// The ones that we don't have at all.
+const NOT_CHANGEABLE: [str; 8] = [
+    "BlkioWeight", "BlkioWeightDevice", "BlkioDeviceReadBps", "BlkioDeviceWriteBps", "BlkioDeviceReadIOps", "BlkioDeviceWriteIOps", "CpuRealtimePeriod", "CpuRealtimeRuntime"
+]
+
+/// Gives a container other limits, or another rule for when it's started again. What the request leaves
+/// out stays as it was.
+fn Engine.update_container(mut e: Engine, n: u64, c: u64, body: [u8]) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let wanted = std.json.Value.parse_bytes(body) ?? fail problem(400, "invalid update config")
+    let old = std.json.Value.parse(e.containers[c].saved.terms) ?? fail problem(500, "the container's config isn't valid")
+    let id = e.containers[c].saved.id.clone()
+    let failed = "Cannot update container $id"
+    for name in NOT_CHANGEABLE {
+        if has_something(wanted, name) { fail problem(501, "Vial doesn't support $name yet") }
+    }
+    let changed: Vec<str> = []
+    for name in CHANGEABLE {
+        // No limit on processes is 0 as well, so there it means something.
+        if has_something(wanted, name) || name == "PidsLimit" && (wanted.get(name) ?? .Null).is_number() { changed.push(name.clone()) }
+    }
+    let policy: RestartPolicy = std.Default.default()
+    if has_something(wanted, "RestartPolicy") {
+        policy = std.json.decode<RestartPolicy>((wanted.get("RestartPolicy") ?? .Null).encode()) ?? fail problem(400, "invalid restart policy")
+    }
+    if !policy.name.is_empty() {
+        if e.containers[c].terms.auto_remove { fail problem(409, "$failed: Restart policy cannot be updated because AutoRemove is enabled for the container") }
+        policy.check()?
+        changed.push("RestartPolicy")
+    }
+
+    let before = e.containers[c].terms
+    let asked = oci.read_json<Terms>(body) ?? fail problem(400, "invalid update config")
+    if asked.nano_cpus > 0 && (before.cpu_quota > 0 || before.cpu_period > 0) { fail problem(400, "$failed: Conflicting options: Nano CPUs cannot be updated as CPU Period/Quota has already been set") }
+    if before.nano_cpus > 0 && (asked.cpu_quota > 0 || asked.cpu_period > 0) { fail problem(400, "$failed: Conflicting options: CPU Period/Quota cannot be updated as NanoCPUs has already been set") }
+    if asked.memory > 0 && asked.memory_swap == 0 && before.memory_swap > 0 && asked.memory > before.memory_swap {
+        fail problem(400, "$failed: Memory limit should be smaller than already set memoryswap limit, update the memoryswap at the same time")
+    }
+    let text = merge(old, wanted, changed).encode()
+    let terms = oci.read_json<Terms>(text) ?? fail problem(400, "invalid update config")
+    let all = limits(terms, [])?
+    // Only what changes, because a program in the container may have changed the rest.
+    let news = limits(only(terms, changed), [])?
+    if changed.contains("PidsLimit") && all.pids.limit is .None { news.pids.limit = .Some(-1) }
+    if e.containers[c].state != .Running {
+        e.container_updated(c, text)
+        e.respond(n, 200, UPDATED)
+        return
+    }
+    e.start_job(n, [RUNTIME, "update", cgroup_of(id)], std.json.encode(news), [], .Update { container: c, id, terms: text })?
+}
+
+const UPDATED: str = "{\"Warnings\":null}"
+
+/// Whether a request has a value that isn't the one that stands for nothing.
+priv fn has_something(all: std.json.Value, name: str) -> bool {
+    let value = all.get(name) ?? return false
+    if value.is_number() { return (value.as_i64() ?? 1) != 0 }
+    if value.is_str() || value.is_array() || value.is_object() { return value.len() > 0 }
+    false
+}
+
+/// The values of `old`, except for the ones that `names` says are in `new`.
+priv fn merge(old: std.json.Value, new: std.json.Value, names: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !names.contains(keys[i]) { out.push(keys[i], values[i].clone()) }
+        }
+    }
+    for name in names { out.push(name, new.get(name) ?? .Null) }
+    out.finish()
+}
+
+/// Terms with only these limits. Memory and swap go together, and so do the two that share out a processor.
+priv fn only(t: Terms, names: Vec<str>) -> Terms {
+    let out: Terms = std.Default.default()
+    if names.contains("CpuShares") { out.cpu_shares = t.cpu_shares }
+    if names.contains("Memory") || names.contains("MemorySwap") {
+        out.memory = t.memory
+        out.memory_swap = t.memory_swap
+    }
+    if names.contains("NanoCpus") || names.contains("CpuPeriod") || names.contains("CpuQuota") {
+        out.nano_cpus = t.nano_cpus
+        out.cpu_period = t.cpu_period
+        out.cpu_quota = t.cpu_quota
+    }
+    if names.contains("CpusetCpus") { out.cpuset_cpus = t.cpuset_cpus.clone() }
+    if names.contains("CpusetMems") { out.cpuset_mems = t.cpuset_mems.clone() }
+    if names.contains("MemoryReservation") { out.memory_reservation = t.memory_reservation }
+    if names.contains("PidsLimit") { out.pids_limit = t.pids_limit }
+    out
+}
+
+/// Remembers a container's new terms.
+fn Engine.container_updated(mut e: Engine, c: u64, terms: str) needs { linux.Sys, std.sys.Stdio, std.sys.Clock } {
+    e.containers[c].terms = oci.read_json<Terms>(terms) ?? return
+    e.containers[c].saved.terms = terms.clone()
+    e.keep(c)
+    e.container_event(c, "update", [])
+}

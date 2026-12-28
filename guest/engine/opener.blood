@@ -1,0 +1,71 @@
+namespace engine
+
+/// Undoes the compression of an archive that arrives in parts.
+struct Opener {
+    packing: Packing
+    gzip: std.compress.gzip.Decoder
+    zstd: std.compress.zstd.Decoder
+}
+
+/// How it's compressed. The first bytes tell, more reliably than what others call it.
+@derive(Copy, Eq)
+enum Packing { Unknown, Plain, Gzip, Zstd }
+
+/// How far back an archive may refer. This much is only used by one that asks for it.
+const ZSTD_WINDOW: u64 = 134217728
+
+/// How much to unpack before writing it out.
+const STEP: u64 = 1048576
+
+const DAMAGED_ARCHIVE: str = "the archive isn't compressed right"
+
+fn Opener.new() -> Opener {
+    Opener {
+        packing: .Unknown
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+        zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: ZSTD_WINDOW })
+    }
+}
+
+/// Whether the archive isn't compressed at all, and `part` can be used as it is. `part` is the next one,
+/// or the first.
+fn Opener.is_plain(mut o: Opener, part: [u8]) -> bool fails { Problem } {
+    if o.packing is .Unknown && part.len > 0 {
+        o.packing = match part[0] {
+            0x1f => .Gzip
+            0x28 => .Zstd
+            _ => .Plain
+        }
+        let name = if std.bytes.starts_with(part, b"\xfd7zXZ") { "xz" } else if std.bytes.starts_with(part, b"BZh91AY") { "bzip2" } else { "" }
+        if !name.is_empty() { fail problem(501, "Vial can't unpack archives from $name yet. Unpack it first with: $name -d FILE") }
+    }
+    !o.is_packed()
+}
+
+/// Whether it's known to be compressed.
+fn Opener.is_packed(o: Opener) -> bool { o.packing is .Gzip | .Zstd }
+
+/// Adds what's in the next bytes of a compressed archive to `out`, and moves `at` past them. Returns whether there's
+/// more to do before the next part.
+fn Opener.open(mut o: Opener, input: [u8], mut at: u64, mut out: Vec<u8>) -> bool fails { Problem } {
+    let rest = input[at..]
+    let (used, made) = if o.packing == .Gzip {
+        o.gzip.push_bounded(rest, STEP, mut out) ?? fail problem(400, DAMAGED_ARCHIVE)
+    } else {
+        o.zstd.push_bounded(rest, STEP, mut out) ?? fail problem(400, DAMAGED_ARCHIVE)
+    }
+    at += used
+    made == STEP || at < input.len
+}
+
+/// Adds what's left at the end. Returns whether to call it again.
+fn Opener.finish(mut o: Opener, mut out: Vec<u8>) -> bool fails { Problem } {
+    match o.packing {
+        .Gzip => (o.gzip.finish_bounded(STEP, mut out) ?? fail problem(400, DAMAGED_ARCHIVE)) == STEP
+        .Zstd => {
+            let _ = o.zstd.finish_reuse(mut out) ?? fail problem(400, DAMAGED_ARCHIVE)
+            false
+        }
+        _ => false
+    }
+}

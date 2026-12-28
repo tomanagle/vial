@@ -1,0 +1,82 @@
+namespace engine
+
+test "an image fills in what wasn't asked for" {
+    let image = oci.read_json<oci.Defaults>(r#"{"User":"web","Env":["PATH=/x","A=image"],"Entrypoint":["/start"],"Cmd":["serve"],"Labels":{"a":"1","b":"2"}}"#)?
+    let s = oci.read_json<Setup>(r#"{"Env":["A=mine","C"],"Cmd":null,"Labels":{"b":"3"}}"#)?
+    s.complete(image)
+    assert s.entrypoint == ["/start"] && s.cmd == ["serve"] && s.user == "web" && s.working_dir == "/"
+    assert s.env == ["A=mine", "C", "PATH=/x"]
+    assert s.labels.get("a")? == "1" && s.labels.get("b")? == "3"
+
+    // Choosing another entrypoint drops the image's arguments, and an empty one drops both.
+    let other = oci.read_json<Setup>(r#"{"Entrypoint":["sh"]}"#)?
+    other.complete(image)
+    assert other.entrypoint == ["sh"] && other.cmd.is_empty()
+    let none = oci.read_json<Setup>(r#"{"Entrypoint":[""],"Cmd":["ls"]}"#)?
+    none.complete(image)
+    assert none.entrypoint.is_empty() && none.cmd == ["ls"]
+}
+
+fn terms(json: str) -> Terms fails { std.json.Bad } { oci.read_json<Terms>(json)? }
+
+test "rights can be added and dropped by any spelling" {
+    assert capabilities(terms("{}")?)?.len() == 14
+    let more = capabilities(terms(r#"{"CapAdd":["net_admin","CAP_SYS_PTRACE"],"CapDrop":["chown"]}"#)?)?
+    assert more.contains("CAP_NET_ADMIN") && more.contains("CAP_SYS_PTRACE") && !more.contains("CAP_CHOWN") && more.len() == 15
+    assert capabilities(terms(r#"{"CapAdd":["chown"],"CapDrop":["ALL"]}"#)?)? == ["CAP_CHOWN"]
+    assert capabilities(terms(r#"{"CapAdd":["ALL"],"CapDrop":["chown"]}"#)?)?.len() == 40
+    assert (try capabilities(terms(r#"{"CapAdd":["x"]}"#)?)) is .Err(e) && e.status == 400
+}
+
+test "options we can't honour are named" {
+    // What `docker run` sends when nobody asked for anything.
+    let usual = r#"{"Binds":null,"NetworkMode":"default","PortBindings":{},"RestartPolicy":{"Name":"no","MaximumRetryCount":0},"IpcMode":"","PidMode":"","Privileged":false,"PublishAllPorts":false,"UTSMode":"","BlkioWeight":0,"BlkioWeightDevice":[],"MemorySwappiness":-1,"OomKillDisable":false,"Init":null}"#
+    assert terms(usual)?.unsupported() is .None
+    assert terms(r#"{"UsernsMode":"keep-id"}"#)?.unsupported() == .Some("--userns keep-id")
+}
+
+fn saved() -> Saved fails { std.json.Bad } {
+    Saved {
+        id: "abcdefabcdefabcdef", name: "n", created: 1, image: "sha256:1", manifest: "sha256:2", config: "", layers: ["sha256:bottom", "sha256:top"]
+        setup: oci.read_json<Setup>(r#"{"Hostname":"h","Domainname":"example","WorkingDir":"/w","Tty":true,"Env":["PATH=/x","GONE"],"User":"1:2"}"#)?
+        terms: "{}", command: ["ls", "-l"], started: 0, finished: 0, exit_code: 0, error: "", out_of_memory: false, running: false
+        stopped: false, restarts: 0
+        endpoints: [Endpoint {
+            network: "shop", network_id: "1", wanted_ip: "", wanted_hardware: "", aliases: ["web"], links: [], options: Map.new(), priority: 0, id: "e", ip: 0xac120002, link: "eth0"
+        }]
+        mounts: [], ours: false, machine: false
+    }
+}
+
+test "the runtime gets the whole container" {
+    let c = saved()?
+    let profile = oci.read_json<oci.Profile>(r#"{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}"#)?
+    let t = terms(r#"{"Memory":67108864,"NanoCpus":1500000000,"SecurityOpt":["no-new-privileges"],"Tmpfs":{"/t":"size=1m"},"Ulimits":[{"Name":"nofile","Soft":10,"Hard":-1}]}"#)?
+    let around = Surroundings { devices: [], network: "/net", hostname: "h", files: "/run/vial/abc", sources: [], shares: Shares { spaces: [], memory: .None } }
+    let s = recipe(c, t, profile, around)?
+    assert s.root.layers == ["/data/layers/top/files", "/data/layers/bottom/files"] && s.root.upper == "/data/containers/abcdefabcdefabcdef/upper"
+    assert s.process.args == ["ls", "-l"] && s.process.env == ["HOSTNAME=h", "TERM=xterm", "PATH=/x"] && s.process.user.username == "1:2"
+    assert s.linux.resources.memory.swap is .None && s.linux.resources.cpu.quota == .Some(150000)
+    assert s.process.no_new_privileges && s.process.rlimits[0].hard == 0xffffffffffffffff
+    assert s.linux.seccomp is .Some(_) && s.unsupported().is_empty()
+    assert s.linux.namespaces[1].kind == "network" && s.linux.namespaces[1].path == "/net"
+    assert s.linux.sysctl.get("net.ipv4.ip_unprivileged_port_start")? == "0"
+    t.security_opt = ["seccomp=unconfined"]
+    assert recipe(c, t, profile, around)?.linux.seccomp is .None
+    t.memory = 1000
+    assert (try recipe(c, t, profile, around)) is .Err(e) && e.why == "Minimum memory limit allowed is 6MB"
+}
+
+test "names and servers that a container should know" {
+    let t = terms(r#"{"ExtraHosts":["db:10.0.0.1","six:fe80::1","mac:host-gateway"],"Dns":["1.1.1.1"],"DnsSearch":["a","b"]}"#)?
+    let c = saved()?
+    assert hosts_file(t, c, "10.0.0.2\tlinked\n").starts_with("127.0.0.1\tlocalhost\n")
+    assert hosts_file(t, c, "10.0.0.2\tlinked\n").ends_with("ip6-allrouters\n10.0.0.1\tdb\nfe80::1\tsix\n192.0.0.254\tmac\n10.0.0.2\tlinked\n172.18.0.2\th.example h\n")
+    assert resolv_file(t) == "nameserver 1.1.1.1\nsearch a b\n"
+    assert resolv_file(terms("{}")?) == "nameserver 192.0.0.53\n"
+    t.network_mode = "shop"
+    assert resolv_file(t) == "nameserver 127.0.0.11\nnameserver 1.1.1.1\nsearch a b\noptions ndots:0\n"
+    t.dns_options = ["ndots:2"]
+    t.dns = []
+    assert resolv_file(t) == "nameserver 127.0.0.11\nsearch a b\noptions ndots:2\n"
+}

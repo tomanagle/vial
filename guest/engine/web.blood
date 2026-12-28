@@ -1,0 +1,153 @@
+namespace engine
+
+/// What goes back to the person who asked, with the HTTP status that Docker would use.
+pub struct Problem { status: u16, why: str }
+
+fn problem(status: u16, why: str) -> Problem { Problem { status, why: why.clone() } }
+
+/// A connection to the Mac's downloader. It takes one request after another.
+struct Web {
+    fd: i32
+    /// What has arrived that nobody has read yet.
+    held: std.bytes.Bytes
+    /// There's an answer whose end hasn't been read, so nothing else can be asked.
+    busy: bool
+}
+
+struct Reply {
+    status: u16
+    fields: http1.Fields
+    body: http1.Body
+}
+
+fn Web.new() -> Web { Web { fd: -1, held: std.bytes.Bytes.new(), busy: false } }
+
+fn Web.close(mut w: Web) needs { linux.Sys } {
+    if w.fd >= 0 { let _ = linux.Sys.close(w.fd) }
+    w.fd = -1
+    w.busy = false
+    w.held.clear()
+}
+
+/// Asks a web server for something, and waits for its answer.
+fn Web.ask(mut w: Web, method: str, url: str, fields: [(str, str)], body: [u8]) -> Reply needs { linux.Sys } fails { Problem } {
+    let all: Vec<(str, str)> = [("content-length", "${body.len}")]
+    for (name, value) in fields { all.push((name.clone(), value.clone())) }
+    w.begin(method, url, all, body)?
+    w.receive(method, url)?
+}
+
+/// Starts a request with a body that `send` adds to. `finish` ends it.
+fn Web.start(mut w: Web, method: str, url: str, fields: [(str, str)]) needs { linux.Sys } fails { Problem } {
+    let all: Vec<(str, str)> = [("transfer-encoding", "chunked")]
+    for (name, value) in fields { all.push((name.clone(), value.clone())) }
+    w.begin(method, url, all, [])?
+}
+
+fn Web.send(mut w: Web, part: [u8]) needs { linux.Sys } fails { Problem } {
+    if part.len == 0 { return }
+    let size = std.bytes.Bytes.new()
+    size.push_hex(part.len, 1, .Lower)
+    size.push_str("\r\n")
+    w.write(size.view_of())?
+    w.write(part)?
+    w.write(b"\r\n")?
+}
+
+fn Web.finish(mut w: Web, method: str, url: str) -> Reply needs { linux.Sys } fails { Problem } {
+    let end = std.bytes.Bytes.new()
+    http1.push_last_piece(mut end)
+    w.write(end.view_of())?
+    w.receive(method, url)?
+}
+
+priv fn Web.write(mut w: Web, bytes: [u8]) needs { linux.Sys } fails { Problem } {
+    let sent = try linux.write_all(w.fd, bytes)
+    if sent is .Err(_) { fail w.lost() }
+}
+
+priv fn Web.begin(mut w: Web, method: str, url: str, fields: [(str, str)], body: [u8]) needs { linux.Sys } fails { Problem } {
+    if w.busy { w.close() }
+    if w.fd < 0 {
+        w.fd = linux.call_host(ports.FETCH) ?? fail problem(500, "the VM can't reach its downloader on the Mac")
+    }
+    w.busy = true
+    let out = std.bytes.Bytes.new()
+    http1.push_request(mut out, method, url, fields)
+    out.push_bytes(body)
+    w.write(out.view_of())?
+}
+
+priv fn Web.receive(mut w: Web, method: str, url: str) -> Reply needs { linux.Sys } fails { Problem } {
+    loop {
+        if http1.head_size(w.held.view_of()) is .Some(size) {
+            let head = http1.Response.parse(w.held.view_range(0, size)) ?? fail w.lost()
+            w.held.consume(size)
+            // The downloader answers for itself when no server did.
+            if head.fields.get("vial-problem") is .Some(why) {
+                w.busy = false
+                fail problem(500, "could not reach ${host_of(url)}: $why")
+            }
+            let framed = head.body(method) ?? fail w.lost()
+            return Reply { status: head.status, fields: head.fields, body: framed }
+        }
+        if w.held.len() > http1.HEAD_MAX || !w.read_more() { fail w.lost() }
+    }
+}
+
+priv fn Web.lost(mut w: Web) -> Problem needs { linux.Sys } {
+    w.close()
+    problem(500, "the connection to the server broke off")
+}
+
+/// Whether anything came. It waits.
+priv fn Web.read_more(mut w: Web) -> bool needs { linux.Sys } {
+    let before = w.held.len()
+    w.held.resize(before + READ_SIZE, 0)
+    let n: u64 = 0
+    loop {
+        let got = try linux.Sys.read(w.fd, mut w.held.slice_mut(before, before + READ_SIZE))
+        if got is .Err(e) && e.code == linux.EINTR { continue }
+        n = (got.ok() ?? 0).cast_unsigned()
+        break
+    }
+    w.held.truncate(before + n)
+    n > 0
+}
+
+const READ_SIZE: u64 = 262144
+
+/// Adds the next part of an answer's body to `out`. Returns false when there's no more.
+fn Web.read_body(mut w: Web, mut r: Reply, mut out: std.bytes.Bytes) -> bool needs { linux.Sys } fails { Problem } {
+    let before = out.len()
+    loop {
+        let used = r.body.take(w.held.view_of(), mut out) ?? fail w.lost()
+        w.held.consume(used)
+        if r.body.is_done() { w.busy = false }
+        if out.len() > before { return true }
+        if !w.busy { return false }
+        if !w.read_more() { fail w.lost() }
+    }
+}
+
+/// The whole body, which must be small.
+fn Web.read_all(mut w: Web, mut r: Reply) -> std.bytes.Bytes needs { linux.Sys } fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    while w.read_body(mut r, mut out)? {
+        if out.len() > DOCUMENT_MAX {
+            w.close()
+            fail problem(500, "the server's answer is too long")
+        }
+    }
+    out
+}
+
+/// Registries don't take manifests above 4 MB.
+const DOCUMENT_MAX: u64 = 8388608
+
+/// The server in an address, with its port.
+fn host_of(url: str) -> str {
+    let start = (url.find("://") ?? return url.clone()) + 3
+    let end = std.text.find_byte_from(url, start) { c => c == '/' || c == '?' } ?? url.len()
+    url[start..end].clone()
+}

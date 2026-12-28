@@ -1,0 +1,47 @@
+namespace engine
+
+fn request(json: str) -> DeviceRequest fails { std.json.Bad } { oci.read_json<DeviceRequest>(json)? }
+
+fn no_card(json: str) -> str fails { std.json.Bad } {
+    let got = try check_request(request(json)?)
+    match got {
+        .Err(p) => p.why
+        .Ok(_) => ""
+    }
+}
+
+test "--gpus gets the one graphics card there is" {
+    // `docker run --gpus all`, `--gpus 1`, `--gpus device=0`, and Compose with a choice of two.
+    assert no_card(r#"{"Driver":"","Count":-1,"DeviceIDs":null,"Capabilities":[["gpu"]],"Options":{}}"#)? == ""
+    assert no_card(r#"{"Driver":"","Count":1,"DeviceIDs":null,"Capabilities":[["gpu"]],"Options":{}}"#)? == ""
+    assert no_card(r#"{"Driver":"","Count":0,"DeviceIDs":["0"],"Capabilities":[["compute","gpu"]],"Options":{}}"#)? == ""
+    assert no_card(r#"{"Capabilities":[["tpu"],["gpu"]]}"#)? == ""
+
+    assert no_card(r#"{"Count":2,"Capabilities":[["gpu"]]}"#)? == "there is only one GPU, not 2"
+    assert no_card(r#"{"DeviceIDs":["0","GPU-1"],"Capabilities":[["gpu"]]}"#)? == "there is no GPU \"GPU-1\", only \"0\""
+    // Docker's words for it. Programs that ask for this need CUDA, which our card doesn't have.
+    assert no_card(r#"{"Driver":"nvidia","Count":-1,"Capabilities":[["gpu"]]}"#)? == "could not select device driver \"nvidia\" with capabilities: [[gpu]]"
+    assert no_card(r#"{"Capabilities":[["gpu","utility"],["tpu"]]}"#)? == "could not select device driver \"\" with capabilities: [[gpu utility] [tpu]]"
+    assert no_card("{}")? == "could not select device driver \"\" with capabilities: []"
+}
+
+fn lent(path: str, major: u32, minor: u32, access: str) -> Lent {
+    Lent { device: oci.Device { path: path.clone(), kind: "c", major, minor, file_mode: .Some(0o666), uid: 0, gid: 0 }, access: access.clone() }
+}
+
+test "a container may do with a device what was asked for, and Vulkan hears about the graphics card" {
+    let c = saved()?
+    let profile = oci.read_json<oci.Profile>(r#"{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}"#)?
+    let around = Surroundings { devices: [lent("/dev/kvm", 10, 232, "r")], network: "/net", hostname: "h", files: "/f", sources: [], shares: Shares { spaces: [], memory: .None } }
+    let s = recipe(c, terms("{}")?, profile, around)?
+    let last = s.linux.resources.devices[s.linux.resources.devices.len() - 1]
+    assert last.allow && last.kind == "c" && last.major == .Some(10) && last.minor == .Some(232) && last.access == "r"
+    assert !has_variable(s.process.env, "VK_LOADER_DRIVERS_DISABLE")
+
+    around.devices.push(lent("/dev/dri/renderD128", 226, 128, "rwm"))
+    assert recipe(c, terms("{}")?, profile, around)?.process.env.contains("VK_LOADER_DRIVERS_DISABLE=*asahi*")
+    // Someone who chose for themselves knows better.
+    c.setup.env.push("VK_LOADER_DRIVERS_DISABLE=")
+    let env = recipe(c, terms("{}")?, profile, around)?.process.env
+    assert env.contains("VK_LOADER_DRIVERS_DISABLE=") && !env.contains("VK_LOADER_DRIVERS_DISABLE=*asahi*")
+}

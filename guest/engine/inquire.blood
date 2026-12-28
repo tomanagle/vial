@@ -1,0 +1,163 @@
+namespace engine
+
+// Questions for a registry that aren't about an image of ours. The answer can take a while, so each gets a
+// process of its own, which tells the client.
+
+@derive(std.Json, Copy)
+priv enum Question { SignIn, Describe, Search }
+
+/// What an `inquire` process has to do.
+@derive(std.Json)
+struct Inquiry {
+    what: Question
+    @std.Json(default: true)
+    login: Login
+    /// The registry, the image, or the words to look for.
+    about: str
+    /// How many results there may be, and which.
+    @std.Json(default: true)
+    limit: u64
+    @std.Json(default: true)
+    stars: u64
+    official: Option<bool>
+}
+
+/// Where somebody wants to sign in. It's in the same document as how.
+@derive(std.Json)
+priv struct Address {
+    @std.Json(omit_empty: true, rename: "serveraddress")
+    server: str
+}
+
+/// `docker login` only wants to know whether it works. It keeps the password itself.
+fn Engine.check_login(mut e: Engine, n: u64, body: [u8]) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let login = oci.read_json<Login>(body) ?? fail problem(400, "invalid login")
+    let to = oci.read_json<Address>(body) ?? fail problem(400, "invalid login")
+    e.inquire(n, Inquiry { what: .SignIn, login, about: to.server.clone(), limit: 0, stars: 0, official: .None })?
+}
+
+fn Engine.describe_image(mut e: Engine, n: u64, name: str, move login: Login) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    e.inquire(n, Inquiry { what: .Describe, login, about: name.clone(), limit: 0, stars: 0, official: .None })?
+}
+
+fn Engine.search(mut e: Engine, n: u64, t: http1.Target) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let i = Inquiry { what: .Search, login: std.Default.default(), about: t.value("term"), limit: 25, stars: 0, official: .None }
+    if i.about.is_empty() { fail problem(400, "there's nothing to search for") }
+    if !t.value("limit").is_empty() { i.limit = std.num.parse_u64(t.value("limit")) ?? 0 }
+    if i.limit < 1 || i.limit > 100 { fail problem(400, "limit ${t.value("limit")} is outside the range of [1, 100]") }
+    for (name, values) in read_filters(t.value("filters"))? {
+        let value = if values.is_empty() { "" } else { values[0].clone() }
+        match name {
+            "stars" => i.stars = std.num.parse_u64(value) ?? fail problem(400, "invalid filter 'stars=$value'")
+            "is-official" => i.official = .Some(value is "true" | "1")
+            // Docker Hub no longer says so of any image.
+            "is-automated" => {}
+            _ => fail problem(400, "invalid filter '$name'")
+        }
+    }
+    e.inquire(n, i)?
+}
+
+priv fn Engine.inquire(mut e: Engine, n: u64, i: Inquiry) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let input = std.bytes.Bytes.new()
+    input.push_str(std.json.encode(i))
+    e.lend_client(n, [SELF, "inquire"], input, .Answer)?
+}
+
+/// Asks a registry something for a client.
+fn ask_registry() needs { linux.Sys, std.sys.Fs } fails { Problem } {
+    let i = read_job<Inquiry>()?
+    let web = Web.new()
+    let answer = match i.what {
+        .SignIn => sign_in_at(mut web, i)?
+        .Describe => describe_at(mut web, i)?
+        .Search => search_hub(mut web, i)?
+    }
+    web.close()
+    answer_client(200, answer)?
+}
+
+/// Where a registry is that people call by this address.
+fn registry_at(server: str) -> str {
+    let rest = server.strip_prefix("https://") ?? server.strip_prefix("http://") ?? server.clone()
+    let host = rest[0..rest.find("/") ?? rest.len()].clone()
+    // Docker's own has had many names.
+    if host is "" | "docker.io" | "index.docker.io" | "registry-1.docker.io" { return "https://registry-1.docker.io" }
+    let name = host[0..host.find(":") ?? host.len()].clone()
+    "${if name is "localhost" | "127.0.0.1" { "http" } else { "https" }}://$host"
+}
+
+priv fn sign_in_at(mut web: Web, i: Inquiry) -> str needs { linux.Sys } fails { Problem } {
+    let r = Registry { url: registry_at(i.about), path: "", login: i.login.clone(), scopes: [], pass: "" }
+    let url = "${r.url}/v2/"
+    let reply = web.ask("GET", url, [], [])?
+    let _ = web.read_all(mut reply)?
+    if reply.status == 401 {
+        let c = Challenge.parse(reply.fields.get("www-authenticate") ?? "") ?? fail problem(500, "${host_of(url)} doesn't say how to sign in")
+        r.sign_in(mut web, c)?
+        reply = web.ask("GET", url, r.with_pass(url, []), [])?
+        let _ = web.read_all(mut reply)?
+    }
+    match reply.status {
+        200 => {}
+        401 | 403 => fail r.denied()
+        _ => fail problem(500, "login attempt to $url failed with status: ${reply.status}")
+    }
+    "{\"Status\":\"Login Succeeded\",\"IdentityToken\":\"\"}"
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Described { descriptor: oci.Descriptor, platforms: Vec<oci.Platform> }
+
+/// What a registry has under a name, and for which kinds of computer.
+priv fn describe_at(mut web: Web, i: Inquiry) -> str needs { linux.Sys, std.sys.Fs } fails { Problem } {
+    let r = oci.Reference.parse(i.about) ?? fail problem(400, "invalid reference format")
+    let registry = Registry.of(r, i.login)
+    let d = get_manifest(mut registry, mut web, r, r.wanted())?
+    let kind = if d.media_type.is_empty() { kind_of(d.bytes.view_of()) } else { d.media_type.clone() }
+    let out = Described { descriptor: oci.Descriptor { media_type: kind, digest: d.digest.clone(), size: d.bytes.len(), annotations: Map.new(), platform: .None }, platforms: [] }
+    if d.is_index() {
+        let index = oci.read_json<oci.Index>(d.bytes.view_of()) ?? fail problem(500, "the image's index isn't valid")
+        for m in index.manifests {
+            if m.platform is .Some(p) { out.platforms.push(p.clone()) }
+        }
+    } else {
+        let parts = oci.read_json<oci.Manifest>(d.bytes.view_of()) ?? fail problem(500, "the image's manifest isn't valid")
+        if !oci.is_digest(parts.config.digest) { fail problem(500, "the image's manifest isn't valid") }
+        let config = oci.read_json<oci.ImageConfig>(get_config(mut registry, mut web, parts.config)?.view_of()) ?? fail problem(500, "the image's config isn't valid")
+        out.platforms.push(oci.Platform { architecture: config.architecture.clone(), os: config.os.clone(), variant: config.variant.clone() })
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+priv struct Results { results: Vec<Found> }
+
+@derive(std.Json)
+priv struct Found {
+    @std.Json(default: true)
+    star_count: u64
+    @std.Json(default: true)
+    is_official: bool
+    name: str
+    @std.Json(default: true)
+    is_automated: bool
+    @std.Json(default: true)
+    description: str
+}
+
+priv fn search_hub(mut web: Web, i: Inquiry) -> str needs { linux.Sys } fails { Problem } {
+    let url = "https://index.docker.io/v1/search?n=${i.limit}&q="
+    std.enc.push_percent(mut url, i.about, .Component)
+    let reply = web.ask("GET", url, [], [])?
+    let bytes = web.read_all(mut reply)?
+    if reply.status != 200 { fail problem(500, "Docker Hub answered with ${reply.status} to a search") }
+    let all = oci.read_json<Results>(bytes.view_of()) ?? fail problem(500, "Docker Hub's answer isn't valid")
+    let out: Vec<Found> = []
+    for f in all.results {
+        if f.star_count < i.stars || i.official is .Some(wanted) && f.is_official != wanted { continue }
+        out.push(f.clone())
+    }
+    std.json.encode(out)
+}

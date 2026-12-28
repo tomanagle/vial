@@ -1,0 +1,190 @@
+namespace engine
+
+/// The containers that `docker ps` asks for, the newest first.
+fn Engine.list_containers(e: Engine, t: http1.Target) -> Vec<ContainerLine> needs { std.sys.Host } fails { Problem } {
+    let filters = read_filters(t.value("filters"))?
+    let limit = std.num.parse_i64(t.value("limit")) ?? 0
+    let all = t.is_on("all") || limit > 0
+    for (name, _) in filters {
+        // Asking for a state by name means that it needn't be running.
+        if name == "status" || name == "exited" { all = true }
+    }
+    let order: Vec<(i64, u64)> = []
+    for n in 0..e.containers.len() {
+        let c = e.containers[n]
+        if !e.shows(c) || !all && !c.state.is_live() && c.state != .Restarting || !e.fits_container(c, filters)? { continue }
+        order.push((-c.saved.created, n))
+    }
+    std.slice.sort(mut order)
+    let now = std.sys.Clock.wall().ns
+    let out: Vec<ContainerLine> = []
+    for (_, n) in order {
+        if limit > 0 && out.len().cast_signed() >= limit { break }
+        out.push(e.container_line(n, now))
+    }
+    out
+}
+
+/// One value of each filter has to fit, except that all labels do.
+priv fn Engine.fits_container(e: Engine, c: Container, filters: Vec<(str, Vec<str>)>) -> bool fails { Problem } {
+    for (name, values) in filters {
+        let fits = values.is_empty()
+        for v in values {
+            fits = match name {
+                "id" => c.saved.id.starts_with(v)
+                "name" => fits_name(c.saved.name, v)
+                "status" => c.word() == v
+                "health" => c.health.word.word() == v
+                "exited" => c.state == .Exited && "${c.saved.exit_code}" == v
+                "ancestor" => c.saved.setup.image == v || c.saved.image == (e.image_id(v) ?? "")
+                "label" => has_label(c.saved.setup.labels, v)
+                "network" => e.is_on(c, v)
+                "volume" => c.has_mount(v)
+                "publish" => c.has_port(v, true)
+                "expose" => c.has_port(v, false)
+                "before" => c.saved.created < e.containers[e.find_container(v)?].saved.created
+                "since" => c.saved.created > e.containers[e.find_container(v)?].saved.created
+                // Those belong to Docker's swarms.
+                "is-task" => v is "false" | "0"
+                _ => fail problem(400, "invalid filter '$name'")
+            }
+            if fits != (name == "label") { break }
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Whether a container is on a network, which it knows by its name or its number.
+priv fn Engine.is_on(e: Engine, c: Container, network: str) -> bool {
+    let n = e.find_network(network) ?? return false
+    for p in c.saved.endpoints {
+        if p.network == e.networks[n].saved.name { return true }
+    }
+    false
+}
+
+/// Whether a container has a volume with that name, or a mount with that path in it or on the Mac.
+priv fn Container.has_mount(c: Container, wanted: str) -> bool {
+    for m in c.saved.mounts {
+        if m.at == wanted || (if m.name.is_empty() { m.source } else { m.name }) == wanted { return true }
+    }
+    false
+}
+
+/// Whether a container has a port such as `80` or `80/tcp`, inside or on the Mac.
+priv fn Container.has_port(c: Container, wanted: str, on_mac: bool) -> bool {
+    let (port, kind) = read_port(wanted) ?? return false
+    for l in c.port_lines() {
+        if (if on_mac { l.public_port ?? 0 } else { l.private_port }) == port && l.kind == kind { return true }
+    }
+    false
+}
+
+priv fn Engine.image_id(e: Engine, name: str) -> Option<str> {
+    let n = e.find_image(name) ?? return .None
+    .Some(e.images[n].id.clone())
+}
+
+/// Docker takes a regular expression. We take part of a name, with `^` for its start and `$` for its
+/// end.
+fn fits_name(name: str, wanted: str) -> bool {
+    let text = wanted.clone()
+    let from_start = text.starts_with("^")
+    if from_start { text = text[1..text.len()].clone() }
+    let to_end = text.ends_with("$$")
+    if to_end { text = text[0..text.len() - 1].clone() }
+    text = text.strip_prefix("/") ?? text
+    if from_start && to_end { return name == text }
+    if from_start { return name.starts_with(text) }
+    if to_end { return name.ends_with(text) }
+    name.contains(text)
+}
+
+/// `name` or `name=value`.
+fn has_label(labels: Map<str, str>, wanted: str) -> bool {
+    let at = wanted.find("=") ?? return labels.contains(wanted)
+    (labels.get(wanted[0..at]) ?? return false) == wanted[at + 1..wanted.len()]
+}
+
+/// The images that `docker images` asks for, the newest first.
+fn Engine.list_images(e: Engine, t: http1.Target) -> Vec<ImageLine> needs { std.sys.Host } fails { Problem } {
+    let filters = read_filters(t.value("filters"))?
+    let lines: Vec<ImageLine> = []
+    let order: Vec<(i64, u64)> = []
+    let users: Map<str, u64> = if t.is_on("shared-size") { e.layer_users() } else { Map.new() }
+    for i in e.images {
+        let config = read_config(i)?
+        if !e.fits_image(i, config, filters)? { continue }
+        let line = e.image_line(i, config, t.is_on("manifests"))
+        if t.is_on("shared-size") { line.shared_size = shared_size(i, users).cast_signed() }
+        // People who ask for some names don't want to see the others.
+        for (name, patterns) in filters {
+            if name != "reference" { continue }
+            line.repo_tags = short_names(names_like(i.names, patterns))
+            line.repo_digests = short_names(names_like(i.digests, patterns))
+        }
+        order.push((-line.created, lines.len()))
+        lines.push(line)
+    }
+    std.slice.sort(mut order)
+    let out: Vec<ImageLine> = []
+    for (_, n) in order { out.push(lines[n].clone()) }
+    out
+}
+
+priv fn Engine.fits_image(e: Engine, i: Image, config: oci.ImageConfig, filters: Vec<(str, Vec<str>)>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let created = created_at(config.created)
+    for (name, values) in filters {
+        let fits = values.is_empty()
+        for v in values {
+            fits = match name {
+                "reference" => !names_like(i.names, [v.clone()]).is_empty()
+                "dangling" => i.names.is_empty() == (v is "true" | "1")
+                "label" => has_label(config.config.labels, v)
+                "label!" => !has_label(config.config.labels, v)
+                "until" => created <= (read_age(v) ?? fail problem(400, "invalid value for \"until\": $v"))
+                // Images also come before or after another one.
+                "before" => created < e.image_created(v)?
+                "since" => created > e.image_created(v)?
+                _ => fail problem(400, "invalid filter '$name'")
+            }
+            if fits != name.starts_with("label") { break }
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+priv fn Engine.image_created(e: Engine, name: str) -> i64 needs { std.sys.Fs } fails { Problem } { created_at(read_config(e.images[e.find_image(name)?])?.created) }
+
+/// The names that are like one of the patterns, with the tag or without it.
+priv fn names_like(names: Vec<str>, patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for full in names {
+        let r = oci.Reference.parse(full) ?? continue
+        let short = r.short_name()
+        let fits = false
+        for name in [short.clone(), "$short:${r.tag}", full.clone(), "${r.domain}/${r.path}"] {
+            for p in patterns { fits = fits || fits_pattern(name, p) }
+        }
+        if fits { out.push(full.clone()) }
+    }
+    out
+}
+
+/// `*` stands for anything except a slash, and `?` for one such character.
+fn fits_pattern(text: str, pattern: str) -> bool { fits(std.bytes.of_str(text).view_of(), std.bytes.of_str(pattern).view_of()) }
+
+priv fn fits(text: [u8], pattern: [u8]) -> bool {
+    if pattern.len == 0 { return text.len == 0 }
+    if pattern[0] == '*' {
+        for n in 0..text.len + 1 {
+            if fits(text[n..], pattern[1..]) { return true }
+            if n < text.len && text[n] == '/' { break }
+        }
+        return false
+    }
+    if text.len == 0 || text[0] != pattern[0] && (pattern[0] != '?' || text[0] == '/') { return false }
+    fits(text[1..], pattern[1..])
+}

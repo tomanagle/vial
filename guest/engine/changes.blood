@@ -1,0 +1,149 @@
+namespace engine
+
+// What a container changed in the files of its image. Linux keeps those in a folder of their own: new
+// and changed files as they are, and marks for the ones that are gone.
+
+/// Walks through the changes. They become a new layer for `docker commit`, or lines for `docker diff`.
+struct Walk {
+    lines: Vec<ChangeLine>
+    /// Makes the layer, if there should be one.
+    layer: Vec<Packer>
+    /// Folders that we're in. If something in them changed, they come before it.
+    above: Vec<Above>
+}
+
+/// 0 for changed, 1 for new and 2 for gone.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct ChangeLine { path: str, kind: u8 }
+
+const CHANGED: u8 = 0
+const ADDED: u8 = 1
+const REMOVED: u8 = 2
+
+priv struct Above { path: std.bytes.Bytes, facts: linux.Facts, folder: i32, kind: u8, told: bool }
+
+fn Walk.new(move layer: Vec<Packer>) -> Walk { Walk { lines: [], layer, above: [] } }
+
+/// Goes through the folder `new`, which only has changes. `old` is the same folder in the image, or -1.
+/// `path` has no slash at its start, and is empty for the root.
+fn Walk.go(mut w: Walk, new: i32, old: i32, path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    for name in sorted(linux.list_folder(new)?) {
+        let at = path.clone()
+        if !at.is_empty() { at.push_byte('/') }
+        at.push_bytes(name.view_of())
+        // It may be gone by now, if the container runs.
+        let facts = linux.look_at(new, name.view_of()) ?? continue
+        let before: Option<linux.Facts> = if old >= 0 { (try linux.look_at(old, name.view_of())).ok() } else { .None }
+        if is_stub(at, facts, before) { continue }
+        if facts.mode & linux.S_IFMT == linux.S_IFCHR && facts.device == 0 {
+            if before is .Some(_) { w.gone(at)? }
+            continue
+        }
+        let kind = if before is .None { ADDED } else { CHANGED }
+        if !facts.is_folder() {
+            w.tell_above()?
+            if w.layer.is_empty() { w.lines.push(ChangeLine { path: path_words(at), kind }) } else { w.layer[0].add(new, name.view_of(), facts, at)? }
+            continue
+        }
+        let folder = linux.open_below(new, name.view_of(), linux.O_DIRECTORY | O_NOFOLLOW)?
+        let replaces = is_opaque(folder)
+        let below = if (before ?? facts).is_folder() && before is .Some(_) { linux.open_below(old, name.view_of(), linux.O_DIRECTORY | O_NOFOLLOW)? } else { -1 }
+        w.above.push(Above { path: at.clone(), facts, folder, kind, told: false })
+        let got = try {
+            let same = match before {
+                .Some(b) => b.mode == facts.mode && b.uid == facts.uid && b.gid == facts.gid && !replaces
+                .None => false
+            }
+            if !same { w.tell_above()? }
+            if replaces && below >= 0 { w.replaced(folder, below, at)? }
+            // Marks in a folder that hides everything below it are of no use.
+            w.go(folder, below, at)?
+        }
+        w.above.truncate(w.above.len() - 1)
+        for fd in [folder, below] {
+            if fd >= 0 { let _ = linux.Sys.close(fd) }
+        }
+        if got is .Err(e) { fail e }
+    }
+}
+
+/// Whether a file is only there so that something can be put in its place while the container runs.
+priv fn is_stub(path: std.bytes.Bytes, facts: linux.Facts, before: Option<linux.Facts>) -> bool {
+    if before is .Some(_) { return false }
+    match path.clone().into_str_lossy() {
+        ".dockerenv" | "etc/hosts" | "etc/hostname" | "etc/resolv.conf" | "sbin/docker-init" => facts.size == 0
+        "dev" | "proc" | "sys" => true
+        other => other.starts_with("dev/")
+    }
+}
+
+priv fn is_opaque(folder: i32) -> bool needs { linux.Sys } {
+    for (name, value) in linux.attributes(folder) ?? [] {
+        if name == "trusted.overlay.opaque" && value.view_of() == b"y" { return true }
+    }
+    false
+}
+
+priv fn path_words(path: std.bytes.Bytes) -> str { "/${path.clone().into_str_lossy()}" }
+
+/// Tells about the folders that we're in, unless that was done before.
+priv fn Walk.tell_above(mut w: Walk) needs { linux.Sys } fails { std.os.Errno } {
+    for n in 0..w.above.len() {
+        if w.above[n].told { continue }
+        w.above[n].told = true
+        let a = w.above[n]
+        if w.layer.is_empty() {
+            w.lines.push(ChangeLine { path: path_words(a.path), kind: a.kind })
+        } else {
+            w.layer[0].add_folder_only(a.folder, a.facts, a.path)?
+        }
+    }
+}
+
+/// Something of the image isn't there any more.
+priv fn Walk.gone(mut w: Walk, path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    w.tell_above()?
+    if w.layer.is_empty() {
+        w.lines.push(ChangeLine { path: path_words(path), kind: REMOVED })
+        return
+    }
+    let (folder, name) = split_path(path)
+    w.layer[0].add_mark(folder, name.view_of())
+}
+
+/// A folder of the image was replaced by a new one, so what was in it is gone, except for what came back.
+priv fn Walk.replaced(mut w: Walk, new: i32, old: i32, path: std.bytes.Bytes) needs { linux.Sys } fails { std.os.Errno } {
+    if !w.layer.is_empty() {
+        w.layer[0].add_mark(path, b".wh..opq")
+        return
+    }
+    for name in sorted(linux.list_folder(old)?) {
+        if (try linux.look_at(new, name.view_of())) is .Ok(_) { continue }
+        let at = path.clone()
+        at.push_byte('/')
+        at.push_bytes(name.view_of())
+        w.gone(at)?
+    }
+}
+
+/// Writes what a container changed, as an answer to the client.
+fn show_changes() needs { linux.Sys } fails { Problem } {
+    let job = read_job<ChangesJob>()?
+    let w = Walk.new([])
+    job.walk(mut w)?
+    answer_client(200, if w.lines.is_empty() { "null" } else { std.json.encode(w.lines) })?
+}
+
+/// Where a container's changes are, and the layers that they're changes to.
+@derive(std.Json)
+struct ChangesJob { written: str, layers: Vec<str> }
+
+fn ChangesJob.walk(j: ChangesJob, mut w: Walk) needs { linux.Sys } fails { Problem } {
+    let got = try {
+        let old = open_image(j.layers)?
+        let new = linux.open(j.written, linux.O_DIRECTORY)?
+        w.go(new, old, std.bytes.Bytes.new())?
+    }
+    if got is .Err(e) { fail problem(500, "could not compare the container with its image: ${std.sys.io_of(e.code, "").kind.message()}") }
+}

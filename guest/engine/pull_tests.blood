@@ -1,0 +1,46 @@
+namespace engine
+
+test "how a registry wants people to sign in" {
+    let hub = r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:a/b:pull,push""#
+    assert Challenge.parse(hub) == .Some(Challenge {
+        basic: false, realm: "https://auth.docker.io/token", service: "registry.docker.io", scope: "repository:a/b:pull,push"
+    })
+    assert Challenge.parse(r#"bearer service=x, Realm="https://y/z?a=b" , error="invalid_token""#) == .Some(Challenge {
+        basic: false, realm: "https://y/z?a=b", service: "x", scope: ""
+    })
+    assert Challenge.parse("Basic realm=\"any\"") is .Some(c) && c.basic
+    for bad in ["", "Bearer", "Bearer realm", "Digest realm=\"x\"", "Bearer realm=\""] { assert Challenge.parse(bad) is .None }
+}
+
+test "links in answers are followed from where they were" {
+    assert resolve("https://a.b:1/c/d?e", "https://f/g") == "https://f/g"
+    assert resolve("https://a.b:1/c/d?e", "/g?h") == "https://a.b:1/g?h"
+    assert resolve("https://a.b:1/c", "//f/g") == "https://f/g"
+    assert host_of("https://a.b:1/c") == "a.b:1" && host_of("https://a?b") == "a" && host_of("https://a") == "a"
+}
+
+test "logins come in base64, with nothing in them for most people" {
+    assert Login.read("")?.username == "" && Login.read("e30=")?.username == ""
+    let l = Login.read(std.enc.base64_str(r#"{"username":"me","password":"p?>","email":null}"#, .Url))?
+    assert l.username == "me" && l.password == "p?>"
+    assert (try Login.read("!")) is .Err(e) && e.status == 400
+}
+
+fn cleaned(path: str) -> str {
+    let clean = clean_path(path) ?? return "outside"
+    clean.into_str_lossy()
+}
+
+test "paths in a layer can't lead outside" {
+    assert cleaned("./a//b/./c/") == "a/b/c" && cleaned("/a") == "a" && cleaned("a/../b") == "b" && cleaned("a/b/..") == "a"
+    assert cleaned(".") == "" && cleaned("/") == "" && cleaned("") == ""
+    assert cleaned("..") == "outside" && cleaned("a/../../b") == "outside" && cleaned("/..") == "outside"
+    let (above, name) = split_path(clean_path("a/b/c") ?? std.bytes.Bytes.new())
+    assert above.view_of() == b"a/b" && name.view_of() == b"c"
+}
+
+test "files are named by their checksum" {
+    assert stack(["sha256:a", "sha256:b", "sha256:a", "sha256:c"]) == ["/data/layers/c/files", "/data/layers/a/files", "/data/layers/b/files"]
+    assert hex_of("sha256:abc") == "abc" && layer_folder("sha256:abc") == "/data/layers/abc"
+    assert short_id("sha256:0123456789abcdef") == "0123456789ab"
+}

@@ -1,0 +1,252 @@
+namespace engine
+
+// Runs BuildKit, and connects those who build something to it. It's in a container that nobody sees. We
+// make that when it's needed the first time, and it only runs while there's something to build.
+
+/// What we know about it.
+struct Builder {
+    /// Its container, or `NOWHERE` while there's none.
+    container: u64
+    /// Opens the depot. Each time it starts, it gets a new one.
+    secret: str
+    /// The process that answers as the depot, or 0.
+    depot: i32
+    /// When someone last built something.
+    used: u64
+    /// We're downloading it.
+    pulling: bool
+}
+
+fn Builder.new() -> Builder { Builder { container: NOWHERE, secret: "", depot: 0, used: 0, pulling: false } }
+
+/// BuildKit v0.33.1. Others may have other ideas of what we tell it, so this is the only one that will do.
+const BUILDKIT: str = "docker.io/moby/buildkit@$BUILDKIT_DIGEST"
+const BUILDKIT_DIGEST: str = "sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea"
+/// Where BuildKit has what it remembers, and its socket.
+const BUILDER_STATE: str = "/data/builder/state"
+const BUILDER_RUN: str = "/data/builder/run"
+/// Where the files are that clients sent to build something from, as archives.
+const BUILDER_FILES: str = "/data/builder/files"
+
+fn files_of(id: str) -> str { "$BUILDER_FILES/$id" }
+
+/// People often build again soon, and starting it takes a second.
+const BUILDER_IDLE_MS: u64 = 600000
+/// `docker system prune` has two questions.
+const BUILDER_ASKED_MS: u64 = 10000
+
+/// Connects a client that asked for `/grpc` or `/session` to BuildKit, once that's running.
+fn Engine.connect_to_builder(mut e: Engine, n: u64, r: http1.Request) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if !r.fields.lists("connection", "upgrade") || !r.fields.lists("upgrade", "h2c") { fail problem(400, "this needs an upgrade to h2c") }
+    let about: Vec<Field> = []
+    for start in ["x-docker-expose-session-", "x-buildkit-session-"] {
+        for (name, value) in r.fields.starting(start) { about.push(Field { name: name.clone(), value: value.clone() }) }
+    }
+    e.ask_builder(n, "gate", std.json.encode(GateJob { session: r.target.ends_with("/session"), about }))?
+}
+
+/// Gives a client's connection to a process of ours that talks to BuildKit, once that's running. `job` is
+/// what else the process has to know.
+fn Engine.ask_builder(mut e: Engine, n: u64, command: str, job: str) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    e.clients[n].for_builder = (command.clone(), job.clone())
+    e.clients[n].doing = .Build
+    e.wake_builder()?
+}
+
+/// Goes on with whatever is needed before clients can talk to BuildKit.
+priv fn Engine.wake_builder(mut e: Engine) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    let c = e.builder.container
+    if c == NOWHERE {
+        e.fetch_builder()?
+        return
+    }
+    match e.containers[c].state {
+        .Starting => {}
+        // If it's ending, it starts again after that.
+        .Running => if !e.containers[c].ending { e.serve_builders() }
+        _ => e.start_container(c)?
+    }
+}
+
+/// Downloads BuildKit, unless we have it. Without it, the first build has to wait.
+fn Engine.fetch_builder(mut e: Engine) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if e.builder.pulling || e.builder.container != NOWHERE { return }
+    e.start_pull(NOBODY, BUILDKIT, "", std.Default.default())?
+    e.builder.pulling = true
+}
+
+/// The download ended.
+fn Engine.builder_fetched(mut e: Engine, got: Result<Image, Problem>) needs { std.sys.Host, linux.Sys } {
+    e.builder.pulling = false
+    let ready = try {
+        match got {
+            .Ok(image) => e.make_builder(image)?
+            .Err(p) => fail problem(p.status, "could not download BuildKit, which Vial builds images with: ${p.why}")
+        }
+        if !e.waiting_to_build().is_empty() { e.wake_builder()? }
+    }
+    if ready is .Err(p) {
+        std.sys.Stdio.eprintln("engine: ${p.why}")
+        for n in e.waiting_to_build() { e.refuse(n, p) }
+    }
+}
+
+priv fn Engine.make_builder(mut e: Engine, image: Image) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    for path in [BUILDER_STATE, BUILDER_RUN] { std.sys.Fs.make_dir_all(path) ?? fail problem(500, "could not make $path") }
+    let host = linux.show_ip(ports.MAC)
+    // What it runs shares its network. That's the container's, not the VM's.
+    let words = "[\"--oci-worker-net=host\",\"--oci-worker-labels=org.mobyproject.buildkit.worker.moby.host-gateway-ip=$host\",\"--allow-insecure-entitlement=network.host\",\"--allow-insecure-entitlement=device\"]"
+    let binds = "[\"${BUILDER_STATE.replace(DATA, DOCKER_ROOT)}:/var/lib/buildkit\",\"${BUILDER_RUN.replace(DATA, DOCKER_ROOT)}:/run/buildkit\"]"
+    let setup = "{\"Image\":\"$BUILDKIT\",\"Hostname\":\"buildkitsandbox\",\"Cmd\":$words,\"StopTimeout\":2,\"Healthcheck\":{\"Test\":[\"NONE\"]},\"HostConfig\":{\"Privileged\":true,\"Binds\":$binds}}"
+    let c = e.create_container("", std.bytes.of_str(setup).view_of(), .None, .Some(image.clone()))?
+    e.containers[c].saved.name = "vial-builder"
+    e.containers[c].saved.ours = true
+    // The first addresses are for people's own containers, which may expect them.
+    let n = e.find_network(DEFAULT)?
+    e.containers[c].saved.endpoints[0].wanted_ip = linux.show_ip(e.networks[n].block.last() - 1)
+    e.container_made(c)
+    e.builder.container = c
+}
+
+/// Takes the container of an earlier run of the VM. Returns whether it's of any use.
+fn Engine.adopt_builder(mut e: Engine, c: u64) -> bool {
+    if e.containers[c].saved.image != BUILDKIT_DIGEST { return false }
+    // Earlier Vials had another name for its folders.
+    for m in e.containers[c].saved.mounts { if m.source.starts_with("$DATA/") { return false } }
+    e.builder.container = c
+    true
+}
+
+/// BuildKit's process is there.
+fn Engine.builder_started(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    e.builder.secret = random_hex(12)
+    // Those of builds that were cut off.
+    if std.sys.Fs.exists(BUILDER_FILES) ?? false { discard(BUILDER_FILES) }
+    let got = try e.open_depot()
+    if got is .Err(why) {
+        std.sys.Stdio.eprintln("engine: could not open the depot: ${std.sys.io_of(why.code, "").kind.message()}")
+        for n in e.waiting_to_build() { e.refuse(n, problem(500, "could not get ready for BuildKit")) }
+        return
+    }
+    e.serve_builders()
+}
+
+/// Starts the process that takes images from BuildKit and hands it ours. It listens in BuildKit's network.
+priv fn Engine.open_depot(mut e: Engine) needs { std.sys.Host, linux.Sys } fails { std.os.Errno } {
+    let c = e.builder.container
+    let localhost: u32 = 0x7f000001
+    // When people have a registry on this computer, BuildKit has to find it where they do.
+    let group = linux.open("/sys/fs/cgroup/${cgroup_of(e.containers[c].saved.id)}", linux.O_RDONLY | linux.O_DIRECTORY)?
+    let redirected = try linux.answer_with(linux.redirect_one(e.builder_pid(), localhost, ports.MAC, DEPOT_PORT), .Connect, group)
+    let _ = linux.Sys.close(group)
+    redirected?
+    let here = linux.enter_network(e.containers[c].net)?
+    let listener = try linux.listen_tcp(linux.Place { ip: localhost, port: DEPOT_PORT })
+    come_back(here)
+    let fd = listener?
+    let got = try {
+        let (theirs, ours) = linux.pipe()?
+        let started = try linux.start_program([SELF, "depot"], [], [theirs, 2, 2, fd])
+        if started is .Ok(_) { let _ = (try linux.write_all(ours, std.json.encode(DepotJob { secret: e.builder.secret.clone(), builder: e.builder_pid() }))).ok() }
+        for end in [theirs, ours] { let _ = linux.Sys.close(end) }
+        started?
+    }
+    let _ = linux.Sys.close(fd)
+    e.builder.depot = got?
+}
+
+priv fn Engine.builder_pid(e: Engine) -> i32 { e.programs[e.containers[e.builder.container].program].pid }
+
+/// Gives everyone who waits a process that talks to BuildKit for them.
+priv fn Engine.serve_builders(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    for n in e.waiting_to_build() {
+        let (command, job) = std.mem.take(mut e.clients[n].for_builder)
+        let builds = !command.starts_with("cache-")
+        if builds { e.builder.used = std.sys.Clock.now() }
+        let errand = std.json.encode(BuilderErrand { builder: e.builder_pid(), depot: "$DEPOT_HOST/${e.builder.secret}", job })
+        let got = try e.lend_with_body(n, [SELF, command], errand, if builds { .Build { files: std.mem.take(mut e.clients[n].files) } } else { .BuildCache })
+        if got is .Err(p) { e.refuse(n, p) }
+    }
+}
+
+fn Engine.waiting_to_build(e: Engine) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in 0..e.clients.len() {
+        if e.clients[n].fd >= 0 && e.clients[n].doing == .Build { out.push(n) }
+    }
+    out
+}
+
+/// A client's connection to BuildKit is over.
+fn Engine.build_over(mut e: Engine) needs { std.sys.Host } {
+    // What arrived in the depot may belong to nothing.
+    e.unused = true
+    e.builder.used = std.sys.Clock.now()
+    if e.builder.container != NOWHERE { e.later(BUILDER_IDLE_MS, .Idle, e.builder.container) }
+}
+
+/// BuildKit answered someone who only had a question. If it ran just for that, it can go soon.
+fn Engine.builder_asked(mut e: Engine) needs { std.sys.Host } {
+    if e.builder.container != NOWHERE { e.later(BUILDER_ASKED_MS, .Idle, e.builder.container) }
+}
+
+/// Whether someone is building something.
+fn Engine.is_building(e: Engine) -> bool {
+    for j in e.jobs {
+        if j.pid != 0 && (j.what is .Build { .. } || j.what is .BuildCache) { return true }
+    }
+    false
+}
+
+/// Ends BuildKit if nobody needed it for a while.
+fn Engine.rest_builder(mut e: Engine) needs { std.sys.Host, linux.Sys } {
+    let c = e.builder.container
+    let rested = e.builder.used == 0 || std.sys.Clock.now() - e.builder.used >= BUILDER_IDLE_MS * 1000000
+    if e.is_building() || c == NOWHERE || !rested { return }
+    let (signal, seconds) = e.stop_terms(c)
+    e.end_container(c, signal, seconds)
+}
+
+/// BuildKit ended, or never started.
+fn Engine.builder_over(mut e: Engine, why: str) needs { std.sys.Host, linux.Sys } {
+    if e.builder.depot != 0 { let _ = linux.Sys.kill(e.builder.depot, linux.SIGKILL) }
+    if e.waiting_to_build().is_empty() || e.stopping { return }
+    let got = try {
+        if !why.is_empty() { fail problem(500, "could not start BuildKit: $why") }
+        // It was about to end when they came.
+        e.wake_builder()?
+    }
+    if got is .Err(p) {
+        for n in e.waiting_to_build() { e.refuse(n, p) }
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct Reclaimed { reclaimed: u64 }
+
+/// Answers processes of ours. The path starts with `/vial`.
+fn Engine.answer_to_us(mut e: Engine, n: u64, path: Vec<str>, body: std.bytes.Bytes) needs { std.sys.Host, linux.Sys } fails { Problem } {
+    if path.len() == 2 && path[0] == "builder" && path[1] == "prune" {
+        let sum = std.json.decode_bytes<Reclaimed>(body.view_of()) ?? fail problem(400, "that isn't a sum")
+        e.event("builder", "prune", "", [("reclaimed", "${sum.reclaimed}")])
+        e.respond(n, 200, "")
+        return
+    }
+    if path.len() != 2 || path[0] != "image" { fail problem(404, "page not found") }
+    let image = std.json.decode_bytes<Image>(body.view_of()) ?? fail problem(400, "that isn't an image")
+    if path[1] == "push" {
+        e.image_pushed(image)?
+        e.respond(n, 200, "")
+        return
+    }
+    let id = image.id.clone()
+    let names = image.names.clone()
+    let _ = e.add_image(image) ?? fail problem(500, DISK_FAILED)
+    // The path says what happened to it.
+    match path[1] {
+        "import" => e.event("image", "import", id, [("name", id.clone())])
+        "load" if names.is_empty() => e.event("image", "load", id, [("name", id.clone())])
+        _ => for name in names { e.event("image", path[1], id, [("name", short_name(name))]) }
+    }
+    e.respond(n, 200, "")
+}
