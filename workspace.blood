@@ -1,0 +1,4 @@
+Workspace {
+    members: ["pkg/*", "apps/*", "guest/init", "guest/runtime", "guest/engine", "guest/agent", "guest/minder", "tests/probe"]
+    toolchain: "0.0.19"
+}
