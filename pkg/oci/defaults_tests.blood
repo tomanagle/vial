@@ -1,0 +1,25 @@
+namespace oci
+
+test "the usual container needs nothing that isn't supported, and survives being written down" {
+    let s = Spec.usual()
+    assert s.unsupported().is_empty()
+    let again = std.json.decode<Spec>(std.json.encode(s))?
+    assert std.json.encode(again) == std.json.encode(s)
+}
+
+test "the system calls depend on the container's rights" {
+    let p = read_json<Profile>(r#"{"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":38,"syscalls":[
+        {"names":["read"],"action":"SCMP_ACT_ALLOW"},
+        {"names":["bdflush"],"action":"SCMP_ACT_ALLOW","includes":{"arches":["ppc64le"]}},
+        {"names":["mount"],"action":"SCMP_ACT_ALLOW","includes":{"caps":["CAP_SYS_ADMIN"]}},
+        {"names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":38,"excludes":{"caps":["CAP_SYS_ADMIN"]}},
+        {"names":["ptrace"],"action":"SCMP_ACT_ALLOW","args":null,"includes":{"minKernel":"4.8"}}]}"#)?
+    assert names(p, "CAP_CHOWN") == "read clone3 ptrace "
+    assert names(p, "CAP_SYS_ADMIN") == "read mount ptrace "
+}
+
+fn names(p: Profile, right: str) -> str {
+    let out = ""
+    for c in p.pick([right.clone()]).syscalls { out.push("${c.names[0]} ") }
+    out
+}

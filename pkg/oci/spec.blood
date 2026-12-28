@@ -1,0 +1,339 @@
+/// The OCI runtime format: the `config.json` that says what a container runs and what it may do.
+namespace oci
+
+@derive(std.Json)
+pub struct Spec {
+    pub process: Process
+    pub root: Root
+    @std.Json(omit_empty: true)
+    pub hostname: str
+    @std.Json(omit_empty: true)
+    pub domainname: str
+    /// In the order to mount them.
+    @std.Json(omit_empty: true)
+    pub mounts: Vec<Mount>
+    pub linux: Linux
+    @std.Json(raw: true, omit_empty: true)
+    hooks: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Process {
+    @std.Json(default: true)
+    pub terminal: bool
+    @std.Json(default: true)
+    pub user: User
+    /// The program and its arguments. A program without a slash is looked up in `PATH`.
+    pub args: Vec<str>
+    @std.Json(omit_empty: true)
+    pub env: Vec<str>
+    pub cwd: str
+    @std.Json(default: true)
+    pub capabilities: Capabilities
+    @std.Json(omit_empty: true)
+    pub rlimits: Vec<Rlimit>
+    @std.Json(default: true)
+    pub no_new_privileges: bool
+    pub oom_score_adj: Option<i32>
+    @std.Json(omit_empty: true)
+    apparmor_profile: str
+    @std.Json(omit_empty: true)
+    selinux_label: str
+    @std.Json(raw: true, omit_empty: true)
+    scheduler: str
+    @std.Json(raw: true, omit_empty: true)
+    io_priority: str
+    @std.Json(raw: true, omit_empty: true, rename: "execCPUAffinity")
+    exec_cpu_affinity: str
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "camelCase")
+pub struct User {
+    /// A user, with a group after a colon if it isn't the user's own, by name or by number. They're
+    /// looked up in the container, and replace the other fields. OCI has this only for Windows.
+    @std.Json(omit_empty: true)
+    pub username: str
+    @std.Json(default: true)
+    pub uid: u32
+    @std.Json(default: true)
+    pub gid: u32
+    pub umask: Option<u32>
+    @std.Json(omit_empty: true)
+    pub additional_gids: Vec<u32>
+}
+
+/// Names such as `CAP_CHOWN`.
+@derive(std.Json, Default)
+pub struct Capabilities {
+    @std.Json(omit_empty: true)
+    pub bounding: Vec<str>
+    @std.Json(omit_empty: true)
+    pub effective: Vec<str>
+    @std.Json(omit_empty: true)
+    pub inheritable: Vec<str>
+    @std.Json(omit_empty: true)
+    pub permitted: Vec<str>
+    @std.Json(omit_empty: true)
+    pub ambient: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Rlimit {
+    /// Such as `RLIMIT_NOFILE`.
+    @std.Json(rename: "type")
+    pub kind: str
+    pub hard: u64
+    pub soft: u64
+}
+
+@derive(std.Json)
+pub struct Root {
+    /// Relative to the bundle, unless it starts with a slash.
+    pub path: str
+    @std.Json(default: true)
+    pub readonly: bool
+    /// Not in OCI: folders to show on top of each other at `path`, in the container only. The first is
+    /// on top, and stays as it is; changes go to `upper`. `work` is an empty folder on the same disk.
+    @std.Json(omit_empty: true)
+    pub layers: Vec<str>
+    @std.Json(omit_empty: true)
+    pub upper: str
+    @std.Json(omit_empty: true)
+    pub work: str
+    /// Nobody wants `upper` after a crash, so none of it has to be saved. Linux leaves a mark in `work` then, see `PASSING`.
+    @std.Json(default: true)
+    pub passing: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Mount {
+    pub destination: str
+    @std.Json(omit_empty: true, rename: "type")
+    pub kind: str
+    @std.Json(omit_empty: true)
+    pub source: str
+    @std.Json(omit_empty: true)
+    pub options: Vec<str>
+    @std.Json(raw: true, omit_empty: true)
+    uid_mappings: str
+    @std.Json(raw: true, omit_empty: true)
+    gid_mappings: str
+}
+
+/// Not in OCI: the start of an option that says which part of the source to mount. It can't lead outside
+/// of the source, even if there are links in it.
+pub const PART: str = "x-vial.part="
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Linux {
+    @std.Json(omit_empty: true)
+    pub namespaces: Vec<Namespace>
+    /// Where the container's group goes below the root of all groups.
+    @std.Json(omit_empty: true)
+    pub cgroups_path: str
+    @std.Json(default: true)
+    pub resources: Resources
+    /// Devices to create on top of the usual ones.
+    @std.Json(omit_empty: true)
+    pub devices: Vec<Device>
+    @std.Json(omit_empty: true)
+    pub sysctl: Map<str, str>
+    pub seccomp: Option<Seccomp>
+    @std.Json(omit_empty: true)
+    pub masked_paths: Vec<str>
+    @std.Json(omit_empty: true)
+    pub readonly_paths: Vec<str>
+    @std.Json(omit_empty: true)
+    pub rootfs_propagation: str
+    @std.Json(omit_empty: true)
+    mount_label: str
+    @std.Json(raw: true, omit_empty: true)
+    uid_mappings: str
+    @std.Json(raw: true, omit_empty: true)
+    gid_mappings: str
+    @std.Json(raw: true, omit_empty: true)
+    net_devices: str
+    @std.Json(raw: true, omit_empty: true)
+    intel_rdt: str
+    @std.Json(raw: true, omit_empty: true)
+    memory_policy: str
+    @std.Json(raw: true, omit_empty: true)
+    personality: str
+    @std.Json(raw: true, omit_empty: true)
+    time_offsets: str
+}
+
+@derive(std.Json)
+pub struct Namespace {
+    @std.Json(rename: "type")
+    pub kind: str
+    /// An existing one to join. A new one is made when it's empty.
+    @std.Json(omit_empty: true)
+    pub path: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Device {
+    pub path: str
+    /// `c` or `u` for character devices, `b` for block devices, `p` for named pipes.
+    @std.Json(rename: "type")
+    pub kind: str
+    @std.Json(default: true)
+    pub major: u32
+    @std.Json(default: true)
+    pub minor: u32
+    pub file_mode: Option<u32>
+    @std.Json(default: true)
+    pub uid: u32
+    @std.Json(default: true)
+    pub gid: u32
+}
+
+/// Limits. A missing one leaves Linux's default, which is usually no limit, and -1 lifts it.
+@derive(std.Json, Default)
+@std.Json(rename_all: "camelCase")
+pub struct Resources {
+    @std.Json(omit_empty: true)
+    pub devices: Vec<DeviceRule>
+    @std.Json(default: true)
+    pub memory: Memory
+    @std.Json(default: true)
+    pub cpu: Cpu
+    @std.Json(default: true)
+    pub pids: Pids
+    @std.Json(raw: true, omit_empty: true, rename: "blockIO")
+    block_io: str
+    @std.Json(raw: true, omit_empty: true)
+    hugepage_limits: str
+    @std.Json(raw: true, omit_empty: true)
+    network: str
+    @std.Json(raw: true, omit_empty: true)
+    rdma: str
+    @std.Json(raw: true, omit_empty: true)
+    unified: str
+}
+
+/// The last rule that matches a device decides.
+@derive(std.Json)
+pub struct DeviceRule {
+    pub allow: bool
+    /// `c`, `b`, or `a` or nothing for both.
+    @std.Json(omit_empty: true, rename: "type")
+    pub kind: str
+    /// Missing or -1 for any.
+    pub major: Option<i64>
+    pub minor: Option<i64>
+    /// Letters from `rwm`: read, write and create. Nothing means all three.
+    @std.Json(omit_empty: true)
+    pub access: str
+}
+
+/// Bytes.
+@derive(std.Json, Copy, Default)
+pub struct Memory {
+    pub limit: Option<i64>
+    pub reservation: Option<i64>
+    /// Memory and swap together.
+    pub swap: Option<i64>
+}
+
+@derive(std.Json, Default)
+pub struct Cpu {
+    /// Weight against other containers, from 2 to 262144. 1024 is normal.
+    pub shares: Option<u64>
+    /// Microseconds of CPU time in each period.
+    pub quota: Option<i64>
+    pub period: Option<u64>
+    /// Which CPUs and memory nodes to use, such as `0-3,6`.
+    @std.Json(omit_empty: true)
+    pub cpus: str
+    @std.Json(omit_empty: true)
+    pub mems: str
+}
+
+@derive(std.Json, Copy, Default)
+pub struct Pids { pub limit: Option<i64> }
+
+/// Which system calls the container may use.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Seccomp {
+    /// Such as `SCMP_ACT_ERRNO`.
+    pub default_action: str
+    pub default_errno_ret: Option<u32>
+    @std.Json(omit_empty: true)
+    pub flags: Vec<str>
+    @std.Json(omit_empty: true)
+    pub syscalls: Vec<Syscalls>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Syscalls {
+    pub names: Vec<str>
+    pub action: str
+    pub errno_ret: Option<u32>
+    /// All of them must hold.
+    @std.Json(omit_empty: true)
+    pub args: Vec<Argument>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Argument {
+    pub index: u32
+    pub value: u64
+    @std.Json(default: true)
+    pub value_two: u64
+    /// Such as `SCMP_CMP_EQ`.
+    pub op: str
+}
+
+/// Settings in the file that the runtime doesn't implement yet. Ignoring one could leave a
+/// container with less protection than its author asked for.
+pub fn Spec.unsupported(s: Spec) -> Vec<str> {
+    let p = s.process
+    let l = s.linux
+    let r = l.resources
+    let found: Vec<str> = []
+    note(mut found, "hooks", s.hooks)
+    note(mut found, "process.apparmorProfile", p.apparmor_profile)
+    note(mut found, "process.selinuxLabel", p.selinux_label)
+    note(mut found, "process.scheduler", p.scheduler)
+    note(mut found, "process.ioPriority", p.io_priority)
+    note(mut found, "process.execCPUAffinity", p.exec_cpu_affinity)
+    note(mut found, "linux.uidMappings", l.uid_mappings)
+    note(mut found, "linux.gidMappings", l.gid_mappings)
+    note(mut found, "linux.mountLabel", l.mount_label)
+    note(mut found, "linux.netDevices", l.net_devices)
+    note(mut found, "linux.intelRdt", l.intel_rdt)
+    note(mut found, "linux.memoryPolicy", l.memory_policy)
+    note(mut found, "linux.personality", l.personality)
+    note(mut found, "linux.timeOffsets", l.time_offsets)
+    note(mut found, "linux.resources.blockIO", r.block_io)
+    note(mut found, "linux.resources.hugepageLimits", r.hugepage_limits)
+    note(mut found, "linux.resources.network", r.network)
+    note(mut found, "linux.resources.rdma", r.rdma)
+    note(mut found, "linux.resources.unified", r.unified)
+    for m in s.mounts {
+        note(mut found, "uidMappings of ${m.destination}", m.uid_mappings)
+        note(mut found, "gidMappings of ${m.destination}", m.gid_mappings)
+    }
+    found
+}
+
+/// Adds `name` when its JSON says something.
+priv fn note(mut found: Vec<str>, name: str, json: str) {
+    match json {
+        "" | "null" | "{}" | "[]" => {}
+        _ => found.push(name.clone())
+    }
+}
+
+/// Where Linux leaves its mark in `work` when a root is `passing`.
+pub const PASSING: str = "work/incompat/volatile"

@@ -1,0 +1,130 @@
+namespace oci
+
+/// The rights that Docker gives containers, unless they ask for more or less.
+pub const USUAL_CAPABILITIES: [str; 14] = [
+    "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID"
+    "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE"
+]
+
+/// All of Linux's, in its order.
+pub const ALL_CAPABILITIES: [str; 41] = [
+    "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID"
+    "CAP_SETUID", "CAP_SETPCAP", "CAP_LINUX_IMMUTABLE", "CAP_NET_BIND_SERVICE", "CAP_NET_BROADCAST", "CAP_NET_ADMIN"
+    "CAP_NET_RAW", "CAP_IPC_LOCK", "CAP_IPC_OWNER", "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_CHROOT", "CAP_SYS_PTRACE"
+    "CAP_SYS_PACCT", "CAP_SYS_ADMIN", "CAP_SYS_BOOT", "CAP_SYS_NICE", "CAP_SYS_RESOURCE", "CAP_SYS_TIME"
+    "CAP_SYS_TTY_CONFIG", "CAP_MKNOD", "CAP_LEASE", "CAP_AUDIT_WRITE", "CAP_AUDIT_CONTROL", "CAP_SETFCAP"
+    "CAP_MAC_OVERRIDE", "CAP_MAC_ADMIN", "CAP_SYSLOG", "CAP_WAKE_ALARM", "CAP_BLOCK_SUSPEND", "CAP_AUDIT_READ"
+    "CAP_PERFMON", "CAP_BPF", "CAP_CHECKPOINT_RESTORE"
+]
+
+/// Places in `/proc` and `/sys` that would tell a container about the whole VM.
+pub const MASKED_PATHS: [str; 12] = [
+    "/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore", "/proc/keys", "/proc/latency_stats"
+    "/proc/sched_debug", "/proc/scsi", "/proc/timer_list", "/proc/timer_stats", "/sys/devices/virtual/powercap", "/sys/firmware"
+]
+/// Places that would let it change the whole VM.
+pub const READONLY_PATHS: [str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"]
+
+/// The container that Docker makes when nobody asks for anything special. It still needs a program and
+/// an image.
+pub fn Spec.usual() -> Spec {
+    let rights: Vec<str> = []
+    for c in USUAL_CAPABILITIES { rights.push(c.clone()) }
+    let quiet = ["nosuid", "noexec", "nodev"]
+    let out = Spec {
+        process: Process {
+            terminal: false, user: std.Default.default(), args: [], env: [], cwd: "/"
+            capabilities: Capabilities { bounding: rights.clone(), effective: rights.clone(), inheritable: [], permitted: rights, ambient: [] }
+            rlimits: [], no_new_privileges: false, oom_score_adj: .Some(0), apparmor_profile: "", selinux_label: "", scheduler: ""
+            io_priority: "", exec_cpu_affinity: ""
+        }
+        root: Root { path: "", readonly: false, layers: [], upper: "", work: "", passing: false }
+        hostname: "", domainname: ""
+        mounts: [
+            usual_mount("/proc", "proc", quiet)
+            usual_mount("/dev", "tmpfs", ["nosuid", "strictatime", "mode=755", "size=65536k"])
+            usual_mount("/dev/pts", "devpts", ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"])
+            usual_mount("/sys", "sysfs", ["nosuid", "noexec", "nodev", "ro"])
+            usual_mount("/sys/fs/cgroup", "cgroup2", ["nosuid", "noexec", "nodev", "ro"])
+            usual_mount("/dev/mqueue", "mqueue", quiet)
+        ]
+        linux: Linux {
+            namespaces: [], cgroups_path: "", resources: std.Default.default(), devices: [], sysctl: std.Map.new(), seccomp: .None
+            masked_paths: [], readonly_paths: [], rootfs_propagation: "", mount_label: "", uid_mappings: "", gid_mappings: ""
+            net_devices: "", intel_rdt: "", memory_policy: "", personality: "", time_offsets: ""
+        }
+        hooks: ""
+    }
+    for kind in ["pid", "network", "ipc", "uts", "mount", "cgroup"] { out.linux.namespaces.push(Namespace { kind: kind.clone(), path: "" }) }
+    for p in MASKED_PATHS { out.linux.masked_paths.push(p.clone()) }
+    for p in READONLY_PATHS { out.linux.readonly_paths.push(p.clone()) }
+    out.linux.resources.devices.push(DeviceRule { allow: false, kind: "", major: .None, minor: .None, access: "rwm" })
+    // Its own network is all it can harm with these, so root rights aren't needed.
+    let _ = out.linux.sysctl.put("net.ipv4.ip_unprivileged_port_start", "0")
+    let _ = out.linux.sysctl.put("net.ipv4.ping_group_range", "0 2147483647")
+    out
+}
+
+priv fn usual_mount(at: str, kind: str, options: [str]) -> Mount {
+    let out = new_mount(at, kind, kind)
+    for o in options { out.options.push(o.clone()) }
+    out
+}
+
+pub fn new_mount(at: str, kind: str, source: str) -> Mount {
+    Mount { destination: at.clone(), kind: kind.clone(), source: source.clone(), options: [], uid_mappings: "", gid_mappings: "" }
+}
+
+/// The system calls that Docker lets containers use, in Docker's own format. Which of them apply
+/// depends on the computer and on the container's rights.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Profile {
+    default_action: str
+    default_errno_ret: Option<u32>
+    syscalls: Vec<ProfileCalls>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ProfileCalls {
+    names: Vec<str>
+    action: str
+    errno_ret: Option<u32>
+    @std.Json(omit_empty: true)
+    args: Vec<Argument>
+    @std.Json(default: true)
+    includes: Conditions
+    @std.Json(default: true)
+    excludes: Conditions
+}
+
+@derive(std.Json, Default)
+priv struct Conditions {
+    @std.Json(omit_empty: true)
+    arches: Vec<str>
+    @std.Json(omit_empty: true)
+    caps: Vec<str>
+}
+
+/// The list for a container with these rights on an arm64 Mac.
+pub fn Profile.pick(p: Profile, rights: [str]) -> Seccomp {
+    let out = Seccomp { default_action: p.default_action.clone(), default_errno_ret: p.default_errno_ret, flags: [], syscalls: [] }
+    for c in p.syscalls {
+        let wanted = (c.includes.arches.is_empty() || c.includes.arches.contains("arm64")) && (c.includes.caps.is_empty() || share_one(c.includes.caps, rights))
+        let refused = c.excludes.arches.contains("arm64") || share_one(c.excludes.caps, rights)
+        if wanted && !refused {
+            out.syscalls.push(Syscalls { names: c.names.clone(), action: c.action.clone(), errno_ret: c.errno_ret, args: c.args.clone() })
+        }
+    }
+    out
+}
+
+priv fn share_one(a: [str], b: [str]) -> bool {
+    for x in a {
+        for y in b {
+            if x == y { return true }
+        }
+    }
+    false
+}

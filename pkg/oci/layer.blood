@@ -1,0 +1,465 @@
+namespace oci
+
+/// Reads a layer: a tar archive in any of the formats that image builders make. Blood's `tar` package
+/// leaves out devices and extended attributes, which layers need.
+///
+/// Names are bytes, because Linux allows any.
+pub struct Layer {
+    priv phase: Phase
+    /// The part of a header or of its extensions that has arrived.
+    priv held: std.bytes.Bytes
+    priv more: Extensions
+    /// Whether files with holes are welcome. Otherwise an archive with one is refused.
+    priv holes: bool
+    /// The parts of the current file that aren't holes, which of them comes next, and how far the file is.
+    priv parts: Vec<Part>
+    priv part: u64
+    priv reached: u64
+}
+
+/// Where in a file some of its content is.
+@derive(Copy, Eq)
+pub struct Part { pub from: u64, pub size: u64 }
+
+/// Something wrong with a layer, or that we can't unpack.
+pub struct BadLayer { pub why: str }
+
+pub struct Entry {
+    pub kind: Kind
+    pub path: std.bytes.Bytes
+    /// What a symbolic link says, or the path in the archive that a hard link is another name for.
+    pub link: std.bytes.Bytes
+    pub size: u64
+    pub mode: u32
+    pub uid: u32
+    pub gid: u32
+    pub seconds: i64
+    pub nanoseconds: u32
+    pub major: u32
+    pub minor: u32
+    pub attributes: Vec<(str, std.bytes.Bytes)>
+}
+
+@derive(Copy, Eq)
+pub enum Kind { File, HardLink, Link, Character, Block, Folder, Pipe }
+
+pub enum Step {
+    Entry { entry: Entry }
+    /// The next part of a file's content, as a range of the chunk that was given.
+    Data { from: u64, to: u64 }
+    /// The next part of a file is zeros, which nobody wrote. Only `Layer.with_holes` says this.
+    Hole { size: u64 }
+    EntryEnd
+    /// All of the chunk is used up.
+    More
+}
+
+@derive(Copy)
+priv enum Phase {
+    Header
+    /// The content of a header that extends the next one.
+    Extension { flag: u8, size: u64 }
+    Data { left: u64, padding: u64 }
+    /// The start of the content of a file with holes, which says where they are. `size` bytes of it are held so far, and
+    /// that's what the archive has for a file of `whole` bytes, all in all.
+    Map { size: u64, stored: u64, whole: u64 }
+    /// The content of such a file.
+    Parts { left: u64, padding: u64, whole: u64 }
+    Padding { left: u64 }
+    End
+}
+
+/// What earlier headers said about the next entry.
+@derive(Default)
+priv struct Extensions {
+    path: Option<std.bytes.Bytes>
+    link: Option<std.bytes.Bytes>
+    size: Option<u64>
+    /// The name and size of a file with holes, and the version of the format that they're in.
+    sparse_path: Option<std.bytes.Bytes>
+    sparse_size: Option<u64>
+    sparse_major: u64
+    sparse_minor: u64
+    uid: Option<u32>
+    gid: Option<u32>
+    seconds: Option<i64>
+    nanoseconds: u32
+    attributes: Vec<(str, std.bytes.Bytes)>
+}
+
+pub const TAR_BLOCK: u64 = 512
+/// Names and attributes are far smaller than this.
+const EXTENSION_MAX: u64 = 1048576
+/// Enough for a million holes in one file.
+const MAP_MAX: u64 = 33554432
+
+pub fn Layer.new() -> Layer { Layer { phase: .Header, held: std.bytes.Bytes.new(), more: std.Default.default(), holes: false, parts: [], part: 0, reached: 0 } }
+
+/// Also takes files with holes, in the format that GNU tar calls 1.0.
+pub fn Layer.with_holes() -> Layer {
+    let l = Layer.new()
+    l.holes = true
+    l
+}
+
+/// Whether the archive's end was seen.
+pub fn Layer.is_complete(l: Layer) -> bool { l.phase is .End }
+
+/// Whether the archive could be over. Some programs leave out the blocks that mark its end.
+pub fn Layer.may_end(l: Layer) -> bool { l.phase is .End || l.phase is .Header && l.held.is_empty() }
+
+/// The next step, reading `chunk` from `at` on. Call it until it says `.More`, and then again with the
+/// next chunk.
+pub fn Layer.next(mut l: Layer, chunk: [u8], mut at: u64) -> Step fails { BadLayer } {
+    loop {
+        match l.phase {
+            .Header => {
+                if !l.gather(chunk, mut at, TAR_BLOCK) { return .More }
+                let block = std.mem.take(mut l.held)
+                if is_zero(block.view_of()) {
+                    l.phase = .End
+                    continue
+                }
+                if l.header(block.view_of())? is .Some(entry) { return .Entry { entry } }
+            }
+            .Extension { flag, size } => {
+                if !l.gather(chunk, mut at, size + padding(size)) { return .More }
+                let body = std.mem.take(mut l.held)
+                l.phase = .Header
+                l.extend(flag, body.view_range(0, size))?
+            }
+            .Data { left, padding } => {
+                if left == 0 {
+                    l.phase = .Padding { left: padding }
+                    return .EntryEnd
+                }
+                if at == chunk.len { return .More }
+                let from = at
+                at += std.num.min(left, chunk.len - at)
+                l.phase = .Data { left: left - (at - from), padding }
+                return .Data { from, to: at }
+            }
+            .Map { size, stored, whole } => {
+                if !l.gather(chunk, mut at, size + TAR_BLOCK) { return .More }
+                let used = l.held.len()
+                if used > stored || used > MAP_MAX { fail BadLayer { why: BAD_MAP } }
+                l.phase = .Map { size: used, stored, whole }
+                if l.read_map(stored - used, whole)? {
+                    l.held.clear()
+                    l.phase = .Parts { left: stored - used, padding: padding(stored), whole }
+                }
+            }
+            .Parts { left, padding, whole } => {
+                let next = if l.part < l.parts.len() { l.parts[l.part] } else { Part { from: whole, size: 0 } }
+                if l.reached < next.from {
+                    let size = next.from - l.reached
+                    l.reached = next.from
+                    return .Hole { size }
+                }
+                if l.part == l.parts.len() {
+                    l.phase = .Padding { left: padding }
+                    return .EntryEnd
+                }
+                let rest = next.from + next.size - l.reached
+                if rest == 0 {
+                    l.part += 1
+                    continue
+                }
+                if at == chunk.len { return .More }
+                let from = at
+                at += std.num.min(rest, chunk.len - at)
+                l.reached += at - from
+                l.phase = .Parts { left: left - (at - from), padding, whole }
+                return .Data { from, to: at }
+            }
+            .Padding { left } => {
+                let n = std.num.min(left, chunk.len - at)
+                at += n
+                if n < left {
+                    l.phase = .Padding { left: left - n }
+                    return .More
+                }
+                l.phase = .Header
+            }
+            .End => {
+                at = chunk.len
+                return .More
+            }
+        }
+    }
+}
+
+const BAD_MAP: str = "a file with holes in it is damaged"
+
+/// Reads where the content of a file with holes goes: a line with how many parts there are, and two for each. Returns
+/// false if more of that has to arrive first. `left` is how much content comes after it.
+priv fn Layer.read_map(mut l: Layer, left: u64, length: u64) -> bool fails { BadLayer } {
+    let b = l.held.view_of()
+    let at: u64 = 0
+    // Nearly every map is one block. For long ones, wait until there could be enough.
+    let end = std.bytes.find_byte(b, 0, b.len, '\n')
+    if end == b.len { fail BadLayer { why: BAD_MAP } }
+    let count = whole(b[0..end])?
+    if count > MAP_MAX / 4 { fail BadLayer { why: BAD_MAP } }
+    at = end + 1
+    if b.len < at + count * 4 { return false }
+    let parts: Vec<Part> = []
+    let (reached, sum): (u64, u64) = (0, 0)
+    for _ in 0..count {
+        let middle = std.bytes.find_byte(b, at, b.len, '\n')
+        if middle == b.len { return false }
+        let last = std.bytes.find_byte(b, middle + 1, b.len, '\n')
+        if last == b.len { return false }
+        let part = Part { from: whole(b[at..middle])?, size: whole(b[middle + 1..last])? }
+        if part.from < reached || part.size > length || part.from > length - part.size { fail BadLayer { why: BAD_MAP } }
+        reached = part.from + part.size
+        sum += part.size
+        at = last + 1
+        parts.push(part)
+    }
+    if sum != left { fail BadLayer { why: BAD_MAP } }
+    l.parts = parts
+    l.part = 0
+    l.reached = 0
+    true
+}
+
+/// Goes on as if the content of the entry that `next` just gave had been read. What comes next is the
+/// padding after it.
+pub fn Layer.leave_out(mut l: Layer) {
+    if l.phase is .Data { padding, .. } { l.phase = .Padding { left: padding } }
+}
+
+/// Collects `want` bytes in `held`. Returns whether they're all there.
+priv fn Layer.gather(mut l: Layer, chunk: [u8], mut at: u64, want: u64) -> bool {
+    let n = std.num.min(want - l.held.len(), chunk.len - at)
+    l.held.push_bytes(chunk[at..at + n])
+    at += n
+    l.held.len() == want
+}
+
+priv fn padding(size: u64) -> u64 { (TAR_BLOCK - size % TAR_BLOCK) % TAR_BLOCK }
+
+priv fn is_zero(block: [u8]) -> bool {
+    for b in block {
+        if b != 0 { return false }
+    }
+    true
+}
+
+/// Reads a header. `.None` for one that only extends the next.
+priv fn Layer.header(mut l: Layer, b: [u8]) -> Option<Entry> fails { BadLayer } {
+    if number(b, 148, 8)? != checksum(b).cast_signed() { fail BadLayer { why: "a header in it is damaged" } }
+    let flag = b[156]
+    let written = size_field(b)?
+    match flag {
+        'x' | 'g' | 'L' | 'K' => {
+            if written > EXTENSION_MAX { fail BadLayer { why: "a name in it is too long" } }
+            l.phase = .Extension { flag, size: written }
+            return .None
+        }
+        _ => {}
+    }
+    let more = std.mem.take(mut l.more)
+    let sparse = more.sparse_major > 0 || more.sparse_size is .Some(_)
+    if sparse && (!l.holes || more.sparse_major != 1 || more.sparse_minor != 0) { fail BadLayer { why: "it has a sparse file, which isn't supported yet" } }
+    // For programs that don't know about holes, the header of such a file has another name.
+    let path = match move more.sparse_path {
+        .Some(p) => p
+        .None => match move more.path {
+            .Some(p) => p
+            .None => name_field(b)
+        }
+    }
+    let kind: Kind = match flag {
+        // Archives from before directories had a type end their names with a slash.
+        '0' | 0 | '7' => if path.len() > 0 && path.byte(path.len() - 1) == '/' { .Folder } else { .File }
+        '1' => .HardLink
+        '2' => .Link
+        '3' => .Character
+        '4' => .Block
+        '5' => .Folder
+        '6' => .Pipe
+        'S' => fail BadLayer { why: "it has a sparse file, which isn't supported yet" }
+        _ => fail BadLayer { why: "it has an entry of an unknown type, $flag" }
+    }
+    // Only files have content. Some archives give links the size of what they lead to.
+    let size = if kind == .File { more.size ?? written } else { 0 }
+    l.phase = .Data { left: size, padding: padding(size) }
+    if sparse {
+        if kind != .File { fail BadLayer { why: BAD_MAP } }
+        let length = more.sparse_size ?? fail BadLayer { why: BAD_MAP }
+        l.phase = .Map { size: 0, stored: size, whole: length }
+        size = length
+    }
+    .Some(Entry {
+        kind
+        path
+        link: match move more.link {
+            .Some(t) => t
+            .None => text_field(b, 157, 100)
+        }
+        size
+        mode: (number(b, 100, 8)? & 0o7777).cast_unsigned().to_u32()
+        uid: more.uid ?? id(number(b, 108, 8)?)?
+        gid: more.gid ?? id(number(b, 116, 8)?)?
+        seconds: more.seconds ?? number(b, 136, 12)?
+        nanoseconds: more.nanoseconds
+        major: if kind == .Character || kind == .Block { id(number(b, 329, 8)?)? } else { 0 }
+        minor: if kind == .Character || kind == .Block { id(number(b, 337, 8)?)? } else { 0 }
+        attributes: more.attributes
+    })
+}
+
+priv fn size_field(b: [u8]) -> u64 fails { BadLayer } {
+    let n = number(b, 124, 12)?
+    if n < 0 { fail BadLayer { why: "a file in it has a size below zero" } }
+    n.cast_unsigned()
+}
+
+priv fn id(n: i64) -> u32 fails { BadLayer } {
+    if n < 0 || n > 0xffffffff { fail BadLayer { why: "an owner in it is out of range" } }
+    n.cast_unsigned().to_u32()
+}
+
+/// Whether an archive starts like this.
+pub fn is_header(b: [u8]) -> bool {
+    if b.len < TAR_BLOCK { return false }
+    (number(b, 148, 8) ?? -1) == checksum(b).cast_signed()
+}
+
+/// The sum of the bytes in a header, with its own field as spaces.
+priv fn checksum(b: [u8]) -> u64 {
+    let sum: u64 = 8 * 32
+    for i in 0..TAR_BLOCK {
+        if i < 148 || i >= 156 { sum += b[i].to_u64() }
+    }
+    sum
+}
+
+/// Octal digits, or a binary number when the first bit is set.
+priv fn number(b: [u8], at: u64, len: u64) -> i64 fails { BadLayer } {
+    if b[at] & 0x80 != 0 {
+        // Two's complement, without the bit that marks it.
+        let value: i64 = if b[at] & 0x40 != 0 { -1 } else { 0 }
+        for i in 0..len {
+            let byte = if i == 0 { b[at] & 0x7f | (b[at] & 0x40) << 1 } else { b[at + i] }
+            if value > MAX_SHIFTED || value < -MAX_SHIFTED { fail BadLayer { why: "a number in it is out of range" } }
+            value = value * 256 + byte.to_i64()
+        }
+        return value
+    }
+    let value: i64 = 0
+    let started = false
+    for i in at..at + len {
+        let c = b[i]
+        if c == 0 || c == ' ' {
+            if started { break }
+            continue
+        }
+        if c < '0' || c > '7' { fail BadLayer { why: "a number in it is wrong" } }
+        started = true
+        value = value * 8 + (c - '0').to_i64()
+    }
+    value
+}
+
+const MAX_SHIFTED: i64 = 0x7fffffffffff
+
+priv fn text_field(b: [u8], at: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b[at..std.bytes.find_byte(b, at, at + len, 0)])
+    out
+}
+
+/// Newer archives split long names in two.
+priv fn name_field(b: [u8]) -> std.bytes.Bytes {
+    let name = text_field(b, 0, 100)
+    if b[257..263] != b"ustar\0" || b[345] == 0 { return name }
+    let out = text_field(b, 345, 155)
+    out.push_byte('/')
+    out.push_bytes(name.view_of())
+    out
+}
+
+priv fn Layer.extend(mut l: Layer, flag: u8, body: [u8]) fails { BadLayer } {
+    match flag {
+        'L' => l.more.path = .Some(until_zero(body))
+        'K' => l.more.link = .Some(until_zero(body))
+        'x' => l.records(body)?
+        // These are about the whole archive. Git puts a comment here.
+        _ => {}
+    }
+}
+
+priv fn until_zero(b: [u8]) -> std.bytes.Bytes { text_field(b, 0, b.len) }
+
+/// Lines such as `30 mtime=1700000000.123456789`, where the number is the size of the whole line.
+priv fn Layer.records(mut l: Layer, body: [u8]) fails { BadLayer } {
+    let at: u64 = 0
+    while at < body.len {
+        let space = std.bytes.find_byte(body, at, body.len, ' ')
+        let size = whole(body[at..space])?
+        if size < space - at + 3 || size > body.len - at || body[at + size - 1] != '\n' { fail BadLayer { why: "an extended header in it is wrong" } }
+        let equals = std.bytes.find_byte(body, space, at + size, '=')
+        if equals == at + size { fail BadLayer { why: "an extended header in it is wrong" } }
+        let key = std.bytes.to_str(body[space + 1..equals]) ?? ""
+        l.record(key, body[equals + 1..at + size - 1])?
+        at += size
+    }
+}
+
+const ATTRIBUTE: str = "SCHILY.xattr."
+
+priv fn Layer.record(mut l: Layer, key: str, value: [u8]) fails { BadLayer } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(value)
+    match key {
+        "path" => l.more.path = .Some(bytes)
+        "linkpath" => l.more.link = .Some(bytes)
+        "size" => l.more.size = .Some(whole(value)?)
+        "GNU.sparse.major" => l.more.sparse_major = whole(value)?
+        "GNU.sparse.minor" => l.more.sparse_minor = whole(value)?
+        "GNU.sparse.name" => l.more.sparse_path = .Some(bytes)
+        "GNU.sparse.realsize" => l.more.sparse_size = .Some(whole(value)?)
+        "uid" => l.more.uid = .Some(id(whole(value)?.cast_signed())?)
+        "gid" => l.more.gid = .Some(id(whole(value)?.cast_signed())?)
+        "mtime" => {
+            let (seconds, nanoseconds) = time(value)?
+            l.more.seconds = .Some(seconds)
+            l.more.nanoseconds = nanoseconds
+        }
+        _ => {
+            // Older formats, which nobody makes unless they're asked to.
+            if key.starts_with("GNU.sparse.") { fail BadLayer { why: "it has a sparse file, which isn't supported yet" } }
+            if key.starts_with(ATTRIBUTE) { l.more.attributes.push((key[ATTRIBUTE.len()..key.len()].clone(), bytes)) }
+        }
+    }
+}
+
+priv fn whole(digits: [u8]) -> u64 fails { BadLayer } {
+    let value: u64 = 0
+    for c in digits {
+        if c < '0' || c > '9' || value > 0xffffffffffffff { fail BadLayer { why: "a number in it is wrong" } }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    if digits.len == 0 { fail BadLayer { why: "a number in it is wrong" } }
+    value
+}
+
+/// Seconds with a fraction, as whole seconds rounded down and nanoseconds after that.
+priv fn time(text: [u8]) -> (i64, u32) fails { BadLayer } {
+    let negative = text.len > 0 && text[0] == '-'
+    let from: u64 = if negative { 1 } else { 0 }
+    let dot = std.bytes.find_byte(text, from, text.len, '.')
+    let seconds = whole(text[from..dot])?.cast_signed()
+    let nanoseconds: u32 = 0
+    for i in 0u64..9 {
+        let at = dot + 1 + i
+        let digit = if at < text.len { text[at] } else { '0' }
+        if digit < '0' || digit > '9' { fail BadLayer { why: "a time in it is wrong" } }
+        nanoseconds = nanoseconds * 10 + (digit - '0').to_u32()
+    }
+    if !negative { return (seconds, nanoseconds) }
+    if nanoseconds == 0 { (-seconds, 0) } else { (-seconds - 1, 1000000000 - nanoseconds) }
+}

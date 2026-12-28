@@ -1,0 +1,71 @@
+namespace oci
+
+/// Reads JSON the way Go programs do, which write `null` for anything that's empty: a field that is
+/// null counts as missing.
+pub fn read_json<T: std.Json>(bytes: [u8]) -> T fails { std.json.Bad } {
+    let clean = drop_nulls(bytes)
+    std.json.decode_bytes<T>(clean.view_of())?
+}
+
+/// Leaves out the members of objects that are null. What isn't JSON stays that way.
+fn drop_nulls(json: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(json.len)
+    // For each object or list we're in: whether it's an object, and where its current member starts.
+    let within: Vec<(bool, u64)> = []
+    let i: u64 = 0
+    while i < json.len {
+        let c = json[i]
+        let top = within.len()
+        match c {
+            '"' => {
+                let end = string_end(json, i)
+                out.push_bytes(json[i..end])
+                i = end
+                continue
+            }
+            '{' | '[' => {
+                out.push_byte(c)
+                within.push((c == '{', out.len()))
+            }
+            '}' | ']' => {
+                let _ = (try within.pop()).ok()
+                out.push_byte(c)
+            }
+            ',' => {
+                let size = out.len()
+                if top > 0 { within[top - 1].1 = size }
+                // The members before this may all be gone.
+                if size == 0 || out.byte(size - 1) != '{' { out.push_byte(c) }
+            }
+            ' ' | '\t' | '\r' | '\n' => {}
+            'n' if top > 0 && within[top - 1].0 && is_null(json, i) && ends_with_colon(out) => {
+                out.truncate(within[top - 1].1)
+                i += 4
+                continue
+            }
+            _ => out.push_byte(c)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn ends_with_colon(out: std.bytes.Bytes) -> bool { !out.is_empty() && out.byte(out.len() - 1) == ':' }
+
+priv fn is_null(json: [u8], at: u64) -> bool {
+    if json.len - at < 4 || json[at + 1] != 'u' || json[at + 2] != 'l' || json[at + 3] != 'l' { return false }
+    at + 4 == json.len || match json[at + 4] {
+        ',' | '}' | ' ' | '\t' | '\r' | '\n' => true
+        _ => false
+    }
+}
+
+/// Just after the string that starts at `from`.
+priv fn string_end(json: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < json.len {
+        if json[i] == '"' { return i + 1 }
+        i += if json[i] == '\\' { 2 } else { 1 }
+    }
+    json.len
+}

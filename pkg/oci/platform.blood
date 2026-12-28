@@ -1,0 +1,93 @@
+namespace oci
+
+/// The kind of computer that an image is for.
+@derive(std.Json, Default, Eq)
+pub struct Platform {
+    @std.Json(omit_empty: true)
+    pub architecture: str
+    @std.Json(omit_empty: true)
+    pub os: str
+    @std.Json(omit_empty: true)
+    pub variant: str
+}
+
+pub struct BadPlatform { pub why: str }
+
+/// What Vial's own programs and most images are for.
+pub fn Platform.ours() -> Platform { Platform { architecture: "arm64", os: "linux", variant: "v8" } }
+
+/// Reads what people write, such as `linux/amd64`, `arm64` or `linux/arm/v7`.
+pub fn Platform.parse(text: str) -> Platform fails { BadPlatform } {
+    let parts: Vec<str> = []
+    for p in text.split("/") {
+        let small = std.bytes.Bytes.new()
+        for b in std.bytes.of_str(p).view_of() { small.push_byte(std.text.ascii_lower(b)) }
+        parts.push(small.into_str_lossy())
+    }
+    for p in parts {
+        let odd = std.text.find_byte_from(p, 0) { c => !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') }
+        if p.is_empty() || p.starts_with(".") || odd is .Some(_) || parts.len() > 3 { fail BadPlatform { why: "${std.json.encode(text)} is an invalid platform: invalid argument" } }
+    }
+    if parts.len() > 1 {
+        let out = Platform { os: parts[0].clone(), architecture: parts[1].clone(), variant: if parts.len() == 3 { parts[2].clone() } else { "" } }
+        return out.plain()
+    }
+    if parts[0] is "linux" | "darwin" | "windows" | "freebsd" | "openbsd" | "netbsd" | "solaris" | "android" { return Platform { os: parts[0].clone(), architecture: "arm64", variant: "" } }
+    let out = Platform { os: "linux", architecture: parts[0].clone(), variant: "" }.plain()
+    match out.architecture {
+        "arm64" | "amd64" | "386" | "arm" | "riscv64" | "ppc64le" | "s390x" | "ppc64" | "mips64le" | "mips64" | "loong64" | "wasm" => out
+        _ => fail BadPlatform { why: "${std.json.encode(text)}: unknown operating system or architecture: invalid argument" }
+    }
+}
+
+/// The same with the names that everyone uses, and without a variant that goes without saying.
+pub fn Platform.plain(p: Platform) -> Platform {
+    let (architecture, variant) = match p.architecture {
+        "x86_64" | "x86-64" | "amd64" => ("amd64", if p.variant == "v1" { "" } else { p.variant.clone() })
+        "i386" => ("386", "")
+        "aarch64" | "arm64" => ("arm64", if p.variant is "8" | "v8" | "v8.0" { "" } else { p.variant.clone() })
+        "armhf" => ("arm", "v7")
+        "armel" => ("arm", "v6")
+        "arm" => ("arm", if p.variant.is_empty() { "v7" } else if p.variant.starts_with("v") { p.variant.clone() } else { "v${p.variant}" })
+        other => (other.clone(), p.variant.clone())
+    }
+    Platform { os: if p.os.is_empty() { "linux" } else { p.os.clone() }, architecture, variant }
+}
+
+/// The way people write it.
+pub fn Platform.show(p: Platform) -> str { "${p.os}/${p.architecture}${if p.variant.is_empty() { "" } else { "/${p.variant}" }}" }
+
+/// Whether a computer like `p` takes images for `other`. Newer ones take what's for older ones.
+pub fn Platform.takes(p: Platform, other: Platform) -> bool {
+    let (a, b) = (p.plain(), other.plain())
+    // Images for amd64 may leave out that they need a newer one. Ours is new enough for all there are.
+    a.os == b.os && a.architecture == b.architecture && (b.variant <= a.variant || a.architecture == "amd64" && a.variant.is_empty())
+}
+
+/// Which of the images that `p` takes is the best, by its place in the list.
+pub fn Platform.choose(p: Platform, others: [Platform]) -> Option<u64> {
+    let wanted = p.plain().variant
+    let found: Option<u64> = .None
+    let best = ""
+    for n in 0..others.len {
+        if !p.takes(others[n]) { continue }
+        let variant = others[n].plain().variant
+        if variant == wanted { return .Some(n) }
+        if found is .None || variant > best {
+            found = .Some(n)
+            best = variant
+        }
+    }
+    found
+}
+
+/// How well Vial runs programs for `p`. Less is better.
+pub fn Platform.rank(p: Platform) -> u64 {
+    if p.os != "linux" { return 4 }
+    match p.plain().architecture {
+        "arm64" => 0
+        "amd64" => 1
+        "386" => 2
+        _ => 3
+    }
+}

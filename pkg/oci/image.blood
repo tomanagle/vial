@@ -1,0 +1,134 @@
+namespace oci
+
+pub const INDEX: str = "application/vnd.oci.image.index.v1+json"
+pub const DOCKER_INDEX: str = "application/vnd.docker.distribution.manifest.list.v2+json"
+pub const MANIFEST: str = "application/vnd.oci.image.manifest.v1+json"
+pub const DOCKER_MANIFEST: str = "application/vnd.docker.distribution.manifest.v2+json"
+pub const CONFIG: str = "application/vnd.oci.image.config.v1+json"
+/// An archive of files, as it is, and with gzip.
+pub const PLAIN_LAYER: str = "application/vnd.oci.image.layer.v1.tar"
+pub const PACKED_LAYER: str = "application/vnd.oci.image.layer.v1.tar+gzip"
+
+/// Points at a file in a registry by what's in it.
+@derive(std.Json, Default)
+@std.Json(rename_all: "camelCase")
+pub struct Descriptor {
+    @std.Json(omit_empty: true)
+    pub media_type: str
+    pub digest: str
+    pub size: u64
+    @std.Json(omit_empty: true)
+    pub annotations: Map<str, str>
+    @std.Json(omit_empty: true)
+    pub platform: Option<Platform>
+}
+
+/// The same image for several kinds of computer.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Index {
+    @std.Json(omit_empty: true)
+    pub media_type: str
+    pub manifests: Vec<Descriptor>
+}
+
+/// The files that an image is made of.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Manifest {
+    @std.Json(omit_empty: true)
+    pub media_type: str
+    pub config: Descriptor
+    /// The bottom one comes first.
+    pub layers: Vec<Descriptor>
+    @std.Json(omit_empty: true)
+    pub annotations: Map<str, str>
+}
+
+/// What an image runs, unless told otherwise.
+@derive(std.Json)
+pub struct ImageConfig {
+    @std.Json(omit_empty: true)
+    pub architecture: str
+    @std.Json(omit_empty: true)
+    pub os: str
+    @std.Json(omit_empty: true)
+    pub variant: str
+    @std.Json(omit_empty: true)
+    pub created: str
+    @std.Json(omit_empty: true)
+    pub author: str
+    @std.Json(default: true)
+    pub config: Defaults
+    pub rootfs: Rootfs
+}
+
+@derive(std.Json, Default)
+@std.Json(rename_all: "PascalCase")
+pub struct Defaults {
+    @std.Json(omit_empty: true)
+    pub user: str
+    @std.Json(omit_empty: true)
+    pub env: Vec<str>
+    @std.Json(omit_empty: true)
+    pub entrypoint: Vec<str>
+    @std.Json(omit_empty: true)
+    pub cmd: Vec<str>
+    @std.Json(omit_empty: true)
+    pub working_dir: str
+    @std.Json(omit_empty: true)
+    pub labels: Map<str, str>
+    @std.Json(omit_empty: true)
+    pub stop_signal: str
+    /// Paths and ports are the keys, and there's nothing in the values.
+    @std.Json(omit_empty: true)
+    pub volumes: Map<str, Nothing>
+    @std.Json(omit_empty: true)
+    pub exposed_ports: Map<str, Nothing>
+    @std.Json(raw: true, omit_empty: true)
+    pub healthcheck: str
+    /// Lines of a Dockerfile, for images that are built on this one.
+    @std.Json(omit_empty: true)
+    pub on_build: Vec<str>
+    @std.Json(omit_empty: true)
+    pub shell: Vec<str>
+}
+
+@derive(std.Json, Default, Copy)
+pub struct Nothing {}
+
+@derive(std.Json)
+pub struct Rootfs {
+    /// The checksums of the layers once they're unpacked. The bottom one comes first.
+    @std.Json(omit_empty: true)
+    pub diff_ids: Vec<str>
+}
+
+/// Picks the manifest for a computer.
+pub fn Index.pick(i: Index, wanted: Platform) -> Option<Descriptor> {
+    let has: Vec<Platform> = []
+    for d in i.manifests { has.push(d.platform.clone() ?? Platform { architecture: "", os: "unknown", variant: "" }) }
+    .Some(i.manifests[wanted.choose(has) ?? return .None].clone())
+}
+
+/// The first one that isn't only about another. Those are for no computer at all.
+pub fn Index.first_image(i: Index) -> Option<Descriptor> {
+    for d in i.manifests {
+        if (d.platform ?? std.Default.default()).os != "unknown" { return .Some(d.clone()) }
+    }
+    .None
+}
+
+/// The checksum that names a file.
+pub fn digest_of(bytes: [u8]) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes)
+    finish_digest(mut hash)
+}
+
+pub fn finish_digest(mut hash: std.crypto.Sha256) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("sha256:")
+    for b in hash.finish() { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}

@@ -1,0 +1,141 @@
+namespace oci
+
+/// The name of an image, in full. Docker lets people leave most of it out.
+@derive(Eq)
+pub struct Reference {
+    /// Such as `docker.io` or `localhost:5000`.
+    pub domain: str
+    /// Such as `library/alpine`.
+    pub path: str
+    /// Empty when only a digest was given.
+    pub tag: str
+    /// Such as `sha256:…`, or empty.
+    pub digest: str
+}
+
+pub struct BadName { pub why: str }
+
+const USUAL_DOMAIN: str = "docker.io"
+
+/// Reads a name as people write it, such as `alpine`, `ghcr.io/owner/app:2` or `redis@sha256:…`.
+pub fn Reference.parse(text: str) -> Reference fails { BadName } {
+    let at = text.find("@") ?? text.len()
+    let digest = if at < text.len() { text[at + 1..text.len()].clone() } else { "" }
+    if at < text.len() && !is_digest(digest) { fail BadName { why: "invalid reference format" } }
+    let name = text[0..at].clone()
+
+    let slash = name.rfind("/") ?? 0
+    let colon = name.rfind(":") ?? 0
+    let tag = ""
+    if colon > slash || colon > 0 && !name.contains("/") {
+        tag = name[colon + 1..name.len()].clone()
+        name = name[0..colon].clone()
+        if !is_tag(tag) { fail BadName { why: "invalid reference format" } }
+    }
+    let (domain, path) = split_domain(name)
+    if !is_path(path) {
+        let capitals = std.text.find_byte_from(path, 0) { c => c >= 'A' && c <= 'Z' } is .Some(_)
+        fail BadName { why: if capitals { "invalid reference format: repository name ($path) must be lowercase" } else { "invalid reference format" } }
+    }
+    if !is_domain(domain) { fail BadName { why: "invalid reference format" } }
+    if tag.is_empty() && digest.is_empty() { tag = "latest" }
+    Reference { domain, path, tag, digest }
+}
+
+/// The first part is a server only if it couldn't be someone's name on Docker Hub.
+priv fn split_domain(name: str) -> (str, str) {
+    let slash = name.find("/") ?? 0
+    let first = name[0..slash].clone()
+    if slash > 0 && (first.contains(".") || first.contains(":") || first == "localhost") {
+        let domain = if first == "index.docker.io" { USUAL_DOMAIN } else { first }
+        let path = name[slash + 1..name.len()].clone()
+        if domain == USUAL_DOMAIN && !path.contains("/") { return (domain, "library/$path") }
+        return (domain, path)
+    }
+    if slash == 0 { (USUAL_DOMAIN, "library/$name") } else { (USUAL_DOMAIN, name.clone()) }
+}
+
+/// With everything in it.
+pub fn Reference.full(r: Reference) -> str { "${r.domain}/${r.path}${r.ending()}" }
+
+/// As short as people write it.
+pub fn Reference.short(r: Reference) -> str { "${r.short_name()}${r.ending()}" }
+
+/// The short form of the name alone.
+pub fn Reference.short_name(r: Reference) -> str {
+    if r.domain != USUAL_DOMAIN { return "${r.domain}/${r.path}" }
+    r.path.strip_prefix("library/") ?? r.path.clone()
+}
+
+priv fn Reference.ending(r: Reference) -> str {
+    let tag = if r.tag.is_empty() { "" } else { ":${r.tag}" }
+    if r.digest.is_empty() { tag } else { "$tag@${r.digest}" }
+}
+
+/// Where the image's files are, such as `https://registry-1.docker.io/v2/library/alpine`.
+pub fn Reference.registry(r: Reference) -> str {
+    let server = if r.domain == USUAL_DOMAIN { "registry-1.docker.io" } else { r.domain.clone() }
+    let host = server[0..server.find(":") ?? server.len()].clone()
+    let scheme = if host == "localhost" || host == "127.0.0.1" { "http" } else { "https" }
+    "$scheme://$server/v2/${r.path}"
+}
+
+/// What to ask the registry for.
+pub fn Reference.wanted(r: Reference) -> str { if r.digest.is_empty() { r.tag.clone() } else { r.digest.clone() } }
+
+/// Digests end up in paths, so nothing else will do.
+pub fn is_digest(text: str) -> bool {
+    text.len() == 71 && text.starts_with("sha256:") && std.enc.is_lower_hex(text[7..71].clone())
+}
+
+priv fn is_word(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }
+
+priv fn is_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 128 || tag.starts_with(".") || tag.starts_with("-") { return false }
+    for c in tag.chars() {
+        if !is_word(c) && !(c >= 'A' && c <= 'Z') && c != '_' && c != '.' && c != '-' { return false }
+    }
+    true
+}
+
+/// Words with one dot, one or two underscores, or any number of dashes between them.
+priv fn is_path(path: str) -> bool {
+    if path.len() > 255 { return false }
+    for part in path.split("/") {
+        let between = ""
+        let seen = false
+        for c in part.chars() {
+            if is_word(c) {
+                if !seen && !between.is_empty() || !is_separator(between) { return false }
+                seen = true
+                between = ""
+            } else if c == '.' || c == '_' || c == '-' {
+                between.push(std.text.from_scalar(c))
+            } else {
+                return false
+            }
+        }
+        if !seen || !between.is_empty() { return false }
+    }
+    true
+}
+
+priv fn is_separator(text: str) -> bool {
+    match text {
+        "" | "." | "_" | "__" => true
+        _ => text.replace("-", "").is_empty()
+    }
+}
+
+/// A host name or address, with a port if there is one.
+priv fn is_domain(domain: str) -> bool {
+    let colon = domain.rfind(":") ?? domain.len()
+    let port = if colon < domain.len() { std.num.parse_u16(domain[colon + 1..domain.len()]) ?? 0 } else { 1 }
+    if port == 0 { return false }
+    let host = domain[0..colon].clone()
+    if host.is_empty() || host.starts_with("-") || host.starts_with(".") { return false }
+    for c in host.chars() {
+        if !is_word(c) && !(c >= 'A' && c <= 'Z') && c != '.' && c != '-' { return false }
+    }
+    true
+}

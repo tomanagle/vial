@@ -1,0 +1,76 @@
+namespace oci
+
+fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+fn is(bytes: std.bytes.Bytes, text: str) -> bool { bytes.view_of() == bytes_of(text).view_of() }
+
+fn entry(kind: Kind, path: str) -> Entry {
+    Entry {
+        kind, path: bytes_of(path), link: std.bytes.Bytes.new(), size: 0, mode: 0o644, uid: 0, gid: 0, seconds: 1700000000, nanoseconds: 0
+        major: 0, minor: 0, attributes: []
+    }
+}
+
+/// Writes entries, and reads them again.
+fn there_and_back(all: [Entry]) -> Vec<Entry> fails { BadLayer } {
+    let archive = std.bytes.Bytes.new()
+    for e in all {
+        push_entry(mut archive, e)
+        for _ in 0..e.size { archive.push_byte('x') }
+        push_padding(mut archive, e.size)
+    }
+    push_archive_end(mut archive)
+    assert archive.len() % 512 == 0
+    let out: Vec<Entry> = []
+    let l = Layer.new()
+    let at: u64 = 0
+    loop {
+        match l.next(archive.view_of(), mut at)? {
+            .Entry { entry } => out.push(entry)
+            .More => break
+            _ => {}
+        }
+    }
+    assert l.is_complete()
+    out
+}
+
+test "an archive that we write is one that we can read" {
+    let file = entry(.File, "a/b.txt")
+    file.size = 700
+    file.uid = 1000
+    file.gid = 20
+    file.mode = 0o4755
+    let long = entry(.Folder, "${"deep/".repeat(40)}")
+    let odd = entry(.File, "grüße")
+    odd.uid = 4000000
+    odd.seconds = -5
+    odd.attributes.push(("security.capability", bytes_of("\u{1}\n=\u{0}")))
+    let link = entry(.Link, "l")
+    link.link = bytes_of("${"x".repeat(150)}")
+    let device = entry(.Character, "dev/null")
+    device.major = 1
+    device.minor = 3
+    let all = there_and_back([file, long, odd, link, device])?
+    assert all.len() == 5
+    assert is(all[0].path, "a/b.txt") && all[0].size == 700 && all[0].uid == 1000 && all[0].gid == 20 && all[0].mode == 0o4755 && all[0].seconds == 1700000000
+    assert all[1].kind == .Folder && all[1].path.len() == 200
+    assert is(all[2].path, "grüße") && all[2].uid == 4000000 && all[2].seconds == -5
+    assert all[2].attributes[0].0 == "security.capability" && is(all[2].attributes[0].1, "\u{1}\n=\u{0}")
+    assert all[3].kind == .Link && all[3].link.len() == 150
+    assert all[4].kind == .Character && all[4].major == 1 && all[4].minor == 3
+}
+
+test "a record counts its own length" {
+    // With 100 digits' worth of value, the length of the length changes the length.
+    for size in 80u64..110 {
+        let out = std.bytes.Bytes.new()
+        push_record(mut out, "k", bytes_of("${"v".repeat(size)}").view_of())
+        let text = out.into_str_lossy()
+        assert text.starts_with("${text.len()} k=v")
+    }
+}

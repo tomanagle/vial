@@ -1,0 +1,93 @@
+namespace oci
+
+fn short(text: str) -> str {
+    let got = try Reference.parse(text)
+    match move got {
+        .Ok(r) => r.full()
+        .Err(e) => e.why
+    }
+}
+
+test "names are filled in like Docker does" {
+    let digest = "sha256:58dee6a49ef137f9d6ff9b2d0bba4a5f5c3e8ed4b3a7f1ce2d0a7c0c4b2e8f01"
+    for (text, full) in [
+        ("alpine", "docker.io/library/alpine:latest"), ("alpine:3.25", "docker.io/library/alpine:3.25")
+        ("docker.io/library/hello-world", "docker.io/library/hello-world:latest"), ("docker.io/redis", "docker.io/library/redis:latest")
+        ("index.docker.io/owner/app:1", "docker.io/owner/app:1"), ("owner/app", "docker.io/owner/app:latest")
+        ("localhost:5000/app", "localhost:5000/app:latest"), ("localhost/app:x", "localhost/app:x")
+        ("ghcr.io/a/b/c:V1.0-rc_2", "ghcr.io/a/b/c:V1.0-rc_2"), ("redis@$digest", "docker.io/library/redis@$digest")
+        ("redis:7@$digest", "docker.io/library/redis:7@$digest"), ("a__b/c--d.e", "docker.io/a__b/c--d.e:latest")
+    ] { assert short(text) == full }
+}
+
+test "short names leave out what Docker leaves out" {
+    assert Reference.parse("docker.io/library/alpine:3")?.short() == "alpine:3"
+    assert Reference.parse("owner/app")?.short() == "owner/app:latest"
+    assert Reference.parse("ghcr.io/owner/app")?.short() == "ghcr.io/owner/app:latest"
+}
+
+test "names that could be a path or a trick are refused" {
+    for bad in [
+        "", "/", "a/", "/a", "a//b", "..", "a/../b", ".a", "a.", "a..b", "a___b", "a b", "alpine:", "alpine:-x", "alpine:a/b", "a@b"
+        "a@sha256:abc", "a@sha512:${"0".repeat(64)}", "a@sha256:${"G".repeat(64)}", "ex ample.com/a", "example.com:x/a", "-x.com/a", "a\n"
+    ] { assert short(bad) == "invalid reference format" }
+    assert short("Alpine") == "invalid reference format: repository name (library/Alpine) must be lowercase"
+}
+
+test "registries are found, and only this Mac's own goes without encryption" {
+    assert Reference.parse("alpine")?.registry() == "https://registry-1.docker.io/v2/library/alpine"
+    assert Reference.parse("localhost:5000/app")?.registry() == "http://localhost:5000/v2/app"
+    assert Reference.parse("localhost.example.com/app")?.registry() == "https://localhost.example.com/v2/app"
+}
+
+fn arm(variant: str) -> Descriptor {
+    Descriptor { digest: "arm$variant", platform: .Some(Platform { architecture: "arm64", os: "linux", variant: variant.clone() }), ..std.Default.default() }
+}
+
+test "the manifest for this Mac is picked" {
+    let wanted = Platform { architecture: "arm64", os: "linux", variant: "v8" }
+    let intel = Descriptor { digest: "intel", platform: .Some(Platform { architecture: "amd64", os: "linux", ..std.Default.default() }), ..std.Default.default() }
+    let unknown = Descriptor { digest: "signature", ..std.Default.default() }
+    let index = Index { media_type: "", manifests: [intel, unknown, arm("v9"), arm("v8")] }
+    assert index.pick(wanted) is .Some(d) && d.digest == "armv8"
+    index.manifests = [arm("v9"), arm("")]
+    assert index.pick(wanted) is .Some(d) && d.digest == "arm"
+    index.manifests = [arm("v9")]
+    assert index.pick(wanted) is .None
+}
+
+test "platforms are read like Docker does" {
+    for (text, want) in [
+        ("linux/amd64", "linux/amd64"), ("amd64", "linux/amd64"), ("x86_64", "linux/amd64"), ("linux/x86-64/v1", "linux/amd64"), ("linux/amd64/v3", "linux/amd64/v3")
+        ("linux/arm64/v8", "linux/arm64"), ("aarch64", "linux/arm64"), ("linux", "linux/arm64"), ("Linux/ARM64", "linux/arm64"), ("i386", "linux/386")
+        ("linux/arm", "linux/arm/v7"), ("linux/arm/6", "linux/arm/v6"), ("armhf", "linux/arm/v7"), ("windows/amd64", "windows/amd64"), ("linux/odd", "linux/odd")
+    ] { assert Platform.parse(text)?.show() == want }
+    for text in ["", "/", "odd", "linux/", "linux/amd64/v1/x", "linux/am d64", "linux/amd64\n", "../amd64"] { assert (try Platform.parse(text)) is .Err(_) }
+}
+
+fn read(text: str) -> Platform { Platform.parse(text) ?? std.Default.default() }
+
+test "computers take what's for older ones" {
+    for (p, other, takes) in [
+        ("linux/amd64", "linux/amd64", true), ("linux/amd64/v3", "linux/amd64/v2", true), ("linux/amd64/v2", "linux/amd64/v3", false), ("linux/amd64", "linux/amd64/v2", true)
+        ("linux/arm64", "linux/arm64/v8", true), ("linux/arm64", "linux/arm64/v9", false), ("linux/arm/v7", "linux/arm/v6", true), ("linux/arm/v6", "linux/arm/v7", false)
+        ("linux/amd64", "linux/386", false), ("linux/amd64", "windows/amd64", false)
+    ] { assert read(p).takes(read(other)) == takes }
+    let there = [read("linux/arm64"), read("linux/amd64/v2"), read("linux/amd64/v3"), read("linux/amd64")]
+    assert read("linux/amd64").choose(there) == .Some(3) && read("linux/amd64/v3").choose(there) == .Some(2) && read("linux/s390x").choose(there) is .None
+}
+
+test "nulls count as missing" {
+    for (json, want) in [
+        (r#"{"a":null}"#, "{}"), (r#"{"a": 1, "b": null}"#, r#"{"a":1}"#), (r#"{"a":null,"b":2}"#, r#"{"b":2}"#)
+        (r#"{"a":null,"b":null,"c":{"d":null,"e":[null,{"f":null}]}}"#, r#"{"c":{"e":[null,{}]}}"#)
+        (r#"{"a":"null","null":1,"q":"\":null,"}"#, r#"{"a":"null","null":1,"q":"\":null,"}"#), ("null", "null"), ("{null}", "{null}")
+        (r#"{"a":nullx}"#, r#"{"a":nullx}"#)
+    ] { assert drop_nulls(std.bytes.of_str(json)).to_str()? == want }
+    let c = read_json<ImageConfig>(b"{\"config\":{\"Env\":null,\"Cmd\":[\"sh\"],\"Volumes\":{\"/data\":{}}},\"rootfs\":{\"diff_ids\":[\"x\"]},\"history\":[]}")?
+    assert c.config.env.is_empty() && c.config.cmd == ["sh"] && c.config.volumes.contains("/data") && c.rootfs.diff_ids == ["x"]
+}
+
+test "digests are what the rest of the world makes" {
+    assert digest_of(b"") == "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" && is_digest(digest_of(b"x"))
+}

@@ -1,0 +1,34 @@
+namespace oci
+
+const SMALLEST: str = "{\"process\":{\"args\":[\"/bin/sh\"],\"cwd\":\"/\"},\"root\":{\"path\":\"rootfs\"},\"linux\":{}}"
+
+test "missing settings are empty" {
+    let spec: Spec = std.json.decode(SMALLEST)?
+    assert spec.process.args == ["/bin/sh"]
+    assert spec.process.user.uid == 0
+    assert !spec.process.terminal
+    assert spec.mounts.is_empty()
+    assert spec.linux.resources.memory.limit is .None
+    assert spec.linux.seccomp is .None
+    assert spec.unsupported().is_empty()
+}
+
+test "reads names, limits and rules" {
+    let spec: Spec = std.json.decode("{\"ociVersion\":\"1.2.0\",\"process\":{\"args\":[],\"cwd\":\"/\",\"noNewPrivileges\":true,\"user\":{\"uid\":7,\"gid\":8,\"additionalGids\":[9]}},\"root\":{\"path\":\"/r\",\"readonly\":true},\"mounts\":[{\"destination\":\"/proc\",\"type\":\"proc\"}],\"linux\":{\"cgroupsPath\":\"a/b\",\"sysctl\":{\"net.x\":\"1\"},\"resources\":{\"pids\":{\"limit\":-1},\"devices\":[{\"allow\":false,\"access\":\"rwm\"}]},\"seccomp\":{\"defaultAction\":\"SCMP_ACT_ERRNO\",\"syscalls\":[{\"names\":[\"clone\"],\"action\":\"SCMP_ACT_ALLOW\",\"args\":[{\"index\":0,\"value\":5,\"valueTwo\":6,\"op\":\"SCMP_CMP_MASKED_EQ\"}]}]}}}")?
+    assert spec.process.no_new_privileges && spec.root.readonly && !spec.root.passing
+    assert spec.process.user.additional_gids == [9]
+    assert spec.mounts[0].kind == "proc"
+    assert spec.linux.cgroups_path == "a/b"
+    assert spec.linux.sysctl.get("net.x")? == "1"
+    assert spec.linux.resources.pids.limit == .Some(-1)
+    assert spec.linux.resources.devices[0].major is .None
+    match spec.linux.seccomp {
+        .Some(calls) => assert calls.syscalls[0].args[0].value_two == 6
+        .None => assert false
+    }
+}
+
+test "names the settings that would be ignored" {
+    let spec: Spec = std.json.decode("{\"hooks\":{},\"process\":{\"args\":[],\"cwd\":\"/\",\"apparmorProfile\":\"strict\"},\"root\":{\"path\":\"r\"},\"mounts\":[{\"destination\":\"/x\",\"uidMappings\":[1]}],\"linux\":{\"uidMappings\":[],\"timeOffsets\":{\"boottime\":{}}}}")?
+    assert spec.unsupported() == ["process.apparmorProfile", "linux.timeOffsets", "uidMappings of /x"]
+}

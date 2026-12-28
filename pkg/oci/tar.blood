@@ -1,0 +1,140 @@
+namespace oci
+
+// Writes tar archives, in the format that `Layer` reads.
+
+/// Adds an entry without its content, which comes after it, and then `push_padding`. The names of folders
+/// have to end with a slash.
+pub fn push_entry(mut out: std.bytes.Bytes, e: Entry) { push_with(mut out, e, std.bytes.Bytes.new()) }
+
+/// The same for a file with holes. What comes after it is only the content of the `parts`, one after the other, and then
+/// the padding for all of them together.
+pub fn push_sparse_entry(mut out: std.bytes.Bytes, e: Entry, parts: [Part]) {
+    let map = std.bytes.Bytes.new()
+    map.push_str("${parts.len}\n")
+    let stored: u64 = 0
+    for p in parts {
+        map.push_str("${p.from}\n${p.size}\n")
+        stored += p.size
+    }
+    push_padding(mut map, map.len())
+    let more = std.bytes.Bytes.new()
+    push_record(mut more, "GNU.sparse.major", "1")
+    push_record(mut more, "GNU.sparse.minor", "0")
+    push_record(mut more, "GNU.sparse.name", e.path.view_of())
+    push_record(mut more, "GNU.sparse.realsize", "${e.size}")
+    let shown = std.bytes.Bytes.new()
+    shown.push_str("GNUSparseFile.0/file")
+    push_with(mut out, Entry {
+        kind: .File, path: shown, link: std.bytes.Bytes.new(), size: map.len() + stored, mode: e.mode, uid: e.uid, gid: e.gid, seconds: e.seconds
+        nanoseconds: e.nanoseconds, major: 0, minor: 0, attributes: e.attributes.clone()
+    }, more)
+    out.push_bytes(map.view_of())
+}
+
+priv fn push_with(mut out: std.bytes.Bytes, e: Entry, move more: std.bytes.Bytes) {
+    if !fits(e.path.view_of()) { push_record(mut more, "path", e.path.view_of()) }
+    if !fits(e.link.view_of()) { push_record(mut more, "linkpath", e.link.view_of()) }
+    if e.size > OCTAL_11 { push_record(mut more, "size", "${e.size}") }
+    if e.uid > OCTAL_7 { push_record(mut more, "uid", "${e.uid}") }
+    if e.gid > OCTAL_7 { push_record(mut more, "gid", "${e.gid}") }
+    if e.nanoseconds > 0 { push_record(mut more, "mtime", time_text(e.seconds, e.nanoseconds)) } else if e.seconds < 0 || e.seconds > OCTAL_11.cast_signed() {
+        push_record(mut more, "mtime", "${e.seconds}")
+    }
+    for (name, value) in e.attributes { push_record(mut more, "$ATTRIBUTE$name", value.view_of()) }
+    if !more.is_empty() {
+        let name = std.bytes.Bytes.new()
+        name.push_str("PaxHeaders/vial")
+        push_block(mut out, 'x', Entry {
+            kind: .File, path: name, link: std.bytes.Bytes.new(), size: more.len(), mode: 0o644, uid: 0, gid: 0, seconds: 0, nanoseconds: 0
+            major: 0, minor: 0, attributes: []
+        })
+        out.push_bytes(more.view_of())
+        push_padding(mut out, more.len())
+    }
+    let flag: u8 = match e.kind {
+        .File => '0'
+        .HardLink => '1'
+        .Link => '2'
+        .Character => '3'
+        .Block => '4'
+        .Folder => '5'
+        .Pipe => '6'
+    }
+    push_block(mut out, flag, e)
+}
+
+/// Fills up the last block of something that's `size` long.
+pub fn push_padding(mut out: std.bytes.Bytes, size: u64) { push_zeros(mut out, padding(size)) }
+
+pub fn push_archive_end(mut out: std.bytes.Bytes) { push_zeros(mut out, 2 * TAR_BLOCK) }
+
+/// Such as `1700000000.000000005`. Nanoseconds always count forward, also from a time before 1970.
+priv fn time_text(seconds: i64, nanoseconds: u32) -> str {
+    let (sign, whole, part) = if seconds >= 0 { ("", seconds, nanoseconds) } else { ("-", -(seconds + 1), 1000000000 - nanoseconds) }
+    let digits = "$part"
+    "$sign$whole.${"0".repeat(9 - digits.len())}$digits"
+}
+
+const OCTAL_7: u32 = 0o7777777
+const OCTAL_11: u64 = 0o77777777777
+const NAME_MAX: u64 = 100
+
+/// Whether a name can be in a header. Others need a record.
+priv fn fits(name: [u8]) -> bool {
+    for c in name {
+        if c >= 0x80 { return false }
+    }
+    name.len <= NAME_MAX
+}
+
+priv fn push_block(mut out: std.bytes.Bytes, flag: u8, e: Entry) {
+    let block = std.bytes.Bytes.with_capacity(TAR_BLOCK)
+    push_text(mut block, e.path.view_of(), NAME_MAX)
+    push_octal(mut block, (e.mode & 0o7777).to_u64(), 8)
+    push_octal(mut block, if e.uid > OCTAL_7 { 0 } else { e.uid.to_u64() }, 8)
+    push_octal(mut block, if e.gid > OCTAL_7 { 0 } else { e.gid.to_u64() }, 8)
+    push_octal(mut block, if e.size > OCTAL_11 { 0 } else { e.size }, 12)
+    push_octal(mut block, if e.seconds < 0 || e.seconds > OCTAL_11.cast_signed() { 0 } else { e.seconds.cast_unsigned() }, 12)
+    block.push_str("        ")
+    block.push_byte(flag)
+    push_text(mut block, e.link.view_of(), NAME_MAX)
+    block.push_bytes(b"ustar\0")
+    block.push_str("00")
+    // The names of the owner and the group, which only the container knows.
+    push_zeros(mut block, 64)
+    push_octal(mut block, e.major.to_u64(), 8)
+    push_octal(mut block, e.minor.to_u64(), 8)
+    push_zeros(mut block, TAR_BLOCK - block.len())
+    let sum = std.bytes.Bytes.new()
+    push_octal(mut sum, checksum(block.view_of()), 7)
+    sum.push_byte(' ')
+    block.copy_from_slice(148, sum.view_of(), 0, sum.len())
+    out.push_bytes(block.view_of())
+}
+
+/// As much of a text as there's room for, and zeros after it.
+priv fn push_text(mut out: std.bytes.Bytes, text: [u8], room: u64) {
+    let n = std.num.min(text.len, room)
+    out.push_bytes(text[0..n])
+    push_zeros(mut out, room - n)
+}
+
+/// Octal digits that take up `room` with the zero byte after them.
+priv fn push_octal(mut out: std.bytes.Bytes, value: u64, room: u64) {
+    for i in 1..room { out.push_byte('0' + (value >> (3 * (room - 1 - i)) & 7).to_u8()) }
+    out.push_byte(0)
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count { out.push_byte(0) }
+}
+
+/// A line that starts with its own length, which counts the length as well.
+priv fn push_record(mut out: std.bytes.Bytes, key: str, value: [u8]) {
+    let rest = key.len() + value.len + 3
+    let size = rest + 1
+    while "$size".len() + rest != size { size = "$size".len() + rest }
+    out.push_str("$size $key=")
+    out.push_bytes(value)
+    out.push_byte('\n')
+}

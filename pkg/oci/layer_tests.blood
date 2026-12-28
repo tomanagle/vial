@@ -1,0 +1,157 @@
+namespace oci
+
+/// A header for tests. `numbers` go to fields by their place.
+fn head(name: str, flag: u8, size: u64, link: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(TAR_BLOCK)
+    b.copy_from_str(0, name, 0, name.len())
+    b.copy_from_str(100, "0004755", 0, 7)
+    b.copy_from_str(108, "0001750", 0, 7)
+    b.copy_from_str(116, "0000012", 0, 7)
+    let digits = "${octal(size)}"
+    b.copy_from_str(124, digits, 0, digits.len())
+    b.copy_from_str(136, "14000000000", 0, 11)
+    b.set(156, flag)
+    b.copy_from_str(157, link, 0, link.len())
+    b.copy_from_str(257, "ustar", 0, 5)
+    b.copy_from_str(263, "00", 0, 2)
+    b.copy_from_str(329, "0000005", 0, 7)
+    b.copy_from_str(337, "0000001", 0, 7)
+    seal(mut b)
+    b
+}
+
+fn seal(mut b: std.bytes.Bytes) {
+    let sum = octal(checksum(b.view_of()))
+    for i in 148u64..156 { b.set(i, 0) }
+    b.copy_from_str(148, sum, 0, sum.len())
+}
+
+fn octal(n: u64) -> str {
+    let out = ""
+    let left = n
+    for _ in 0..11 {
+        out = "${left % 8}$out"
+        left /= 8
+    }
+    if n < 262144 { out[5..11].clone() } else { out }
+}
+
+fn add(mut archive: std.bytes.Bytes, header: std.bytes.Bytes, content: str) {
+    archive.push_bytes(header.view_of())
+    archive.push_str(content)
+    archive.push_bytes(std.bytes.Bytes.zeroed(padding(content.len())).view_of())
+}
+
+fn record(key: str, value: str) -> str {
+    // The size counts its own digits.
+    let rest = key.len() + value.len() + 3
+    let size = rest + 1
+    while "$size".len() + rest > size { size += 1 }
+    "$size $key=$value\n"
+}
+
+/// Each entry in a line, reading `step` bytes at a time.
+fn list(archive: std.bytes.Bytes, step: u64) -> str fails { BadLayer } {
+    let l = Layer.new()
+    let out = ""
+    let from: u64 = 0
+    while from < archive.len() {
+        let to = std.num.min(from + step, archive.len())
+        let chunk = archive.view_range(from, to)
+        let at: u64 = 0
+        loop {
+            match l.next(chunk, mut at)? {
+                .More => break
+                .Entry { entry: e } => {
+                    let link = e.link.to_str() ?? "?"
+                    out.push("${std.text.show(e.size)} ${octal(e.mode.to_u64())} ${e.uid}:${e.gid} ${e.seconds}.${e.nanoseconds} ${e.major},${e.minor} ${e.path.to_str() ?? "?"}")
+                    if !link.is_empty() { out.push(" -> $link") }
+                    for (name, value) in e.attributes { out.push(" $name=${value.len()}") }
+                    out.push("[")
+                }
+                .Data { from: a, to: b } => out.push(std.bytes.to_str(chunk[a..b]) ?? "?")
+                .EntryEnd => out.push("]\n")
+            }
+        }
+        from = to
+    }
+    if !l.is_complete() { out.push("cut short") }
+    out
+}
+
+fn ended(mut archive: std.bytes.Bytes) -> std.bytes.Bytes {
+    archive.push_bytes(std.bytes.Bytes.zeroed(1024).view_of())
+    archive.clone()
+}
+
+test "entries of every kind come out, however they arrive" {
+    let a = std.bytes.Bytes.new()
+    add(mut a, head("bin/", '5', 0, ""), "")
+    add(mut a, head("bin/sh", '0', 5, ""), "hello")
+    add(mut a, head("bin/ash", '1', 0, "bin/sh"), "")
+    add(mut a, head("bin/bash", '2', 99, "/bin/sh"), "")
+    add(mut a, head("dev/tty", '3', 0, ""), "")
+    let extended = "${record("path", "${"long/".repeat(30)}name")}${record("mtime", "12.5")}${record("SCHILY.xattr.security.capability", "abc")}${record("uid", "70000")}"
+    add(mut a, head("pax", 'x', extended.len(), ""), extended)
+    add(mut a, head("cut off", '0', 3, ""), "end")
+    let whole = ended(mut a)
+    let first = list(whole, 1000000)?
+    assert first == """
+        0 004755 1000:10 1610612736.0 0,0 bin/[]
+        5 004755 1000:10 1610612736.0 0,0 bin/sh[hello]
+        0 004755 1000:10 1610612736.0 0,0 bin/ash -> bin/sh[]
+        0 004755 1000:10 1610612736.0 0,0 bin/bash -> /bin/sh[]
+        0 004755 1000:10 1610612736.0 5,1 dev/tty[]
+        3 004755 70000:10 12.500000000 0,0 ${"long/".repeat(30)}name security.capability=3[end]
+
+        """
+    for step in [1u64, 7, 511, 512, 513, 1500] { assert list(whole, step)? == first }
+}
+
+test "long names from GNU tar belong to the next entry only" {
+    let a = std.bytes.Bytes.new()
+    let long = "d/".repeat(80)
+    add(mut a, head("././@LongLink", 'L', long.len() + 1, ""), "$long\0")
+    add(mut a, head("d/d", '5', 0, ""), "")
+    add(mut a, head("e", '0', 0, ""), "")
+    let got = list(ended(mut a), 700)?
+    assert got.contains(" $long[]\n") && got.ends_with(" e[]\n")
+}
+
+test "a name in two parts is joined, except in GNU's own format" {
+    let b = head("name", '0', 0, "")
+    b.copy_from_str(345, "some/folder", 0, 11)
+    seal(mut b)
+    assert name_field(b.view_of()).view_of() == b"some/folder/name"
+    b.copy_from_str(257, "ustar  ", 0, 7)
+    assert name_field(b.view_of()).view_of() == b"name"
+}
+
+test "numbers too big for octal digits are binary" {
+    let b = std.bytes.Bytes.zeroed(12)
+    b.set(0, 0x80)
+    b.set(7, 2)
+    assert number(b.view_of(), 0, 12)? == 8589934592
+    for i in 0u64..12 { b.set(i, 0xff) }
+    assert number(b.view_of(), 0, 12)? == -1
+    b.set(0, 0x80)
+    assert (try number(b.view_of(), 0, 12)) is .Err(_)
+}
+
+test "damage is noticed" {
+    let good = head("a", '0', 0, "")
+    good.set(3, 'x')
+    assert (try list(ended(mut good), 512)) is .Err(e) && e.why == "a header in it is damaged"
+    let short = std.bytes.Bytes.new()
+    add(mut short, head("a", '0', 600, ""), "x")
+    assert list(short, 512)?.ends_with("cut short")
+    for bad in ["5 a=b\n", "9999 a=b\n", "x", "6 ab\n\n", "11 mtime=x\n"] {
+        let a = std.bytes.Bytes.new()
+        add(mut a, head("pax", 'x', bad.len(), ""), bad)
+        assert (try list(ended(mut a), 512)) is .Err(_)
+    }
+}
+
+test "times before 1970 round down" {
+    assert time(b"-1.25")? == (-2, 750000000) && time(b"-3")? == (-3, 0) && time(b"7.000000001999")? == (7, 1)
+}
