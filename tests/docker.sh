@@ -18,9 +18,9 @@ failed=$(mktemp)
 "$vial" stop >/dev/null 2>&1
 rm -rf "$HOME"
 . tests/memory_disk.sh
-trap '"$vial" stop >/dev/null 2>&1; remove_memory_disk vial-docker-test; remove_memory_disk vial-docker-saving; remove_memory_disk VIALTEST; rm -f "$failed"' EXIT
+trap '"$vial" stop >/dev/null 2>&1; rm -f "$failed"; cleanup_memory_disks || exit 1' EXIT
 make_memory_disk vial-docker-test 8192
-mkdir -p "$HOME" && ln -s /Volumes/vial-docker-test "$HOME/.vial"
+mkdir -p "$HOME" && ln -s "$(memory_disk_path vial-docker-test)" "$HOME/.vial"
 
 say() { echo "$1: $2"; [ "$1" = ok ] || echo "$2" >>"$failed"; }
 is() { if [ "$2" = "$3" ]; then say ok "$1"; else say FAILED "$1"; diff <(echo "$3") <(echo "$2") | sed 's/^/    /'; fi; }

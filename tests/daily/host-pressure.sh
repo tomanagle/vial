@@ -5,15 +5,15 @@ LAB_DISK=8
 . "$(dirname "$0")/lab.sh"
 . tests/memory_disk.sh
 "$vial" stop
-volume="vial-limit-$$"
-mount="/Volumes/$volume"
+volume=vial-limit
+mount=$(memory_disk_path "$volume")
 test ! -e "$mount"
 make_memory_disk "$volume" 1536
 host_cleanup() {
   local result=$?
   trap - EXIT
   if "$vial" stop; then
-    remove_memory_disk "$volume"
+    cleanup_memory_disks
     rm -rf "$lab"
   else
     echo "Inspect $mount and $lab before cleanup" >&2

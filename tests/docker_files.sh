@@ -110,7 +110,7 @@ t-deletes"
 # a while, so if one is there before anyone saved it, that round says nothing. OrbStack does nothing for `sync`.
 syncing() {
   make_memory_disk vial-docker-saving 300
-  local at=/Volumes/vial-docker-saving drive name how before got; drive=/dev/r$(diskutil info -plist $at | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -)
+  local at=$(memory_disk_path vial-docker-saving) drive name how before got; drive=/dev/r$(diskutil info -plist $at | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -)
   d run -d --name t-saves -v $at:/w $image sleep 100 >/dev/null
   on_drive() { perl -e 'open $f, "<:raw", $ARGV[0] or die; while (sysread $f, $_, 1 << 23) { if (index($_, $ARGV[1]) >= 0) { print "there"; exit } } print "not there"' "$drive" "$1"; }
   for how in "fsync /w" "fsync /w/file" sync; do
@@ -167,7 +167,7 @@ comes" ] || { wrong=$((wrong + 1)); echo "$got" >"$at/../${context:-vial}-right-
 # It deletes that one along with the other.
 usb_stick() {
   make_memory_disk VIALTEST 64 ExFAT
-  local at=/Volumes/VIALTEST
+  local at=$(memory_disk_path VIALTEST)
   is "renaming on an exFAT disk" "$(d run --rm -v $at:/w $image sh -c 'exec 2>&1; cd /w; mkdir -p a/b ab; echo one >a/b/file; echo two >a/other; echo three >ab/file
     exec 3>>a/b/file; cat a/b/file a/other ab/file; mv a c; cat c/b/file c/other ab/file; echo more >&3; echo again >>c/b/file; mv c/b d; mv d/file "d/a file"; mv ab a; cat "d/a file" a/file
     mkdir many; i=0; while [ $i -lt 300 ]; do echo $i >many/$i; i=$((i + 1)); done; mv many c/lots; i=0; while [ $i -lt 300 ]; do [ "$(cat c/lots/$i)" = $i ] || echo "$i is wrong"; i=$((i + 1)); done

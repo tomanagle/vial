@@ -25,10 +25,11 @@ guard=
 "$vial" stop >/dev/null 2>&1
 rm -rf "$HOME"
 . tests/memory_disk.sh
-trap '[ -z "$guard" ] || kill $guard 2>/dev/null; "$vial" stop >/dev/null 2>&1; remove_memory_disk vial-stress-test' EXIT
+trap '[ -z "$guard" ] || kill $guard 2>/dev/null; "$vial" stop >/dev/null 2>&1; cleanup_memory_disks || exit 1' EXIT
 make_memory_disk vial-stress-test 8192
-mkdir -p "$HOME/.docker/cli-plugins" "$HOME/tools" /Volumes/vial-stress-test/vial
-ln -s /Volumes/vial-stress-test/vial "$HOME/.vial"
+stress_disk=$(memory_disk_path vial-stress-test)
+mkdir -p "$HOME/.docker/cli-plugins" "$HOME/tools" $stress_disk/vial
+ln -s $stress_disk/vial "$HOME/.vial"
 # Without the plugins, `vial start` downloads them.
 touch "$HOME/.docker/cli-plugins/docker-compose" "$HOME/.docker/cli-plugins/docker-buildx"
 
@@ -86,7 +87,7 @@ naps() {
 
 # Has programs here and in containers use the same files at once.
 sharing() {
-  local at=/Volumes/vial-stress-test/both half=$((seconds / 2)) bad=0 ways turns lines longest counts
+  local at=$stress_disk/both half=$((seconds / 2)) bad=0 ways turns lines longest counts
   rm -rf "$at" && mkdir -p "$at"
   share() { d run --rm -u "$1" -v "$HOME/tools:/t:ro" -v "$at:/w" "$image" /t/both "${@:2}"; }
   share 1000:1000 ways /w/ways "$seconds" >"$out/ways" 2>&1 & ways=$!
@@ -119,7 +120,7 @@ compile() {
 
 machine() {
   echo "a machine with $1 MB"
-  local out="$HOME/out" shared=/Volumes/vial-stress-test/shared part high=0 now pids=() n before
+  local out="$HOME/out" shared=$stress_disk/shared part high=0 now pids=() n before
   local names=(memory disk folder ssd ports calls network bursts questions requests containers naps clock sharing) answers replies denied
   rm -rf "$out" "$HOME/shared" "$shared"
   mkdir -p "$out" "$HOME/shared" "$shared"

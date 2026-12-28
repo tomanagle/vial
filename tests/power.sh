@@ -14,16 +14,17 @@ seconds=${1:-5} cuts=${2:-240} forget=${3:-0} seed=${SEED:-$RANDOM}
 export HOME="$PWD/build/power-home"
 unset DOCKER_HOST DOCKER_CONFIG DOCKER_CONTEXT VIAL_HOME
 vial="$PWD/build/app/bin/vial" image=alpine:3.22 database=postgres:17-alpine intel=alpine:3.21
-at=/Volumes/vial-power-test failed=0
+failed=0
 
 "$vial" stop >/dev/null 2>&1
 . tests/memory_disk.sh
-trap '"$vial" stop >/dev/null 2>&1; [ -n "${STAY:-}" ] || remove_memory_disk vial-power-test' EXIT
+trap '"$vial" stop >/dev/null 2>&1; [ -n "${STAY:-}" ] || cleanup_memory_disks || exit 1' EXIT
 d() { docker --context vial "$@"; }
 say() { echo "$1: $2"; [ "$1" = ok ] || failed=1; }
 start() { "$vial" start "$@" >/dev/null || { say FAILED start; exit 1; }; }
 
 make_memory_disk vial-power-test 12288
+at=$(memory_disk_path vial-power-test)
 rm -rf "$PWD/build/power-home"
 mkdir -p "$HOME/.docker/cli-plugins" $at/vial $at/tools $at/kept $at/heard
 ln -s $at/vial "$HOME/.vial"
