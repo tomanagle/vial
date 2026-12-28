@@ -1,0 +1,31 @@
+namespace engine
+
+test "a failed final listing cancels collection of every candidate" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("$LAYERS/unused")?
+        std.sys.Fs.make_dir_all("$LAYERS/new-active")?
+        std.sys.Fs.make_dir_all(BLOBS)?
+        let inventory = Inventory { warnings: [] }
+        assert inventory.unreferenced([], []).is_empty()
+        assert !inventory.complete()
+        std.sys.Fs.make_dir_all(DOCUMENTS)?
+        assert inventory.unreferenced([], []).is_empty()
+        let fresh = Inventory { warnings: [] }
+        let paths = fresh.unreferenced([], [])
+        assert fresh.complete() && paths.len() == 1 && paths[0] == "$LAYERS/unused"
+        assert std.sys.Fs.exists(paths[0])?
+    } }
+}
+
+test "a failed blob read preserves unrelated layers and image documents" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("$LAYERS/unused")?
+        std.sys.Fs.make_dir_all("$BLOBS/unreadable")?
+        std.sys.Fs.make_dir_all(DOCUMENTS)?
+        std.sys.write_text("$DOCUMENTS/doc", "keep")?
+        let inventory = Inventory { warnings: [] }
+        assert inventory.unreferenced([], []).is_empty()
+        assert !inventory.complete()
+        assert std.sys.Fs.read_text("$DOCUMENTS/doc")? == "keep"
+    } }
+}

@@ -18,6 +18,48 @@ fn Inventory.names(mut i: Inventory, folder: str) -> Vec<str> needs { std.sys.Fs
     names
 }
 
+// Build the entire deletion list before moving a single file. A failed
+// listing or unreadable blob index invalidates the whole plan.
+fn Inventory.unreferenced(mut inventory: Inventory, images: Vec<Image>, containers: Vec<Container>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if !inventory.complete() { return [] }
+    let layers: Map<str, bool> = Map.new()
+    let documents: Map<str, bool> = Map.new()
+    for i in images {
+        let _ = documents.put(hex_of(i.id), true)
+        for v in i.versions() {
+            for l in v.layers { let _ = layers.put(hex_of(l), true) }
+            let _ = documents.put(hex_of(v.manifest), true)
+            let _ = documents.put(hex_of(v.config), true)
+        }
+        for d in i.others {
+            let _ = layers.put(hex_of(d), true)
+            let _ = documents.put(hex_of(d), true)
+        }
+    }
+    for c in containers {
+        if c.gone { continue }
+        for l in c.saved.layers { let _ = layers.put(hex_of(l), true) }
+        let _ = documents.put(hex_of(c.saved.config), true)
+    }
+    let paths: Vec<str> = []
+    for name in inventory.names(LAYERS) {
+        if layers.contains(name) || name.starts_with("new-") { continue }
+        paths.push("$LAYERS/$name")
+    }
+    if !paths.is_empty() {
+        for name in inventory.names(BLOBS) {
+            let path = "$BLOBS/$name"
+            let diff_id = std.sys.Fs.read_text(path) ?? { inventory.missing(path); return [] }
+            if !layers.contains(hex_of(diff_id)) { paths.push(path) }
+        }
+    }
+    for name in inventory.names(DOCUMENTS) {
+        if !documents.contains(name) { paths.push("$DOCUMENTS/$name") }
+    }
+    if !inventory.complete() { return [] }
+    paths
+}
+
 /// Gets rid of what nothing needs any more, in the background.
 fn Engine.tidy(mut e: Engine) needs { std.sys.Host, linux.Sys } {
     if !e.inventory.complete() { return }
@@ -26,38 +68,9 @@ fn Engine.tidy(mut e: Engine) needs { std.sys.Host, linux.Sys } {
     for p in e.pulls { pulling = pulling || p.busy }
     if e.unused && !pulling && !journal_pending() {
         e.unused = false
-        let layers: Map<str, bool> = Map.new()
-        let documents: Map<str, bool> = Map.new()
-        for i in e.images {
-            let _ = documents.put(hex_of(i.id), true)
-            for v in i.versions() {
-                for l in v.layers { let _ = layers.put(hex_of(l), true) }
-                let _ = documents.put(hex_of(v.manifest), true)
-                let _ = documents.put(hex_of(v.config), true)
-            }
-            for d in i.others {
-                let _ = layers.put(hex_of(d), true)
-                let _ = documents.put(hex_of(d), true)
-            }
-        }
-        for c in e.containers {
-            if c.gone { continue }
-            for l in c.saved.layers { let _ = layers.put(hex_of(l), true) }
-            let _ = documents.put(hex_of(c.saved.config), true)
-        }
-        let any = false
-        for entry in std.sys.Fs.list(LAYERS) ?? [] {
-            if layers.contains(entry.name) || entry.name.starts_with("new-") { continue }
-            discard("$LAYERS/${entry.name}")
-            any = true
-        }
-        for entry in if any { std.sys.Fs.list(BLOBS) ?? [] } else { [] } {
-            let diff_id = std.sys.Fs.read_text("$BLOBS/${entry.name}") ?? continue
-            if !layers.contains(hex_of(diff_id)) { discard("$BLOBS/${entry.name}") }
-        }
-        for entry in std.sys.Fs.list(DOCUMENTS) ?? [] {
-            if !documents.contains(entry.name) { discard("$DOCUMENTS/${entry.name}") }
-        }
+        let paths = e.inventory.unreferenced(e.images, e.containers)
+        if !e.inventory.complete() { return }
+        for path in paths { discard(path) }
         e.untidy = true
     }
     if e.untidy && e.sweeper == 0 && !e.is_measuring() {
