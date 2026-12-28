@@ -45,6 +45,15 @@ fn Engine.pick_v6(e: Engine, n: u64, requested: str) -> str fails { Problem } {
         if used.contains(ip.lo) { fail problem(403, "IPv6 address $requested is in use") }
         return ip.text()
     }
+    // Don't give out a static address while its owner is stopped.
+    for c in e.containers {
+        if c.gone { continue }
+        for p in c.saved.endpoints {
+            if p.network_id != net.id && p.network != net.name { continue }
+            let ip = std.sys.Ipv6Addr.parse(p.wanted_ip6) ?? continue
+            if ip.hi == prefix.hi { used.insert(ip.lo, true) }
+        }
+    }
     let low: u64 = 2
     while used.contains(low) { low += 1 }
     let ip = std.sys.Ipv6Addr { hi: prefix.hi, lo: low }
