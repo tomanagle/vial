@@ -1,0 +1,178 @@
+namespace sharefs
+
+/// What Linux should know about a change on the Mac. Programs there that watch the file or its folder
+/// hear about it.
+struct News {
+    folder: u64
+    file: u64
+    name: str
+    /// What happened, with the bits that Linux has for programs that watch files.
+    what: u32
+}
+
+const NEWS_ATTRIBUTES: u32 = 0x4
+/// Written, and closed after that.
+const NEWS_CONTENT: u32 = 0x2 | 0x8
+const NEWS_MOVED_AWAY: u32 = 0x40
+const NEWS_MOVED_HERE: u32 = 0x80
+const NEWS_CREATED: u32 = 0x100
+const NEWS_DELETED: u32 = 0x200
+const NEWS_FOLDER: u32 = 0x40000000
+
+/// The file doesn't exist anymore, under any name.
+const NEWS_GONE: u32 = 0x400
+/// Where the file is now has another name.
+const NEWS_HAS_MOVED: u32 = 0x800
+
+// What macOS says about an event. It repeats what happened to the file shortly before.
+/// There was too much to tell, so anything may have happened in the folder.
+const EVENT_LOST: u32 = 0x1
+const EVENT_CREATED: u32 = 0x100
+const EVENT_RENAMED: u32 = 0x800
+const EVENT_MODIFIED: u32 = 0x1000
+const EVENT_FOLDER: u32 = 0x20000
+const EVENT_SYMLINK: u32 = 0x40000
+/// The file has more than one name.
+const EVENT_LINK: u32 = 0x100000
+
+/// What a file was like when we last heard of it.
+@derive(Copy, Eq)
+struct Seen { file: u64, size: u64, changed: Moment, touched: Moment, born: Moment }
+
+/// Works out what happened, from what's at the event's path `now`, and what we last saw there.
+/// `elsewhere` tells whether the file still exists if it isn't there. Files from before
+/// `new` aren't new.
+fn what_happened(e: Event, now: Option<Seen>, seen: Option<Seen>, elsewhere: bool, new: Moment) -> u32 {
+    let there = now ?? return if !elsewhere {
+        NEWS_DELETED | NEWS_GONE
+    } else if e.flags & EVENT_RENAMED != 0 {
+        NEWS_MOVED_AWAY | NEWS_HAS_MOVED
+    } else {
+        NEWS_DELETED
+    }
+    // Another file took its place, which has an event of its own.
+    if there.file != e.file { return 0 }
+    // What's in a folder has events of its own, too, and a link never changes.
+    let content = if e.flags & (EVENT_FOLDER | EVENT_SYMLINK) != 0 { 0 } else { NEWS_CONTENT }
+    if seen is .Some(old) && old.file == e.file {
+        if old.changed != there.changed || old.size != there.size { return content }
+        return if old.touched != there.touched { NEWS_ATTRIBUTES } else { 0 }
+    }
+    if e.flags & EVENT_RENAMED != 0 { return NEWS_MOVED_HERE }
+    // The first event about a new file doesn't always say so. And by now the file may have its content, with
+    // no other event about that.
+    let written = if e.flags & EVENT_MODIFIED != 0 { content } else { 0 }
+    if new.is_before(there.born) { return NEWS_CREATED | if there.size > 0 { content } else { written } }
+    // Another name for an old file.
+    if e.flags & EVENT_CREATED != 0 && e.flags & EVENT_LINK != 0 { return NEWS_CREATED }
+    if written != 0 { written } else { NEWS_ATTRIBUTES }
+}
+
+/// How many files `Seen` is kept for. After that, we start again.
+const SEEN_MAX: u64 = 50000
+/// Seconds that a new file counts as new.
+const RECENT: i64 = 10
+
+priv fn Moment.is_before(m: Moment, other: Moment) -> bool { (m.seconds, m.nanoseconds) < (other.seconds, other.nanoseconds) }
+
+/// Longer names can't be on Linux.
+const NAME_MAX: u64 = 255
+
+/// Turns an event into news for Linux, if it's of any interest there. Files from before `new` aren't new.
+fn Server.explain(s: Server, e: Event, mut seen: Map<str, Seen>, new: Moment) -> Option<News> needs { Mac } {
+    let slash = e.path.rfind("/") ?? return .None
+    let name = e.path[slash + 1..e.path.len].clone()
+    if name.is_empty() || name.len > NAME_MAX { return .None }
+    let node = if slash == 0 {
+        ROOT
+    } else {
+        let folder = (try look_at(ended(e.path[0..slash]).view_of())).ok() ?? return .None
+        s.nodes.name_of(folder, ROOT, e.path[1..slash])
+    }
+    let found = (try look_at(ended(e.path).view_of())).ok()
+    // The Mac doesn't care about capital letters, so the file may be there because of its new name.
+    if e.flags & EVENT_RENAMED != 0 && found is .Some(_) {
+        let real = (try look_up_path(ended(e.path).view_of())).ok() ?? e.path.clone()
+        let real_name = real[(real.rfind("/") ?? 0) + 1..real.len()]
+        if real_name != name && std.text.eq_fold(real_name, name) { found = .None }
+    }
+    let there: Option<Seen> = match found {
+        .Some(f) => .Some(f.seen())
+        .None => .None
+    }
+    let file = match found {
+        .Some(f) => s.nodes.name_of(f, ROOT, e.path[1..e.path.len])
+        .None => e.file
+    }
+    let elsewhere = found is .None && (try look_at(s.nodes.path(e.file, []).view_of())) is .Ok(_)
+    let what = what_happened(e, there, seen.lookup(e.path), elsewhere, new)
+    if seen.len() > SEEN_MAX { seen.clear() }
+    match there {
+        .Some(t) => { let _ = seen.insert(e.path.clone(), t) }
+        .None => { let _ = seen.remove(e.path) }
+    }
+    if what == 0 { return .None }
+    .Some(News { folder: node, file, name, what: what | if e.flags & EVENT_FOLDER != 0 { NEWS_FOLDER } else { 0 } })
+}
+
+fn Facts.seen(f: Facts) -> Seen { Seen { file: f.file, size: f.size, changed: f.changed, touched: f.touched, born: f.born } }
+
+/// Finds out what happened in a folder, and in those inside, when macOS doesn't tell. Files that nobody
+/// touched since `new` are as they were.
+fn look_through(folder: str, seen: Map<str, Seen>, new: Moment) -> Vec<Event> needs { Mac } {
+    let out: Vec<Event> = []
+    for path in seen.keys() {
+        if !path.starts_with("$folder/") { continue }
+        let old = seen.lookup(path) ?? continue
+        let now = (try look_at(ended(path).view_of())).ok()
+        if now is .Some(f) && f.seen() == old { continue }
+        out.push(Event { flags: EVENT_RENAMED, file: old.file, path: path.clone() })
+    }
+    let folders: Vec<str> = [folder.clone()]
+    let part = std.bytes.Bytes.zeroed(LIST_SIZE)
+    let entries: Vec<Entry> = []
+    let count: u64 = 0
+    while count < LOOK_MAX {
+        let next = (try folders.pop()).ok() ?? break
+        let fd = (try open_file(ended(next).view_of(), O_RDONLY, 0)).ok() ?? continue
+        while (try next_entries(fd, mut part, mut entries)) is .Ok(more) && more {
+            count += entries.len()
+            for e in entries {
+                let name = std.bytes.Bytes.new()
+                name.push_bytes(part.view_range(e.name, e.name_end))
+                let path = "$next/${name.into_str_lossy()}"
+                let kind = e.facts.mode & KIND
+                if kind == FOLDER && !e.covered { folders.push(path.clone()) }
+                if !new.is_before(e.facts.touched) || seen.contains(path) { continue }
+                let f = (try look_at(ended(path).view_of())).ok() ?? continue
+                let how = if new.is_before(f.born) { EVENT_CREATED } else if new.is_before(f.changed) { EVENT_MODIFIED } else { EVENT_RENAMED }
+                out.push(Event { flags: how | if kind == FOLDER { EVENT_FOLDER } else if kind == LINK { EVENT_SYMLINK } else { 0 }, file: f.file, path })
+            }
+        }
+        close(fd)
+    }
+    out
+}
+
+/// It takes a second or so to look at this many files.
+const LOOK_MAX: u64 = 500000
+
+fn ended(path: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(path)
+    out.push_byte(0)
+    out
+}
+
+/// The form that Linux gets it in.
+fn News.write(n: News, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u64_le(n.folder)
+    out.push_u64_le(n.file)
+    out.push_u32_le(n.what)
+    // The two halves of a move have the same number.
+    out.push_u32_le(if n.what & (NEWS_MOVED_AWAY | NEWS_MOVED_HERE) != 0 { (n.file & 0x7fffffff).to_u32() | 1 } else { 0 })
+    out.push_u32_le(n.name.len().to_u32())
+    out.push_str(n.name)
+    out.push_byte(0)
+}

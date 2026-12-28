@@ -1,0 +1,247 @@
+namespace sharefs
+
+/// An empty folder for one test.
+fn make_folder(name: str) -> str needs { Mac, std.sys.Fs, std.sys.Process } {
+    // Its real name, since `/tmp` is a link.
+    let path = "/private/tmp/vial-test-${std.sys.Process.pid()}-$name"
+    remove_folder(path)
+    let made = try std.sys.Fs.make_dir_all(path)
+    assert made is .Ok(_)
+    path
+}
+
+/// Removes a folder of a test, with everything in it.
+fn remove_folder(path: str) needs { Mac } {
+    assert path.starts_with("/private/tmp/vial-test-")
+    // A test may have taken our rights away.
+    let _ = (try Mac.chmod(ended(path).view_of(), 0o700)).ok()
+    let fd = (try open_file(ended(path).view_of(), O_RDONLY, 0)).ok() ?? return
+    let part = std.bytes.Bytes.zeroed(LIST_SIZE)
+    let entries: Vec<Entry> = []
+    while (try next_entries(fd, mut part, mut entries)) is .Ok(more) && more {
+        for e in entries {
+            let inside = "$path/${std.text.from_utf8_lossy(part.view_range(e.name, e.name_end))}"
+            if e.facts.mode & KIND == FOLDER { remove_folder(inside) } else { let _ = (try Mac.unlink(ended(inside).view_of())).ok() }
+        }
+    }
+    close(fd)
+    let _ = (try Mac.rmdir(ended(path).view_of())).ok()
+}
+
+/// A server, and what Linux knows a folder as.
+linear struct Setting { server: Server, folder: u64 }
+
+priv fn Setting.new(path: str) -> Setting needs { Mac } fails { std.os.Errno } {
+    let facts = look_at(ended(path).view_of())?
+    let server = Server.new(facts.device)
+    Setting { folder: facts.file, server: move server }
+}
+
+priv fn Setting.free(move s: Setting) needs { Mac } {
+    let Setting { server, .. } = move s
+    server.free()
+}
+
+/// Starts a request with some numbers of 32 bits.
+fn request(kind: u32, node: u64, numbers: [u32]) -> Request {
+    let body = std.bytes.Bytes.new()
+    for n in numbers { body.push_u32_le(n) }
+    Request { kind, node, body }
+}
+
+fn Request.with(r: Request, text: str) -> Request {
+    let out = Request { kind: r.kind, node: r.node, body: r.body.clone() }
+    out.body.push_str(text)
+    out.body.push_byte(0)
+    out
+}
+
+/// The answer, or an error of macOS.
+priv fn Setting.ask(s: Setting, r: Request) -> std.bytes.Bytes needs { Mac } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.zeroed(ANSWER_HEAD)
+    s.server.answer(r, mut out)?
+    let answer = std.bytes.Bytes.new()
+    answer.push_bytes(out.view_range(ANSWER_HEAD, out.len()))
+    answer
+}
+
+priv fn Setting.code(s: Setting, r: Request) -> i32 needs { Mac } {
+    let got = try s.ask(r)
+    match got {
+        .Ok(_) => 0
+        .Err(e) => e.code
+    }
+}
+
+/// What the file is called that has this name in the folder.
+priv fn Setting.node(s: Setting, name: str) -> u64 needs { Mac } fails { std.os.Errno } {
+    std.bytes.load_u64_le(s.ask(request(LOOKUP, s.folder, []).with(name))?.view_of(), 0)
+}
+
+const EXCLUSIVE_WRITE: u32 = 0x41 | 0x80
+
+test "files are made, renamed and removed" {
+    provide { Mac, std.sys.Host } {
+        let path = make_folder("change")
+        defer remove_folder(path)
+        let s = Setting.new(path)?
+        defer s.free()
+        assert s.code(request(LOOKUP, s.folder, []).with("new")) == ENOENT
+        let made = s.ask(request(CREATE, s.folder, [EXCLUSIVE_WRITE, 0o100640, 0, 0]).with("new"))?
+        let node = std.bytes.load_u64_le(made.view_of(), 0)
+        assert node == s.node("new")? && node == look_at(ended("$path/new").view_of())?.file
+        // Its mode comes 60 bytes into the facts, which are after 40 bytes about the name.
+        assert std.bytes.load_u32_le(made.view_of(), 40 + 60) == 0o100640
+        assert s.code(request(CREATE, s.folder, [EXCLUSIVE_WRITE, 0o100640, 0, 0]).with("new")) == EEXIST
+        let _ = s.ask(request(RELEASE, node, []))?
+
+        let folder = s.folder
+        let two_names = request(RENAME2, folder, [(folder & 0xffffffff).to_u32(), (folder >> 32).to_u32(), 0, 0]).with("new").with("newer")
+        let _ = s.ask(two_names)?
+        assert s.node("newer")? == node
+        assert s.code(two_names) == ENOENT
+        // A new size of 5 bytes.
+        let _ = s.ask(request(SETATTR, node, [SET_SIZE, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))?
+        assert std.sys.Fs.read_text("$path/newer")? == "\0\0\0\0\0"
+
+        let _ = s.ask(request(SYMLINK, s.folder, []).with("link").with("newer"))?
+        assert s.ask(request(READLINK, s.node("link")?, []))?.view_of() == b"newer"
+        let _ = s.ask(request(MKDIR, s.folder, [0o755, 0]).with("sub"))?
+        assert s.code(request(RMDIR, s.folder, []).with("newer")) != 0
+        let _ = s.ask(request(RMDIR, s.folder, []).with("sub"))?
+        for name in ["link", "newer"] { let _ = s.ask(request(UNLINK, s.folder, []).with(name))? }
+        assert s.code(request(LOOKUP, s.folder, []).with("newer")) == ENOENT
+        assert s.code(request(GETATTR, node, [0, 0, 0, 0])) == ENOENT
+    }
+}
+
+test "a file that someone reads outlives its name" {
+    provide { Mac, std.sys.Host } {
+        let path = make_folder("outlive")
+        defer remove_folder(path)
+        std.sys.write_text("$path/f", "content")?
+        let s = Setting.new(path)?
+        defer s.free()
+        let node = s.node("f")?
+        let _ = s.ask(request(OPEN, node, [0, 0]))?
+        let _ = s.ask(request(UNLINK, s.folder, []).with("f"))?
+        assert std.bytes.load_u64_le(s.ask(request(GETATTR, node, [0, 0, 0, 0]))?.view_of(), 16 + 8) == 7
+        let _ = s.ask(request(RELEASE, node, []))?
+        // On the Mac, a program can delete it, too. Linux has to look again then.
+        std.sys.write_text("$path/g", "content")?
+        let other = s.node("g")?
+        std.sys.Fs.remove("$path/g")?
+        assert s.code(request(OPEN, other, [0, 0])) is ENOENT | ESTALE
+    }
+}
+
+test "files, folders and disks can be saved" {
+    provide { Mac, std.sys.Host } {
+        let path = make_folder("save")
+        defer remove_folder(path)
+        let s = Setting.new(path)?
+        defer s.free()
+        let _ = s.ask(request(CREATE, s.folder, [EXCLUSIVE_WRITE, 0o100640, 0, 0]).with("a"))?
+        let file = s.node("a")?
+        assert s.code(request(FSYNC, file, [0, 0, 0, 0])) == 0
+        assert s.code(request(FSYNCDIR, s.folder, [0, 0, 0, 0])) == 0
+        assert s.code(request(SYNCFS, ROOT, [0, 0])) == 0
+        assert s.code(request(FSYNCDIR, 0xffffffff, [0, 0, 0, 0])) != 0
+    }
+}
+
+test "every change of a file counts, whoever makes it" {
+    provide { Mac, std.sys.Host } {
+        let path = make_folder("changes")
+        defer remove_folder(path)
+        std.sys.write_text("$path/f", "content")?
+        let name = ended("$path/f")
+        let fd = open_file(name.view_of(), O_RDWR, 0)?
+        defer close(fd)
+        let first = look_closely_at(name.view_of())?
+        assert first.counted && first.changes > 0
+        // Apart from the count, it's the same as what others see.
+        let nobody_knows = Moment { seconds: 0, nanoseconds: 0 }
+        assert Facts { changes: 0, counted: false, ..first } == Facts { born: nobody_knows, ..look_at(name.view_of())? }
+        assert first == look_closely_at_open(fd)?
+
+        let _ = Mac.ftruncate(fd, 3)?
+        let _ = Mac.truncate(name.view_of(), 9)?
+        let _ = Mac.fchmod(fd, 0o600)?
+        let then = look_closely_at_open(fd)?
+        assert then.changes == first.changes + 2 && then.size == 9 && then == look_closely_at(name.view_of())?
+        // Folders don't have a count.
+        assert look_closely_at(ended(path).view_of())? == look_at(ended(path).view_of())?
+
+        let s = Setting.new(path)?
+        defer s.free()
+        let node = s.node("f")?
+        let plain = s.ask(request(GETATTR, node, [0, 0, 0, 0]))?
+        let counted = s.ask(request(GETATTR, node, [0, 1, 0, 0]))?
+        // The facts come after 16 bytes, with the device 76 bytes into them, and flags after 84.
+        assert std.bytes.load_u32_le(plain.view_of(), 16 + 76) == 0 && std.bytes.load_u32_le(plain.view_of(), 16 + 84) == 0
+        assert std.bytes.load_u32_le(counted.view_of(), 16 + 76) == then.changes && std.bytes.load_u32_le(counted.view_of(), 16 + 84) == COUNTED
+        assert plain.view_range(0, 16 + 76) == counted.view_range(0, 16 + 76)
+    }
+}
+
+test "attributes go over and back" {
+    provide { Mac, std.sys.Host } {
+        let path = make_folder("attributes")
+        defer remove_folder(path)
+        std.sys.write_text("$path/f", "")?
+        let s = Setting.new(path)?
+        defer s.free()
+        let node = s.node("f")?
+        let set = request(SETXATTR, node, [3, 0]).with("user.color")
+        set.body.push_str("red")
+        let _ = s.ask(set)?
+        assert s.ask(request(GETXATTR, node, [100, 0]).with("user.color"))?.view_of() == b"red"
+        // Asked with no room, it says how much there is.
+        assert std.bytes.load_u32_le(s.ask(request(GETXATTR, node, [0, 0]).with("user.color"))?.view_of(), 0) == 3
+        assert s.code(request(GETXATTR, node, [2, 0]).with("user.color")) == ERANGE
+        assert std.text.from_utf8_lossy(s.ask(request(LISTXATTR, node, [1000, 0]))?.view_of()).contains("user.color\0")
+        let _ = s.ask(request(REMOVEXATTR, node, []).with("user.color"))?
+        assert s.code(request(GETXATTR, node, [100, 0]).with("user.color")) == ENOATTR
+    }
+}
+
+test "a folder's lines say the same as its files" {
+    provide { Mac, std.sys.Host } {
+        let path = make_folder("lines")
+        defer remove_folder(path)
+        std.sys.write_text("$path/file", "12345")?
+        std.sys.Fs.make_dir_all("$path/sub/deep")?
+        let _ = Mac.symlink(b"file\0", ended("$path/link").view_of())?
+        let _ = Mac.mkfifo(ended("$path/pipe").view_of(), 0o600)?
+        let fd = open_file(ended(path).view_of(), O_RDONLY, 0)?
+        defer close(fd)
+        let part = std.bytes.Bytes.zeroed(LIST_SIZE)
+        let entries: Vec<Entry> = []
+        let count: u64 = 0
+        while next_entries(fd, mut part, mut entries)? {
+            for e in entries {
+                count += 1
+                let name = std.text.from_utf8_lossy(part.view_range(e.name, e.name_end))
+                // Only a look at the file itself tells when it was made.
+                let facts = Facts { born: Moment { seconds: 0, nanoseconds: 0 }, ..look_at(ended("$path/$name").view_of())? }
+                assert e.facts == facts && !e.covered
+            }
+        }
+        assert count == 4
+    }
+}
+
+test "some folders may make macOS ask the user" {
+    provide { Mac, std.sys.Host } {
+        let s = Setting.new("/private/tmp")?
+        defer s.free()
+        assert s.server.may_ask(5, b"Documents") && s.server.may_ask(5, b"Downloads") && s.server.may_ask(s.server.volumes, b"x")
+        assert !s.server.may_ask(5, b"documents") && !s.server.may_ask(5, b"src") && !s.server.may_ask(5, b"DocumentsX")
+    }
+}
+
+test "Linux has its own numbers for errors" {
+    assert to_linux(ENOATTR) == 61 && to_linux(ESTALE) == 116 && to_linux(ENOTSUP) == 95 && to_linux(ENOENT) == 2 && to_linux(63) == 36
+    assert to_linux(0) == EIO && to_linux(-5) == EIO && to_linux(9999) == EIO
+}

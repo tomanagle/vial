@@ -1,0 +1,151 @@
+namespace sharefs
+
+// What Linux and we say to each other: the protocol of FUSE, version 7, in the machine's own order of
+// bytes. Linux explains it in `include/uapi/linux/fuse.h`.
+
+const LOOKUP: u32 = 1
+const FORGET: u32 = 2
+const GETATTR: u32 = 3
+const SETATTR: u32 = 4
+const READLINK: u32 = 5
+const SYMLINK: u32 = 6
+const MKNOD: u32 = 8
+const MKDIR: u32 = 9
+const UNLINK: u32 = 10
+const RMDIR: u32 = 11
+const RENAME: u32 = 12
+const MAKE_LINK: u32 = 13
+const OPEN: u32 = 14
+const READ: u32 = 15
+const WRITE: u32 = 16
+const STATFS: u32 = 17
+const RELEASE: u32 = 18
+const FSYNC: u32 = 20
+const SETXATTR: u32 = 21
+const GETXATTR: u32 = 22
+const LISTXATTR: u32 = 23
+const REMOVEXATTR: u32 = 24
+const INIT: u32 = 26
+const OPENDIR: u32 = 27
+const READDIR: u32 = 28
+const RELEASEDIR: u32 = 29
+const FSYNCDIR: u32 = 30
+const CREATE: u32 = 35
+const DESTROY: u32 = 38
+const BATCH_FORGET: u32 = 42
+const FALLOCATE: u32 = 43
+const READDIRPLUS: u32 = 44
+const RENAME2: u32 = 45
+const LSEEK: u32 = 46
+const SYNCFS: u32 = 50
+
+const VERSION: u32 = 7
+const MINOR_VERSION: u32 = 45
+
+/// `open` empties the file by itself when asked to.
+const ATOMIC_TRUNCATE: u32 = 1 << 3
+const BIG_WRITES: u32 = 1 << 5
+/// Forget a file's content when its time or size has changed.
+const AUTO_INVALIDATE: u32 = 1 << 12
+const LIST_WITH_ATTRIBUTES: u32 = 1 << 13
+const PARALLEL_LISTS: u32 = 1 << 18
+const MANY_PAGES: u32 = 1 << 22
+const CACHE_LINKS: u32 = 1 << 23
+/// We say who may set the bits that lend rights, so Linux needn't ask before each write.
+const RIGHTS_ARE_OURS: u32 = 1 << 28
+const FEATURES: u32 = ATOMIC_TRUNCATE | BIG_WRITES | AUTO_INVALIDATE | LIST_WITH_ATTRIBUTES | PARALLEL_LISTS | MANY_PAGES | CACHE_LINKS | RIGHTS_ARE_OURS
+
+/// The most that one request can read or write, in Linux's pages. A queue has room for that and for
+/// what comes before it.
+const PAGES_MAX: u32 = 1024
+const PAGE: u32 = 4096
+
+/// What comes before a request and an answer.
+const REQUEST_HEAD: u64 = 40
+const ANSWER_HEAD: u64 = 16
+
+/// What Linux remembers about a file's content is still right when someone opens it, as long as its
+/// time and size are. Ours looks at those that come with the answer.
+const KEEP_CONTENT: u32 = 1 << 1
+
+const SET_MODE: u32 = 1 << 0
+const SET_SIZE: u32 = 1 << 3
+const SET_USED: u32 = 1 << 4
+const SET_CHANGED: u32 = 1 << 5
+const SET_USED_NOW: u32 = 1 << 7
+const SET_CHANGED_NOW: u32 = 1 << 8
+
+/// One request.
+struct Request {
+    kind: u32
+    node: u64
+    /// What it has to say, without a file's content.
+    body: std.bytes.Bytes
+}
+
+fn Request.u32_at(r: Request, at: u64) -> u32 { if at + 4 <= r.body.len() { std.bytes.load_u32_le(r.body.view_of(), at) } else { 0 } }
+fn Request.u64_at(r: Request, at: u64) -> u64 { if at + 8 <= r.body.len() { std.bytes.load_u64_le(r.body.view_of(), at) } else { 0 } }
+
+/// The text from `at` until a zero.
+fn Request.text(r: Request, at: u64) -> [u8] fails { std.os.Errno } {
+    let b = r.body.view_of()
+    let end = std.bytes.find_byte(b, std.num.min(at, b.len), b.len, 0)
+    if end == b.len { fail errno(EINVAL) }
+    b[at..end]
+}
+
+/// Whether it's about a file that Linux knows, and not about a name in a folder.
+fn Request.is_about_one(r: Request) -> bool {
+    r.kind is GETATTR | SETATTR | READLINK | OPEN | OPENDIR | GETXATTR | SETXATTR | LISTXATTR | REMOVEXATTR | STATFS
+}
+
+/// An attribute that no file has. Setting it on one to "1" is how Vial's engine asks to hear about changes to
+/// it, or to what's in it. "0" ends that.
+const WATCH: [u8; 18] = b"trusted.vial.watch"
+
+fn Request.is_about_watching(r: Request) -> bool { r.kind == SETXATTR && r.body.len() == 8 + WATCH.len + 2 && r.body.view_range(8, 8 + WATCH.len) == b"trusted.vial.watch" }
+
+/// How long Linux may believe what we said, in seconds and nanoseconds.
+@derive(Copy)
+struct Trust { seconds: u64, nanoseconds: u32 }
+
+/// Owners that Linux shows as whoever asks. The other one is the administrator.
+const YOU: u32 = 0x7ffffff0
+
+/// The last field has this when the one for devices says how often the file was changed. Linux compares that
+/// with how often it wrote to the file, to find out whether someone else did.
+const COUNTED: u32 = 4
+
+/// 88 bytes about a file.
+fn put_facts(mut out: std.bytes.Bytes, node: u64, f: Facts, me: u32) {
+    let owner = if f.owner == me { YOU } else { 0 }
+    for n in [node, f.size, f.blocks, f.used.seconds.cast_unsigned(), f.changed.seconds.cast_unsigned(), f.touched.seconds.cast_unsigned()] { out.push_u64_le(n) }
+    for n in [f.used.nanoseconds, f.changed.nanoseconds, f.touched.nanoseconds, f.mode, f.links, owner, owner, f.changes, PAGE, if f.counted { COUNTED } else { 0 }] { out.push_u32_le(n) }
+}
+
+/// 128 bytes about a file that was looked up by name.
+fn put_entry(mut out: std.bytes.Bytes, node: u64, f: Facts, me: u32, trust: Trust) {
+    for n in [node, 0, trust.seconds, trust.seconds] { out.push_u64_le(n) }
+    for _ in 0..2 { out.push_u32_le(trust.nanoseconds) }
+    put_facts(mut out, node, f, me)
+}
+
+/// 104 bytes about a file.
+fn put_attributes(mut out: std.bytes.Bytes, node: u64, f: Facts, me: u32, trust: Trust) {
+    out.push_u64_le(trust.seconds)
+    out.push_u32_le(trust.nanoseconds)
+    out.push_u32_le(0)
+    put_facts(mut out, node, f, me)
+}
+
+fn put_zeros(mut out: std.bytes.Bytes, count: u64) { out.resize(out.len() + count, 0) }
+
+/// The name in a line of a folder, which starts and ends at a multiple of 8. `next` is where to go on after it.
+fn put_name(mut out: std.bytes.Bytes, file: u64, next: u64, mode: u32, name: [u8]) {
+    out.push_u64_le(file)
+    out.push_u64_le(next)
+    out.push_u32_le(name.len.to_u32())
+    out.push_u32_le(mode >> 12)
+    out.push_bytes(name)
+    while out.len() % 8 != 0 { out.push_byte(0) }
+}

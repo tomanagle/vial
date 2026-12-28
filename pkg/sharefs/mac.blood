@@ -1,0 +1,322 @@
+namespace sharefs
+
+/// The calls that reach files on the Mac. Paths end with a zero.
+///
+/// macOS looks for the arguments of `open` and `fcntl` that can be left out on the stack, which is
+/// where they end up after eight others.
+pub shareable extern service Mac {
+    fn open(@ptr path: [u8], flags: i32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, mode: u64) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn fstat(fd: i32, @ptr mut to: [u8]) -> i32 fails { std.os.Errno } = "fstat"
+    fn lstat(@ptr path: [u8], @ptr mut to: [u8]) -> i32 fails { std.os.Errno } = "lstat"
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn truncate(@ptr path: [u8], size: i64) -> i32 fails { std.os.Errno } = "truncate"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    /// Seconds and nanoseconds of the last use, and then of the last change.
+    fn futimens(fd: i32, @ptr times: [i64]) -> i32 fails { std.os.Errno } = "futimens"
+    fn utimensat(at: i32, @ptr path: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn readlink(@ptr path: [u8], mut to: [u8]) -> i64 fails { std.os.Errno } = "readlink"
+    fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink"
+    fn linkat(from: i32, @ptr path: [u8], to: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn mkfifo(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+    fn rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn rename(from: i32, @ptr path: [u8], to: i32, @ptr name: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np"
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    /// Everything on a disk.
+    fn sync_volume(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "sync_volume_np"
+    fn disks(@ptr mut to: [u8], size: i32, how: i32) -> i32 fails { std.os.Errno } = "getfsstat"
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn control(fd: i32, command: i32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, @ptr argument: [i64]) -> i32 fails { std.os.Errno } = "fcntl"
+    fn path_of(fd: i32, command: i32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, @ptr mut to: [u8]) -> i32 fails { std.os.Errno } = "fcntl"
+    fn list(fd: i32, @ptr wanted: [u32], mut to: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+    fn about(@ptr path: [u8], @ptr wanted: [u32], mut to: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlist"
+    fn about_open(fd: i32, @ptr wanted: [u32], mut to: [u8], options: u64) -> i32 fails { std.os.Errno } = "fgetattrlist"
+    fn statfs(@ptr path: [u8], @ptr mut to: [u8]) -> i32 fails { std.os.Errno } = "statfs"
+    fn getxattr(@ptr path: [u8], @ptr name: [u8], mut to: [u8], position: u32, options: i32) -> i64 fails { std.os.Errno } = "getxattr"
+    fn setxattr(@ptr path: [u8], @ptr name: [u8], value: [u8], position: u32, options: i32) -> i32 fails { std.os.Errno } = "setxattr"
+    fn listxattr(@ptr path: [u8], mut to: [u8], options: i32) -> i64 fails { std.os.Errno } = "listxattr"
+    fn removexattr(@ptr path: [u8], @ptr name: [u8], options: i32) -> i32 fails { std.os.Errno } = "removexattr"
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, address: [u8]) -> i32 fails { std.os.Errno } = "bind"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn geteuid() -> u32 = "geteuid"
+    fn usleep(microseconds: u32) -> i32 = "usleep"
+}
+
+const HERE: i32 = -2
+const NO_FOLLOW: i32 = 0x20
+
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+const O_RDWR: i32 = 2
+const O_APPEND: i32 = 8
+const O_CREAT: i32 = 0x200
+const O_TRUNC: i32 = 0x400
+const O_EXCL: i32 = 0x800
+const O_NONBLOCK: i32 = 4
+const O_NOFOLLOW: i32 = 0x100
+const O_CLOEXEC: i32 = 0x1000000
+/// Not to read, only to know more about it.
+const O_EVTONLY: i32 = 0x8000
+
+fn open_file(path: [u8], flags: i32, mode: u32) -> i32 needs { Mac } fails { std.os.Errno } {
+    // Without the wait, a pipe or a device can't hold us up.
+    Mac.open(path, flags | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0, 0, 0, 0, mode.to_u64())?
+}
+
+/// The path that people know a file by.
+fn look_up_path(file: [u8]) -> str needs { Mac } fails { std.os.Errno } {
+    let fd = open_file(file, O_EVTONLY, 0)?
+    defer close(fd)
+    let to: [u8; 1024] = [0; 1024]
+    let get_path: i32 = 50
+    let _ = Mac.path_of(fd, get_path, 0, 0, 0, 0, 0, 0, mut to)?
+    let end = std.bytes.find_byte(to, 0, 1024, 0)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(to[0..end])
+    out.into_str_lossy()
+}
+
+fn close(fd: i32) needs { Mac } { let _ = Mac.close(fd) }
+
+/// Waits until the drive has all that's new about a file or folder for good. macOS's own `fsync` isn't enough: it leaves
+/// new names and a file's new size in the Mac's memory, and doesn't wait for the drive.
+fn save(fd: i32) needs { Mac } fails { std.os.Errno } {
+    let for_good: i32 = 51
+    let in_order: i32 = 85
+    // Not all kinds of disks can do both.
+    for way in [for_good, in_order] {
+        match (try Mac.control(fd, way, 0, 0, 0, 0, 0, 0, [0i64])) {
+            .Ok(_) => return
+            .Err(e) => if !(e.code is ENOTSUP | EINVAL | ENOTTY) { fail e }
+        }
+    }
+    let _ = Mac.fsync(fd)?
+}
+
+/// What macOS knows about a file.
+@derive(Eq)
+struct Facts {
+    device: u32
+    file: u64
+    /// With what kind of file it is.
+    mode: u32
+    links: u32
+    owner: u32
+    group: u32
+    size: u64
+    /// Of 512 bytes.
+    blocks: u64
+    used: Moment
+    /// When its content last changed.
+    changed: Moment
+    /// When anything about it last changed.
+    touched: Moment
+    /// Only known when someone looked at the file itself.
+    born: Moment
+    flags: u32
+    /// How often its content was changed. macOS adds one for each write by anyone, and says 0 while a
+    /// program has the file mapped to change it.
+    changes: u32
+    /// Whether `changes` is known. Not every look asks for it, and not every kind of disk counts.
+    counted: bool
+}
+
+@derive(Copy, Eq)
+struct Moment { seconds: i64, nanoseconds: u32 }
+
+const KIND: u32 = 0o170000
+const FOLDER: u32 = 0o040000
+const REGULAR: u32 = 0o100000
+const LINK: u32 = 0o120000
+const PIPE: u32 = 0o010000
+const SOCKET: u32 = 0o140000
+/// Its content is in the cloud, and reading it waits for a download.
+const ELSEWHERE: u32 = 0x40000000
+
+fn moment(b: [u8], at: u64) -> Moment {
+    Moment { seconds: std.bytes.load_u64_le(b, at).cast_signed(), nanoseconds: std.bytes.load_u32_le(b, at + 8) }
+}
+
+fn read_stat(b: [u8]) -> Facts {
+    let mode = as_shown(std.bytes.load_u16_le(b, 4).to_u32())
+    Facts {
+        device: std.bytes.load_u32_le(b, 0), file: std.bytes.load_u64_le(b, 8), mode
+        // The Mac counts what's in a folder, where Linux counts folders. 1 stands for no idea.
+        links: if mode & KIND == FOLDER { 1 } else { std.bytes.load_u16_le(b, 6).to_u32() }, owner: std.bytes.load_u32_le(b, 16), group: std.bytes.load_u32_le(b, 20)
+        size: std.bytes.load_u64_le(b, 96), blocks: std.bytes.load_u64_le(b, 104), used: moment(b, 32), changed: moment(b, 48)
+        touched: moment(b, 64), born: moment(b, 80), flags: std.bytes.load_u32_le(b, 116)
+        changes: 0, counted: false
+    }
+}
+
+/// Links have no rights of their own on Linux.
+priv fn as_shown(mode: u32) -> u32 { if mode & KIND == LINK { LINK | 0o777 } else { mode } }
+
+/// Doesn't follow a link at the end of `path`.
+fn look_at(path: [u8]) -> Facts needs { Mac } fails { std.os.Errno } {
+    let to: [u8; 144] = [0; 144]
+    let _ = Mac.lstat(path, mut to)?
+    read_stat(to)
+}
+
+fn look_at_open(fd: i32) -> Facts needs { Mac } fails { std.os.Errno } {
+    let to: [u8; 144] = [0; 144]
+    let _ = Mac.fstat(fd, mut to)?
+    read_stat(to)
+}
+
+/// Like `look_at`, but also counts the changes of a normal file. It takes a little longer.
+fn look_closely_at(path: [u8]) -> Facts needs { Mac } fails { std.os.Errno } {
+    let to: [u8; 128] = [0; 128]
+    let got = try Mac.about(path, CLOSELY, mut to, 1 | FIXED_PLACES | WITH_CHANGES)
+    if got is .Ok(_) && read_closely(to) is .Some(f) { f } else { look_at(path)? }
+}
+
+fn look_closely_at_open(fd: i32) -> Facts needs { Mac } fails { std.os.Errno } {
+    let to: [u8; 128] = [0; 128]
+    let got = try Mac.about_open(fd, CLOSELY, mut to, FIXED_PLACES | WITH_CHANGES)
+    if got is .Ok(_) && read_closely(to) is .Some(f) { f } else { look_at_open(fd)? }
+}
+
+/// Five sets of attributes, after how many sets there are.
+const CLOSELY: [u32; 6] = [5, 0x80000000 | 0x2 | 0x8 | 0x400 | 0x800 | 0x1000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 | 0x80000 | 0x2000000, 0, 0, 0x1 | 0x4 | 0x200, 0]
+const CHANGES: u32 = 0x80000
+/// Two attributes mean something else without this.
+const WITH_CHANGES: u64 = 0x20
+
+/// They come in the order of their bits, after their size and the 20 bytes that say which ones there are.
+priv fn read_closely(b: [u8]) -> Option<Facts> {
+    if kind_of(std.bytes.load_u32_le(b, 28)) != REGULAR { return .None }
+    .Some(Facts {
+        device: std.bytes.load_u32_le(b, 24), file: std.bytes.load_u64_le(b, 100), mode: REGULAR | std.bytes.load_u32_le(b, 88) & 0o7777
+        links: std.bytes.load_u32_le(b, 108), owner: std.bytes.load_u32_le(b, 80), group: std.bytes.load_u32_le(b, 84)
+        size: std.bytes.load_u64_le(b, 120), blocks: std.bytes.load_u64_le(b, 112) / 512, used: moment(b, 64), changed: moment(b, 32)
+        touched: moment(b, 48), born: Moment { seconds: 0, nanoseconds: 0 }, flags: std.bytes.load_u32_le(b, 92)
+        changes: std.bytes.load_u32_le(b, 96), counted: std.bytes.load_u32_le(b, 4) & CHANGES != 0
+    })
+}
+
+// What we ask of each entry of a folder: `struct attrlist`. The order of the answers is that of the
+// bits, except that errors come second.
+const RETURNED: u32 = 0x80000000
+const ERROR: u32 = 0x20000000
+const COMMON: u32 = 0x1 | 0x2 | 0x8 | 0x400 | 0x800 | 0x1000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 | 0x2000000
+const OF_FOLDERS: u32 = 0x1 | 0x4 | 0x20
+const OF_FILES: u32 = 0x1 | 0x4 | 0x200
+/// Leave room for what an entry doesn't have, so that everything is always at the same place.
+const FIXED_PLACES: u64 = 0x8
+
+/// Where things are in an entry, after its size and the 20 bytes that say what's in it.
+const AT_ERROR: u64 = 24
+const AT_NAME: u64 = 28
+const AT_DEVICE: u64 = 36
+const AT_KIND: u64 = 40
+const AT_CHANGED: u64 = 44
+const AT_TOUCHED: u64 = 60
+const AT_USED: u64 = 76
+const AT_OWNER: u64 = 92
+const AT_GROUP: u64 = 96
+const AT_MODE: u64 = 100
+const AT_FLAGS: u64 = 104
+const AT_FILE: u64 = 108
+const AT_LINKS: u64 = 116
+// The rest is different for folders and for files.
+const AT_MOUNT: u64 = 120
+const AT_FOLDER_SIZE: u64 = 124
+const AT_SPACE: u64 = 120
+const AT_SIZE: u64 = 128
+const ENTRY_MIN: u64 = 132
+
+/// An entry of a folder. Its name is a part of the bytes that it was read from.
+struct Entry {
+    name: u64
+    name_end: u64
+    facts: Facts
+    /// Another file system may be mounted there, so `facts` isn't what someone would see.
+    covered: bool
+}
+
+/// The entry at the start of `b`, unless it has none.
+fn read_entry(b: [u8]) -> Option<Entry> {
+    if b.len < ENTRY_MIN { return .None }
+    let name = AT_NAME + std.bytes.load_u32_le(b, AT_NAME).to_u64()
+    // Its length includes the zero at the end.
+    let name_end = name + std.bytes.load_u32_le(b, AT_NAME + 4).to_u64()
+    if name_end > b.len || name_end <= name + 1 { return .None }
+    let kind = kind_of(std.bytes.load_u32_le(b, AT_KIND))
+    let folder = kind == FOLDER
+    if !folder && b.len < AT_SIZE + 8 { return .None }
+    .Some(Entry {
+        name, name_end: name_end - 1
+        facts: Facts {
+            device: std.bytes.load_u32_le(b, AT_DEVICE), file: std.bytes.load_u64_le(b, AT_FILE)
+            mode: as_shown(kind | std.bytes.load_u32_le(b, AT_MODE) & 0o7777), links: if folder { 1 } else { std.bytes.load_u32_le(b, AT_LINKS) }
+            owner: std.bytes.load_u32_le(b, AT_OWNER), group: std.bytes.load_u32_le(b, AT_GROUP)
+            size: std.bytes.load_u64_le(b, if folder { AT_FOLDER_SIZE } else { AT_SIZE })
+            blocks: if folder { 0 } else { std.bytes.load_u64_le(b, AT_SPACE) / 512 }
+            used: moment(b, AT_USED), changed: moment(b, AT_CHANGED), touched: moment(b, AT_TOUCHED), born: Moment { seconds: 0, nanoseconds: 0 }
+            flags: std.bytes.load_u32_le(b, AT_FLAGS), changes: 0, counted: false
+        }
+        covered: std.bytes.load_u32_le(b, AT_ERROR) != 0 || folder && std.bytes.load_u32_le(b, AT_MOUNT) != 0
+    })
+}
+
+/// From the kernel's numbers for kinds of files to those in modes.
+priv fn kind_of(number: u32) -> u32 {
+    match number {
+        1 => REGULAR
+        2 => FOLDER
+        3 => 0o060000
+        4 => 0o020000
+        5 => LINK
+        6 => SOCKET
+        7 => PIPE
+        _ => 0
+    }
+}
+
+/// Linux's number for an error of macOS.
+fn to_linux(code: i32) -> i32 {
+    match code {
+        11 => 35
+        35 => 11
+        45 | 102 => 95
+        60 => 110
+        62 => 40
+        63 => 36
+        66 => 39
+        69 => 122
+        70 => 116
+        77 => 37
+        78 => 38
+        92 => 84
+        93 => 61
+        // The first ones are the same everywhere. The others are trouble that Linux programs don't
+        // expect from files.
+        _ => if code > 0 && code <= 34 { code } else { EIO }
+    }
+}
+
+/// All errors have the Mac's numbers until `to_linux`.
+fn errno(code: i32) -> std.os.Errno { std.os.Errno { code } }
+
+const EPERM: i32 = 1
+const ENOENT: i32 = 2
+const EIO: i32 = 5
+const EACCES: i32 = 13
+const EEXIST: i32 = 17
+const EXDEV: i32 = 18
+const EINVAL: i32 = 22
+const ENOTTY: i32 = 25
+const ENOSPC: i32 = 28
+const ERANGE: i32 = 34
+const ENOTSUP: i32 = 45
+/// The file isn't there anymore, though its name may be.
+const ESTALE: i32 = 70
+const ENOSYS: i32 = 78
+/// There's no such attribute.
+const ENOATTR: i32 = 93

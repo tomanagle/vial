@@ -1,0 +1,77 @@
+namespace sharefs
+
+priv fn at(seconds: i64) -> Moment { Moment { seconds, nanoseconds: 0 } }
+
+priv fn state(file: u64, size: u64, changed: i64, born: i64) -> Seen { Seen { file, size, changed: at(changed), touched: at(changed), born: at(born) } }
+
+/// What macOS says about file 7. We look since 100.
+priv fn told(flags: u32, now: Option<Seen>, seen: Option<Seen>, elsewhere: bool) -> u32 {
+    what_happened(Event { flags, file: 7, path: "/a/b" }, now, seen, elsewhere, at(100))
+}
+
+test "a new file is new only once" {
+    let now = state(7, 0, 105, 105)
+    assert told(EVENT_CREATED, .Some(now), .None, false) == NEWS_CREATED
+    assert told(EVENT_CREATED | EVENT_MODIFIED, .Some(now), .None, false) == NEWS_CREATED | NEWS_CONTENT
+    // macOS doesn't always say that it's new, or that something was written.
+    assert told(0x8000, .Some(state(7, 9, 105, 105)), .None, false) == NEWS_CREATED | NEWS_CONTENT
+    // It repeats itself.
+    assert told(EVENT_CREATED | EVENT_MODIFIED, .Some(now), .Some(now), false) == 0
+    assert told(EVENT_CREATED | EVENT_MODIFIED, .Some(state(7, 0, 106, 105)), .Some(now), false) == NEWS_CONTENT
+    // This one is from before we looked.
+    assert told(EVENT_CREATED | EVENT_MODIFIED, .Some(state(7, 9, 106, 90)), .None, false) == NEWS_CONTENT
+    assert told(EVENT_CREATED | EVENT_LINK, .Some(state(7, 9, 90, 90)), .None, false) == NEWS_CREATED
+}
+
+test "only the content of files changes" {
+    let old = state(7, 9, 105, 90)
+    let touched = Seen { touched: at(107), ..old }
+    assert told(0x400, .Some(touched), .Some(old), false) == NEWS_ATTRIBUTES
+    assert told(0x400, .Some(touched), .None, false) == NEWS_ATTRIBUTES
+    assert told(EVENT_FOLDER, .Some(state(7, 9, 107, 90)), .Some(old), false) == 0
+    assert told(EVENT_FOLDER | EVENT_CREATED, .Some(state(7, 96, 107, 107)), .None, false) == NEWS_CREATED
+    assert told(EVENT_SYMLINK | EVENT_CREATED, .Some(state(7, 5, 107, 107)), .None, false) == NEWS_CREATED
+}
+
+test "moved and deleted files" {
+    let now = state(7, 9, 90, 90)
+    assert told(EVENT_RENAMED, .Some(now), .None, false) == NEWS_MOVED_HERE
+    assert told(EVENT_RENAMED, .None, .Some(now), true) == NEWS_MOVED_AWAY | NEWS_HAS_MOVED
+    assert told(0x200, .None, .Some(now), false) == NEWS_DELETED | NEWS_GONE
+    // It still has another name.
+    assert told(0x200 | EVENT_LINK, .None, .Some(now), true) == NEWS_DELETED
+    // There's another file by now, which has its own event.
+    assert told(EVENT_RENAMED | EVENT_CREATED, .Some(state(8, 1, 105, 105)), .Some(now), false) == 0
+}
+
+test "both halves of a move have the same number" {
+    let out = std.bytes.Bytes.new()
+    News { folder: 3, file: 1 << 40 | 6, name: "new", what: NEWS_MOVED_HERE }.write(mut out)
+    let b = out.view_of()
+    assert std.bytes.load_u64_le(b, 0) == 3 && std.bytes.load_u64_le(b, 8) == 1 << 40 | 6
+    assert std.bytes.load_u32_le(b, 16) == NEWS_MOVED_HERE && std.bytes.load_u32_le(b, 20) == 7 && std.bytes.load_u32_le(b, 24) == 3
+    assert b[28..32] == b"new\0"
+    News { folder: 3, file: 6, name: "new", what: NEWS_CONTENT }.write(mut out)
+    assert std.bytes.load_u32_le(out.view_of(), 20) == 0
+}
+
+test "looking through a folder finds what macOS didn't tell" {
+    provide { Mac, std.sys.Host } {
+        let folder = make_folder("look")
+        defer remove_folder(folder)
+        for name in ["same", "changed", "gone"] { std.sys.write_text("$folder/$name", "old")? }
+        std.sys.Fs.make_dir_all("$folder/sub")?
+        let seen: Map<str, Seen> = Map.new()
+        for name in ["same", "changed", "gone", "sub"] { let _ = seen.insert("$folder/$name", look_at(ended("$folder/$name").view_of())?.seen()) }
+        let _ = Mac.usleep(20000)
+        let new = std.time.wall_ns()
+        std.sys.write_text("$folder/changed", "longer")?
+        std.sys.write_text("$folder/sub/new", "x")?
+        std.sys.Fs.remove("$folder/gone")?
+        let found = look_through(folder, seen, Moment { seconds: new / SECOND, nanoseconds: (new % SECOND).to_u32() })
+        let names: Vec<str> = []
+        for e in found { names.push("${e.path[folder.len()..e.path.len]} ${e.flags}") }
+        std.slice.sort(mut names)
+        assert names == ["/changed $EVENT_RENAMED", "/gone $EVENT_RENAMED", "/sub $EVENT_RENAMED", "/sub/new $EVENT_CREATED"]
+    }
+}

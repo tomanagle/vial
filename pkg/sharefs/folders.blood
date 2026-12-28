@@ -1,0 +1,165 @@
+namespace sharefs
+
+/// Folders that programs in the VM are reading. Each sees what was there when it started, even if the
+/// folder changes meanwhile.
+linear struct Listings {
+    parts: Vec<std.sync.Mutex<Vec<Listing>>>
+    /// Held while reading a folder, since its descriptor can only be at one place.
+    turns: Vec<std.sync.Mutex<bool>>
+    next: std.sync.Atomic<u64>
+}
+
+struct Listing {
+    taken: bool
+    /// Linux started to read it. When it goes back to the start, it wants to see what's new.
+    started: bool
+    lines: Lines
+}
+
+/// A folder in the form that Linux wants it: each line is 128 bytes about the file, and then its name.
+struct Lines {
+    bytes: std.bytes.Bytes
+    /// Where each line ends.
+    ends: Vec<u64>
+}
+
+/// What a line has before the name and its other details.
+const LINE_HEAD: u64 = 128
+
+fn Lines.new() -> Lines { Lines { bytes: std.bytes.Bytes.new(), ends: [] } }
+
+fn Listings.new() -> Listings {
+    let parts = Vec.new_linear<std.sync.Mutex<Vec<Listing>>>()
+    let turns = Vec.new_linear<std.sync.Mutex<bool>>()
+    for _ in 0..PARTS {
+        let none: Vec<Listing> = []
+        parts.push_linear(std.sync.Mutex.new(move none))
+        turns.push_linear(std.sync.Mutex.new(false))
+    }
+    Listings { parts: move parts, turns: move turns, next: std.sync.Atomic.new(0) }
+}
+
+fn Listings.free(move l: Listings) {
+    let Listings { parts, turns, .. } = move l
+    parts.drain_with { move p => let _ = std.sync.Mutex.into_inner(move p) }
+    turns.drain_with { move t => let _ = std.sync.Mutex.into_inner(move t) }
+}
+
+/// Keeps a listing until `remove`, and returns its number.
+fn Listings.add(l: Listings, move lines: Lines) -> u64 {
+    let part = l.next.fetch_add(1, .Relaxed) % PARTS
+    let place = l.parts[part].with { mut p =>
+        let at: u64 = 0
+        while at < p.len() && p[at].taken { at += 1 }
+        let fresh = Listing { taken: true, started: false, lines: move lines }
+        if at < p.len() { p[at] = move fresh } else { p.push(move fresh) }
+        at
+    }
+    place * PARTS + part
+}
+
+fn Listings.remove(l: Listings, handle: u64) {
+    l.parts[handle % PARTS].with { mut p =>
+        let at = handle / PARTS
+        if at < p.len() { p[at] = Listing { taken: false, started: false, lines: Lines.new() } }
+    }
+}
+
+fn Listings.clear(l: Listings) { for i in 0..PARTS { l.parts[i].with { mut p => p.clear() } } }
+
+/// Reads a folder from the Mac.
+fn Server.read_folder(s: Server, node: u64) -> Lines needs { Mac } fails { std.os.Errno } {
+    let folder = s.use(node, false) ?? s.open.add(node, open_file(s.nodes.path(node, []).view_of(), O_RDONLY, 0)?, false, 0)
+    let got = s.listings.turns[node % PARTS].with { mut _turn => try s.read_lines(node, folder.fd) }
+    s.open.leave(node)
+    match move got {
+        .Ok(lines) => lines
+        .Err(e) => fail e
+    }
+}
+
+priv fn Server.read_lines(s: Server, node: u64, fd: i32) -> Lines needs { Mac } fails { std.os.Errno } {
+    let out = Lines.new()
+    // Linux knows more about these than we do, and doesn't want to hear about them.
+    s.put_line(mut out, 0, node, .None, b".")
+    s.put_line(mut out, 0, node, .None, b"..")
+    let _ = Mac.lseek(fd, 0, 0)?
+    let part = std.bytes.Bytes.zeroed(LIST_SIZE)
+    let entries: Vec<Entry> = []
+    while next_entries(fd, mut part, mut entries)? {
+        for e in entries {
+            let name = part.view_range(e.name, e.name_end)
+            // Linux asks for the rest by itself where we don't know. Apple hides where the parts of `/` are.
+            let known = !e.covered && node != ROOT && !s.may_ask(node, name)
+            s.put_line(mut out, if known { s.nodes.name_of(e.facts, node, name) } else { 0 }, e.facts.file, .Some(e.facts), name)
+        }
+    }
+    out
+}
+
+const LIST_SIZE: u64 = 65536
+
+/// Reads more of a folder. The names are in `part`, which has `LIST_SIZE` bytes. False at the end.
+fn next_entries(fd: i32, mut part: std.bytes.Bytes, mut out: Vec<Entry>) -> bool needs { Mac } fails { std.os.Errno } {
+    // Five sets of attributes, after how many sets there are.
+    let wanted: [u32; 6] = [5, COMMON | RETURNED | ERROR, 0, OF_FOLDERS, OF_FILES, 0]
+    out.clear()
+    let count = Mac.list(fd, wanted, mut part.slice_mut(0, LIST_SIZE), FIXED_PLACES)?
+    let at: u64 = 0
+    for _ in 0..count {
+        if at + 4 > LIST_SIZE { break }
+        let end = at + std.bytes.load_u32_le(part.view_of(), at).to_u64()
+        if end <= at || end > LIST_SIZE { break }
+        let start = at
+        at = end
+        let e = read_entry(part.view_range(start, end)) ?? continue
+        e.name += start
+        e.name_end += start
+        out.push(e)
+    }
+    count > 0
+}
+
+priv fn Server.put_line(s: Server, mut out: Lines, node: u64, file: u64, facts: Option<Facts>, name: [u8]) {
+    match facts {
+        .Some(f) => if node != 0 { put_entry(mut out.bytes, node, f, s.me, s.trust) } else { put_zeros(mut out.bytes, LINE_HEAD) }
+        .None => put_zeros(mut out.bytes, LINE_HEAD)
+    }
+    let mode = match facts {
+        .Some(f) => f.mode
+        .None => FOLDER
+    }
+    put_name(mut out.bytes, if node == 0 { file } else { node }, out.ends.len() + 1, mode, name)
+    out.ends.push(out.bytes.len())
+}
+
+/// Fills `out` with lines, starting after `from` of them. With `full`, each has what Linux would
+/// otherwise ask next.
+fn Server.list(s: Server, node: u64, handle: u64, from: u64, size: u64, full: bool, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let part = handle % PARTS
+    let place = handle / PARTS
+    let again = from == 0 && s.listings.parts[part].with { mut p => place < p.len() && p[place].started }
+    if again {
+        let lines = s.read_folder(node)?
+        s.listings.parts[part].with { mut p => p[place] = Listing { taken: true, started: false, lines: move lines } }
+    }
+    s.listings.parts[part].with { mut p =>
+        if place >= p.len() { return }
+        p[place].started = true
+        let lines = p[place].lines
+        let start = if from == 0 { 0 } else if from <= lines.ends.len() { lines.ends[from - 1] } else { return }
+        if full {
+            let last = from
+            while last < lines.ends.len() && lines.ends[last] - start <= size { last += 1 }
+            if last > from { out.push_bytes(lines.bytes.view_range(start, lines.ends[last - 1])) }
+            return
+        }
+        let begin = start
+        for n in from..lines.ends.len() {
+            let line = lines.bytes.view_range(begin + LINE_HEAD, lines.ends[n])
+            begin = lines.ends[n]
+            if line.len > size - std.num.min(size, out.len() - ANSWER_HEAD) { return }
+            out.push_bytes(line)
+        }
+    }
+}

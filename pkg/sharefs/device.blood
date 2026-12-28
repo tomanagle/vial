@@ -1,0 +1,449 @@
+namespace sharefs
+
+/// The Mac's files as a virtio file system. For most requests, a CPU of the machine makes a `call` and gets
+/// the answer with it. Everything can also go through queues, of which each CPU has one. It answers what the
+/// guest puts there right away, on the way through `write`. That's faster than waking another thread. Only
+/// what may take long goes to the threads that run `serve`.
+pub linear struct Share {
+    priv device: virtio.Device
+    priv lanes: Vec<Lane>
+    priv server: Server
+    priv jobs: std.sync.Mutex<Vec<Job>>
+    priv bell: std.sync.Semaphore
+    /// How many jobs there are that the guest hasn't got its answer to.
+    priv unfinished: std.sync.Atomic<u64>
+    priv closing: std.sync.Atomic<bool>
+    priv watcher: Watcher
+    /// News that Linux has no room for yet.
+    priv news: std.sync.Mutex<std.VecDeque<News>>
+}
+
+/// One queue.
+linear struct Lane {
+    /// How often the guest rang since someone began to answer. 0 when nobody does.
+    rings: std.sync.Atomic<u64>
+    work: std.sync.Mutex<Work>
+}
+
+struct Work {
+    queue: virtio.Queue
+    /// Used again and again, so that most requests need no new memory.
+    job: Job
+}
+
+/// A request, and room for what goes with it.
+struct Job {
+    lane: u64
+    chain: virtio.Chain
+    head: std.bytes.Bytes
+    request: Request
+    /// The file that it reads or writes.
+    file: OpenFile
+    answer: std.bytes.Bytes
+}
+
+const FILE_SYSTEM_DEVICE: u32 = 26
+/// Linux puts no more pages in one request than there are entries in a queue.
+const ENTRIES: u16 = 1024
+/// Longer requests would be nonsense, unless they carry the content of a file.
+const BODY_MAX: u64 = 1 << 17
+/// Reads and writes start with this many bytes about what they want.
+const CONTENT_HEAD: u64 = 40
+const TIDY_SECONDS: i64 = 5
+
+fn Job.new(lane: u64) -> Job {
+    Job {
+        lane, chain: virtio.Chain {}, head: std.bytes.Bytes.new()
+        request: Request { kind: 0, node: 0, body: std.bytes.Bytes.new() }, file: NOT_OPEN, answer: std.bytes.Bytes.new()
+    }
+}
+
+/// The guest mounts it by `name`. `cpus` is how many queues it needs.
+pub fn Share.new(line: u32, name: str, cpus: u64) -> Share needs { Mac, Events } fails { std.os.Errno } {
+    let main = look_at(b"/\0")?.device
+    let config = std.bytes.Bytes.zeroed(40)
+    config.copy_from_str(0, name, 0, std.num.min(name.len, 36))
+    config.put_u32_le(36, cpus.to_u32())
+    // Linux says what's urgent through the first queue. Ours has nothing like that, and gets news there.
+    let lanes = Vec.new_linear<Lane>()
+    for i in 0..cpus + 1 {
+        lanes.push_linear(Lane { rings: std.sync.Atomic.new(0u64), work: std.sync.Mutex.new(Work { queue: virtio.Queue.closed(), job: Job.new(i) }) })
+    }
+    let none: Vec<Job> = []
+    let no_news: std.VecDeque<News> = std.VecDeque.new()
+    Share {
+        // Without the event index, the guest always rings, even when it does so while we answer.
+        device: virtio.Device.new(FILE_SYSTEM_DEVICE, line, 0, cpus + 1, ENTRIES, move config)
+        lanes: move lanes
+        server: Server.new(main)
+        jobs: std.sync.Mutex.new(move none)
+        bell: std.sync.Semaphore.new(0)
+        unfinished: std.sync.Atomic.new(0u64)
+        closing: std.sync.Atomic.new(false)
+        watcher: Watcher.new()
+        news: std.sync.Mutex.new(move no_news)
+    }
+}
+
+pub fn Share.free(move s: Share) needs { Mac, Events } {
+    let Share { device, lanes, server, jobs, watcher, news, .. } = move s
+    watcher.free()
+    device.free()
+    lanes.drain_with { move l =>
+        let Lane { work, .. } = move l
+        let _ = std.sync.Mutex.into_inner(move work)
+    }
+    server.free()
+    let _ = std.sync.Mutex.into_inner(move jobs)
+    let _ = std.sync.Mutex.into_inner(move news)
+}
+
+pub fn Share.read(s: Share, offset: u64, size: u32) -> u64 { s.device.read(offset, size) }
+
+pub fn Share.write(s: Share, offset: u64, value: u32) needs { bus.Ram, bus.Irq, Mac } {
+    if offset == virtio.NOTIFY {
+        if value == 0 { s.send_news() } else if value.to_u64() < s.lanes.len() { s.answer_lane(value.to_u64()) }
+        return
+    }
+    match s.device.write(offset, value) {
+        .Nothing => {}
+        .Wake => for i in 0..s.lanes.len() { s.lanes[i].work.with { mut w => w.queue = s.device.queue(i) } }
+        .Retire => {
+            for i in 0..s.lanes.len() { s.lanes[i].work.with { mut w => w.queue = virtio.Queue.closed() } }
+            // The guest can use its memory for something else afterwards.
+            while s.unfinished.load(.SeqCst) != 0 { let _ = Mac.usleep(200) }
+            s.server.reset()
+            s.device.release()
+            s.device.wait_until_idle()
+        }
+    }
+}
+
+/// Whether the caller has to answer.
+priv fn Lane.ring(l: Lane) -> bool { l.rings.fetch_add(1, .AcqRel) == 0 }
+
+/// Stops answering, unless the guest rang more than `seen` times. Then it returns how often.
+priv fn Lane.rest(l: Lane, seen: u64) -> u64 {
+    let (now, done) = l.rings.compare_exchange(seen, 0, .AcqRel, .Acquire)
+    if done { 0 } else { now }
+}
+
+/// Answers what's waiting in a queue. When another CPU is at it already, it also does what's new.
+priv fn Share.answer_lane(s: Share, index: u64) needs { bus.Ram, bus.Irq, Mac } {
+    if !s.lanes[index].ring() { return }
+    let seen: u64 = 1
+    loop {
+        s.lanes[index].work.with { mut w =>
+            while w.queue.pop(mut w.job.chain) {
+                if !s.begin(mut w.job) {
+                    w.queue.push(w.job.chain.head, 0)
+                } else if s.server.takes_long(w.job) {
+                    s.put_off(std.mem.replace(mut w.job, Job.new(index)))
+                } else {
+                    let written = s.finish(mut w.job)
+                    w.queue.push(w.job.chain.head, written)
+                }
+            }
+            if w.queue.should_interrupt() { s.device.interrupt() }
+        }
+        seen = s.lanes[index].rest(seen)
+        if seen == 0 { return }
+    }
+}
+
+/// What a CPU needs for its calls. They all go through one page of the guest's memory.
+pub struct Call {
+    priv page: u64
+    priv head: std.bytes.Bytes
+    priv job: Job
+}
+
+// What's in the page: the request, the answer, and where the content of files is.
+const CALL_ANSWER: u64 = 1536
+const CALL_PIECES: u64 = 3072
+const PIECES_MAX: u64 = 64
+const PIECE_SIZE: u64 = 16
+/// Most requests aren't longer.
+const CALL_HEAD: u64 = 128
+/// Where Linux would say who asks, a call has how many pieces there are, and whether they're for the answer.
+const AT_PIECES: u64 = 24
+const AT_DIRECTION: u64 = 28
+
+pub fn Call.new() -> Call { Call { page: 0, head: std.bytes.Bytes.zeroed(CALL_HEAD), job: Job.new(0) } }
+
+/// The CPU's calls are going to be at this address.
+pub fn Call.use_page(mut c: Call, page: u64) { c.page = page }
+
+/// The CPU has a request, and waits for the answer. When there's none, the request has to go through a queue.
+pub fn Share.call(s: Share, mut c: Call) needs { bus.Ram, Mac } {
+    if !c.take() { return }
+    s.find_file(mut c.job)
+    // Nothing is done before `finish`, so it can still go the other way.
+    if !s.server.takes_long(c.job) { let _ = s.finish(mut c.job) }
+}
+
+/// Reads the request of a call.
+priv fn Call.take(mut c: Call) -> bool needs { bus.Ram } {
+    if (try bus.Ram.copy_out(c.page, mut c.head.slice_mut(0, CALL_HEAD))) is .Err(_) { return false }
+    let size = std.bytes.load_u32_le(c.head.view_of(), 0).to_u64()
+    let count = std.bytes.load_u32_le(c.head.view_of(), AT_PIECES).to_u64()
+    let for_answer = std.bytes.load_u32_le(c.head.view_of(), AT_DIRECTION) != 0
+    if size < REQUEST_HEAD || size > CALL_ANSWER || count > PIECES_MAX { return false }
+    c.job.request.kind = std.bytes.load_u32_le(c.head.view_of(), 4)
+    c.job.request.node = std.bytes.load_u64_le(c.head.view_of(), 16)
+    c.job.request.body.clear()
+    c.job.request.body.push_bytes(c.head.view_range(REQUEST_HEAD, std.num.min(size, CALL_HEAD)))
+    c.job.chain.readable.clear()
+    c.job.chain.writable.clear()
+    if size > CALL_HEAD {
+        c.job.chain.readable.push(bus.Span { at: c.page + CALL_HEAD, len: size - CALL_HEAD })
+        if !virtio.append_front(mut c.job.chain.readable, mut c.job.request.body, size - CALL_HEAD) { return false }
+    }
+    c.job.chain.writable.push(bus.Span { at: c.page + CALL_ANSWER, len: if for_answer { ANSWER_HEAD } else { CALL_PIECES - CALL_ANSWER } })
+    if count == 0 { return true }
+    let pieces: [u8; 1024] = [0; 1024]
+    if (try bus.Ram.copy_out(c.page + CALL_PIECES, mut pieces[0..count * PIECE_SIZE])) is .Err(_) { return false }
+    for n in 0..count {
+        let piece = bus.Span { at: std.bytes.load_u64_le(pieces, n * PIECE_SIZE), len: std.bytes.load_u64_le(pieces, n * PIECE_SIZE + 8) }
+        if for_answer { c.job.chain.writable.push(piece) } else { c.job.chain.readable.push(piece) }
+    }
+    true
+}
+
+priv fn Share.put_off(s: Share, move job: Job) {
+    let _ = s.unfinished.fetch_add(1, .SeqCst)
+    s.jobs.with { mut j =>
+        let last = move job
+        j.push(move last)
+    }
+    s.bell.release(1)
+}
+
+/// Answers what may take long, until `close`. Several threads can do it, and one of them `tidies` from
+/// time to time.
+pub fn Share.serve(s: Share, tidies: bool) needs { bus.Ram, bus.Irq, Mac, Events, std.sys.Clock } {
+    loop {
+        if !tidies {
+            s.bell.acquire(1)
+        } else if !s.bell.acquire_timeout(1, std.time.seconds(TIDY_SECONDS)) {
+            s.server.tidy()
+            continue
+        }
+        if s.closing.load(.SeqCst) { return }
+        s.do_next_job()
+    }
+}
+
+fn Share.do_next_job(s: Share) needs { bus.Ram, bus.Irq, Mac, Events, std.sys.Clock } {
+    let next = s.jobs.with { mut j => (try j.remove(0)).ok() }
+    let job = match move next {
+        .Some(j) => j
+        .None => return
+    }
+    let written = if job.request.is_about_watching() { s.finish_watch(mut job) } else { s.finish(mut job) }
+    s.lanes[job.lane].work.with { mut w => w.queue.push(job.chain.head, written) }
+    // The guest only looks by itself for what's answered right away.
+    s.device.interrupt()
+    let _ = s.unfinished.fetch_sub(1, .SeqCst)
+}
+
+/// Tells Linux what happens to the files that containers use, until `close`. It takes one thread.
+pub fn Share.watch(s: Share) needs { bus.Ram, bus.Irq, Mac, Events, std.sys.Clock } {
+    let seen: Map<str, Seen> = Map.new()
+    // Folders where we have to look by ourselves, once it's quiet or after a second.
+    let lost: Map<str, bool> = Map.new()
+    let since: i64 = 0
+    while !s.closing.load(.SeqCst) {
+        let events = s.watcher.wait(if lost.is_empty() { LONGEST_WAIT } else { SHORT_WAIT })
+        for e in events {
+            if e.flags & EVENT_LOST == 0 {
+                s.tell(e, mut seen)
+            } else {
+                if lost.is_empty() { since = std.time.wall_ns() }
+                lost.insert(e.path.clone(), true)
+            }
+        }
+        if !lost.is_empty() && (events.is_empty() || std.time.wall_ns() - since > SECOND) {
+            for folder in lost.keys() {
+                for e in look_through(folder, seen, s.news_start(folder)) { s.tell(e, mut seen) }
+            }
+            lost.clear()
+        }
+        s.send_news()
+    }
+}
+
+/// Nanoseconds.
+const SECOND: i64 = 1000000000
+
+/// Files from before this aren't new.
+priv fn Share.news_start(s: Share, path: str) -> Moment needs { std.sys.Clock } {
+    let at = std.num.max(s.watcher.since(path), std.time.wall_ns() - RECENT * SECOND)
+    Moment { seconds: at / SECOND, nanoseconds: (at % SECOND).to_u32() }
+}
+
+priv fn Share.tell(s: Share, e: Event, mut seen: Map<str, Seen>) needs { bus.Ram, bus.Irq, Mac, std.sys.Clock } {
+    let news = s.server.explain(e, mut seen, s.news_start(e.path)) ?? return
+    let count = s.news.with { mut all =>
+        all.push_back(news.clone())
+        all.len()
+    }
+    if count < NEWS_BATCH { return }
+    s.send_news()
+    // Linux takes them quickly, unless it stopped.
+    for _ in 0..1000 {
+        let waiting = s.news.with { mut all => all.len() }
+        if waiting < NEWS_MAX { return }
+        let _ = Mac.usleep(1000)
+    }
+    s.news.with { mut all => all.clear() }
+}
+
+const NEWS_BATCH: u64 = 32
+const NEWS_MAX: u64 = 4096
+
+/// Gives Linux as much as it has room for. It rings when it has more.
+priv fn Share.send_news(s: Share) needs { bus.Ram, bus.Irq } {
+    let sent = s.lanes[0].work.with { mut w => s.news.with { mut all =>
+        let any = false
+        while !all.is_empty() && w.queue.pop(mut w.job.chain) {
+            let n = all.pop_front() ?? break
+            n.write(mut w.job.answer)
+            let fits = virtio.fill_front(w.job.chain.writable.view_of(), w.job.answer.view_of())
+            w.queue.push(w.job.chain.head, if fits { w.job.answer.len().to_u32() } else { 0 })
+            any = true
+        }
+        any
+    } }
+    if sent { s.device.interrupt() }
+}
+
+/// Makes `serve` return, in `threads` of them, and `watch`.
+pub fn Share.close(s: Share, threads: u64) needs { Events } {
+    // Whoever wakes up looks at this first, and would go back to sleep for good.
+    s.closing.store(true, .SeqCst)
+    s.watcher.close()
+    s.bell.release(threads)
+}
+
+/// Reads what a request says. False when it needs no answer.
+priv fn Share.begin(s: Share, mut j: Job) -> bool needs { bus.Ram } {
+    if !virtio.take_front(mut j.chain.readable, mut j.head, REQUEST_HEAD) { return false }
+    j.request.kind = std.bytes.load_u32_le(j.head.view_of(), 4)
+    j.request.node = std.bytes.load_u64_le(j.head.view_of(), 16)
+    if j.request.kind == FORGET || j.request.kind == BATCH_FORGET { return false }
+    let size = virtio.total(j.chain.readable.view_of())
+    let wanted = if j.request.kind == READ || j.request.kind == WRITE { CONTENT_HEAD } else { size }
+    // Without its body, nothing is where it should be, so it fails by itself.
+    if wanted > BODY_MAX || !virtio.take_front(mut j.chain.readable, mut j.request.body, wanted) { j.request.body.clear() }
+    s.find_file(mut j)
+    true
+}
+
+/// Finds the file that a request reads or writes. For a write, only its content is left in `readable`.
+priv fn Share.find_file(s: Share, mut j: Job) {
+    j.file = match j.request.kind {
+        READ | WRITE => s.server.open.find(j.request.node) ?? NOT_OPEN
+        _ => NOT_OPEN
+    }
+}
+
+/// Begins to look for what happens to a file or in a folder, or ends that. Vial's engine asks for it when
+/// a container starts that uses it, and when that ends.
+priv fn Share.finish_watch(s: Share, mut j: Job) -> u32 needs { bus.Ram, Mac, Events, std.sys.Clock } {
+    let unique = std.bytes.load_u64_le(j.head.view_of(), 8)
+    let got = try look_up_path(s.server.nodes.path(j.request.node, []).view_of())
+    match got {
+        .Ok(path) => if j.request.body.view_of()[j.request.body.len() - 1] == '1' { s.watcher.add(path) } else { s.watcher.remove(path) }
+        .Err(_) => {}
+    }
+    let code = match got {
+        .Ok(_) => 0i32
+        .Err(e) => to_linux(e.code)
+    }
+    put_head(mut j.answer, ANSWER_HEAD, code, unique)
+    if virtio.fill_front(j.chain.writable.view_of(), j.answer.view_of()) { ANSWER_HEAD.to_u32() } else { 0 }
+}
+
+/// Carries out a request, and returns how many bytes it wrote to the guest.
+priv fn Share.finish(s: Share, mut j: Job) -> u32 needs { bus.Ram, Mac } {
+    let unique = if j.head.is_empty() { 0 } else { std.bytes.load_u64_le(j.head.view_of(), 8) }
+    if j.request.kind == READ {
+        let at = if j.chain.writable.is_empty() { return 0 } else { j.chain.writable[0] }
+        if at.len < ANSWER_HEAD || !virtio.skip_front(mut j.chain.writable, ANSWER_HEAD) { return 0 }
+        let got = try s.server.read_content(j.file, j.request, j.chain.writable.view_of())
+        let (size, code) = match got {
+            .Ok(n) => (n, 0i32)
+            .Err(e) => (0u64, to_linux(e.code))
+        }
+        put_head(mut j.answer, ANSWER_HEAD + size, code, unique)
+        return if virtio.fill_front([bus.Span { at: at.at, len: ANSWER_HEAD }], j.answer.view_of()) { (ANSWER_HEAD + size).to_u32() } else { 0 }
+    }
+    put_head(mut j.answer, 0, 0, unique)
+    let got: Result<(), std.os.Errno> = if j.request.kind == WRITE {
+        try s.server.write_content(j.file, j.request, j.chain.readable.view_of(), mut j.answer)
+    } else {
+        try s.server.answer(j.request, mut j.answer)
+    }
+    let code = match got {
+        .Ok(_) => if j.answer.len() <= virtio.total(j.chain.writable.view_of()) { 0i32 } else { EIO }
+        // Linux knew it by a name that may lead to another file by now, so it looks again.
+        .Err(e) => to_linux(if e.code == ENOENT && j.request.is_about_one() { ESTALE } else { e.code })
+    }
+    if code != 0 { put_head(mut j.answer, ANSWER_HEAD, code, unique) } else { j.answer.put_u32_le(0, j.answer.len().to_u32()) }
+    if virtio.fill_front(j.chain.writable.view_of(), j.answer.view_of()) { j.answer.len().to_u32() } else { 0 }
+}
+
+/// What every answer starts with.
+priv fn put_head(mut out: std.bytes.Bytes, size: u64, code: i32, unique: u64) {
+    out.clear()
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le((-code).cast_unsigned())
+    out.push_u64_le(unique)
+}
+
+/// Whether a CPU has better things to do than to wait for the answer.
+priv fn Server.takes_long(s: Server, j: Job) -> bool {
+    let r = j.request
+    if s.nodes.is_far(r.node) || r.is_about_watching() { return true }
+    match r.kind {
+        LOOKUP => (try r.text(0)) is .Ok(name) && s.may_ask(r.node, name)
+        READ | WRITE => j.file.slow
+        // It's up to the drive, and while this CPU waits, all others may have to wait for it.
+        FSYNC | FSYNCDIR | SYNCFS => true
+        _ => false
+    }
+}
+
+/// Reads a part of a file into `to`.
+priv fn Server.read_content(s: Server, f: OpenFile, r: Request, to: [bus.Span]) -> u64 needs { bus.Ram, Mac } fails { std.os.Errno } {
+    if f.fd == CLOSED { fail errno(EIO) }
+    let fd = if f.fd == PROMISED { s.keep_promise(r.node)? } else { f.fd }
+    moved_bytes(try bus.Ram.file_read(fd, r.u64_at(8), to))?
+}
+
+/// Linux wants to know what the file is like now.
+const TELL: u32 = 0x80000000
+
+priv fn Server.write_content(s: Server, f: OpenFile, r: Request, from: [bus.Span], mut out: std.bytes.Bytes) needs { bus.Ram, Mac } fails { std.os.Errno } {
+    if f.fd < 0 { fail errno(EIO) }
+    // A program on the Mac may have made the file longer than Linux knows, or be about to, so macOS finds the end.
+    let adds = r.u32_at(32) & LINUX_APPEND != 0
+    let size = moved_bytes(if adds { try bus.Ram.file_append(f.fd, from) } else { try bus.Ram.file_write(f.fd, r.u64_at(8), from) })?
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(0)
+    if r.u32_at(20) & TELL == 0 { return }
+    match (try look_closely_at_open(f.fd)) {
+        .Ok(facts) => put_attributes(mut out, r.node, facts, s.me, s.trust)
+        // It's written, though. Linux asks again when it gets no count.
+        .Err(_) => put_zeros(mut out, 104)
+    }
+}
+
+priv fn moved_bytes(got: Result<u64, bus.Error>) -> u64 fails { std.os.Errno } {
+    match got {
+        .Ok(n) => n
+        .Err(.Refused { code }) => fail errno(code)
+        .Err(_) => fail errno(EIO)
+    }
+}

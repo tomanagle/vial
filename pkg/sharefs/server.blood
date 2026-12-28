@@ -1,0 +1,511 @@
+namespace sharefs
+
+/// Answers what Linux asks about the Mac's files, with the rights of the user who runs us.
+linear struct Server {
+    me: u32
+    /// The rights that macOS takes away from new files. Linux already did what programs there want.
+    mask: u32
+    trust: Trust
+    nodes: Nodes
+    open: OpenFiles
+    listings: Listings
+    /// Where other disks appear, or 0.
+    volumes: u64
+}
+
+/// `main` is the disk that most files are on.
+fn Server.new(main: u32) -> Server needs { Mac } {
+    let mask = Mac.umask(0o077)
+    let _ = Mac.umask(mask)
+    let volumes = match (try look_at(b"/Volumes\0")) {
+        .Ok(f) => f.file
+        .Err(_) => 0
+    }
+    Server {
+        me: Mac.geteuid(), mask, trust: Trust { seconds: 1, nanoseconds: 0 }, nodes: Nodes.new(main), open: OpenFiles.new(), listings: Listings.new(), volumes
+    }
+}
+
+fn Server.free(move s: Server) needs { Mac } {
+    let Server { nodes, open, listings, .. } = move s
+    nodes.free()
+    open.free()
+    listings.free()
+}
+
+/// Forgets everything, for when the guest starts again.
+fn Server.reset(s: Server) needs { Mac } {
+    s.open.close_all()
+    s.listings.clear()
+}
+
+/// Answers one request, except for those that read or write a file's content. What it says comes
+/// after what's in `out` already.
+fn Server.answer(s: Server, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    match r.kind {
+        LOOKUP => {
+            let name = r.text(0)?
+            if s.may_ask(r.node, name) { knock(s.nodes.path(r.node, name)) }
+            s.find(r.node, name, mut out)?
+        }
+        GETATTR => put_attributes(mut out, r.node, s.facts(r.node, r.u32_at(4) != 0)?, s.me, s.trust)
+        SETATTR => {
+            s.change(r)?
+            put_attributes(mut out, r.node, s.facts(r.node, r.u32_at(4) != 0)?, s.me, s.trust)
+        }
+        READLINK => {
+            let to = std.bytes.Bytes.zeroed(PATH_MAX)
+            let size = Mac.readlink(s.nodes.path(r.node, []).view_of(), mut to.slice_mut(0, PATH_MAX))?
+            out.push_bytes(to.view_range(0, size.to_u64()))
+        }
+        SYMLINK => {
+            let name = r.text(0)?
+            let to = std.bytes.Bytes.new()
+            to.push_bytes(r.text(name.len + 1)?)
+            to.push_byte(0)
+            let _ = Mac.symlink(to.view_of(), s.nodes.path(r.node, name).view_of())?
+            s.find(r.node, name, mut out)?
+        }
+        MKNOD => {
+            let name = r.text(16)?
+            s.make_special(s.nodes.path(r.node, name), r.u32_at(0))?
+            s.find(r.node, name, mut out)?
+        }
+        MKDIR => {
+            let name = r.text(8)?
+            let rights = r.u32_at(0) & 0o7777
+            let path = s.nodes.path(r.node, name)
+            let _ = Mac.mkdir(path.view_of(), rights)?
+            if rights & (s.mask | 0o7000) != 0 { let _ = Mac.chmod(path.view_of(), rights)? }
+            s.find(r.node, name, mut out)?
+        }
+        UNLINK => {
+            let path = s.nodes.path(r.node, r.text(0)?)
+            s.keep_before_loss(path)
+            if (try Mac.unlink(path.view_of())) is .Err(e) && !s.went_along(r.node, r.text(0)?, e) { fail e }
+        }
+        RMDIR => { let _ = Mac.rmdir(s.nodes.path(r.node, r.text(0)?).view_of())? }
+        RENAME => s.rename(r, 8, 0)?
+        RENAME2 => s.rename(r, 16, r.u32_at(8))?
+        MAKE_LINK => {
+            let name = r.text(8)?
+            let _ = Mac.linkat(HERE, s.nodes.path(r.u64_at(0), []).view_of(), HERE, s.nodes.path(r.node, name).view_of(), 0)?
+            s.find(r.node, name, mut out)?
+        }
+        OPEN => s.open_node(r, mut out)?
+        CREATE => s.create(r, mut out)?
+        RELEASE => s.open.leave(r.node)
+        FSYNC => {
+            let f = s.use(r.node, false) ?? fail errno(EINVAL)
+            let got = try save(f.fd)
+            s.open.leave(r.node)
+            got?
+        }
+        FSYNCDIR => {
+            let fd = open_file(s.nodes.path(r.node, []).view_of(), O_RDONLY, 0)?
+            defer close(fd)
+            save(fd)?
+        }
+        SYNCFS => s.nodes.save_all()?
+        OPENDIR => {
+            out.push_u64_le(s.listings.add(s.read_folder(r.node)?))
+            out.push_u64_le(0)
+        }
+        READDIR => s.list(r.node, r.u64_at(0), r.u64_at(8), r.u32_at(16).to_u64(), false, mut out)?
+        READDIRPLUS => s.list(r.node, r.u64_at(0), r.u64_at(8), r.u32_at(16).to_u64(), true, mut out)?
+        RELEASEDIR => s.listings.remove(r.u64_at(0))
+        STATFS => {
+            let d = look_at_disk(s.nodes.path(r.node, []).view_of())?
+            for n in [d.blocks, d.free, d.available, d.files, d.free_files] { out.push_u64_le(n) }
+            for n in [d.block, 255, d.block, 0, 0, 0, 0, 0, 0, 0] { out.push_u32_le(n) }
+        }
+        GETXATTR => s.read_attribute(r, mut out)?
+        LISTXATTR => s.list_attributes(r, mut out)?
+        SETXATTR => {
+            let name = r.text(8)?
+            let value = r.body.view_range(std.num.min(9 + name.len, r.body.len()), r.body.len())
+            if value.len != r.u32_at(0).to_u64() { fail errno(EINVAL) }
+            // "Only if it's new" and "only if it's there" have other numbers on the Mac.
+            let how = r.u32_at(4) & 3
+            let _ = Mac.setxattr(s.nodes.path(r.node, []).view_of(), attribute_name(name, EPERM)?.view_of(), value, 0, 1 | (how << 1).to_i32())?
+        }
+        REMOVEXATTR => { let _ = Mac.removexattr(s.nodes.path(r.node, []).view_of(), attribute_name(r.text(0)?, EPERM)?.view_of(), 1)? }
+        FALLOCATE => s.make_room(r)?
+        LSEEK => {
+            let f = s.use(r.node, false) ?? fail errno(EINVAL)
+            // The Mac has the numbers for holes and data the other way round.
+            let what: i32 = if r.u32_at(16) == 3 { 4 } else { 3 }
+            let got = try Mac.lseek(f.fd, r.u64_at(8).cast_signed(), what)
+            s.open.leave(r.node)
+            out.push_u64_le(got?.cast_unsigned())
+        }
+        INIT => greet(r, mut out)?
+        DESTROY => {}
+        // Linux doesn't ask again.
+        _ => fail errno(ENOSYS)
+    }
+}
+
+const PATH_MAX: u64 = 1024
+
+priv fn greet(r: Request, mut out: std.bytes.Bytes) fails { std.os.Errno } {
+    if r.u32_at(0) != VERSION { fail errno(EINVAL) }
+    for n in [VERSION, std.num.min(r.u32_at(4), MINOR_VERSION), PAGES_MAX * PAGE, r.u32_at(12) & FEATURES] { out.push_u32_le(n) }
+    // Requests that nobody waits for: how many there may be, and when that's a lot.
+    for n in [64u16, 48] { out.push_u16_le(n) }
+    // The most to write at once, and that times are exact.
+    for n in [PAGES_MAX * PAGE, 1] { out.push_u32_le(n) }
+    out.push_u16_le(PAGES_MAX.to_u16())
+    put_zeros(mut out, 34)
+}
+
+/// Looks up `name` in a folder.
+priv fn Server.find(s: Server, folder: u64, name: [u8], mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let f = look_at(s.nodes.path(folder, name).view_of())?
+    put_entry(mut out, s.nodes.name_of(f, folder, name), f, s.me, s.trust)
+}
+
+/// Whether macOS may ask the user to let us in, the first time that we look into this folder. Until they
+/// answer, that call doesn't return, so nothing important should wait for it.
+fn Server.may_ask(s: Server, folder: u64, name: [u8]) -> bool {
+    if folder == s.volumes { return folder != 0 }
+    if name.len < 7 || !(name[0] is 'C' | 'D' | 'G' | 'M' | 'P') { return false }
+    for known in ["Desktop", "Documents", "Downloads", "Mobile Documents", "CloudStorage", "Containers", "Group Containers", "Photos Library.photoslibrary"] {
+        if same(name, known) { return true }
+    }
+    false
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
+
+/// Looks into a folder, so that macOS asks now if it wants to.
+priv fn knock(path: std.bytes.Bytes) needs { Mac } {
+    let fd = (try open_file(path.view_of(), O_RDONLY, 0)).ok() ?? return
+    let part = std.bytes.Bytes.zeroed(LIST_SIZE)
+    let entries: Vec<Entry> = []
+    let _ = (try next_entries(fd, mut part, mut entries)).ok()
+    close(fd)
+}
+
+/// What a file is like. `closely` also counts its changes, if it's a normal one.
+priv fn Server.facts(s: Server, node: u64, closely: bool) -> Facts needs { Mac } fails { std.os.Errno } {
+    if closely && s.open.join(node, false) is .Some(f) {
+        // Quicker than by its name.
+        let got = try look_closely_at_open(f.fd)
+        s.open.leave(node)
+        if got is .Ok(facts) { return facts }
+    }
+    let path = s.nodes.path(node, [])
+    let got = if closely { try look_closely_at(path.view_of()) } else { try look_at(path.view_of()) }
+    match got {
+        .Ok(f) => f
+        .Err(e) => {
+            // Someone may still use it after it was deleted.
+            if e.code != ENOENT { fail e }
+            let f = s.use(node, false) ?? fail e
+            let facts = try look_closely_at_open(f.fd)
+            s.open.leave(node)
+            facts?
+        }
+    }
+}
+
+/// On disks with a simple format, macOS keeps what it can't store with a file in another one, `._name`. When `name`
+/// goes, that one does, too. Linux may still know it and have `rm -r` delete it next, which would fail.
+priv fn Server.went_along(s: Server, folder: u64, name: [u8], why: std.os.Errno) -> bool needs { Mac } {
+    if why.code != ENOENT || name.len < 3 || name[0] != '.' || name[1] != '_' || !s.nodes.is_simple(folder) { return false }
+    (try look_at(s.nodes.path(folder, name[2..name.len]).view_of())) is .Err(_)
+}
+
+/// Changes a file's mode, size and times. Nobody can give files away, but programs that try don't
+/// expect to fail.
+priv fn Server.change(s: Server, r: Request) needs { Mac } fails { std.os.Errno } {
+    let what = r.u32_at(0)
+    let path = s.nodes.path(r.node, [])
+    let open = s.use(r.node, what & SET_SIZE != 0)
+    let got = try {
+        if what & SET_SIZE != 0 {
+            let size = r.u64_at(16).cast_signed()
+            let _ = match open {
+                .Some(f) => Mac.ftruncate(f.fd, size)?
+                .None => Mac.truncate(path.view_of(), size)?
+            }
+        }
+        if what & SET_MODE != 0 {
+            let mode = r.u32_at(68) & 0o7777
+            let _ = match open {
+                .Some(f) => Mac.fchmod(f.fd, mode)?
+                .None => Mac.chmod(path.view_of(), mode)?
+            }
+        }
+        if what & (SET_USED | SET_CHANGED) != 0 {
+            let used = time_to_set(what & SET_USED != 0, what & SET_USED_NOW != 0, r.u64_at(32), r.u32_at(56))
+            let changed = time_to_set(what & SET_CHANGED != 0, what & SET_CHANGED_NOW != 0, r.u64_at(40), r.u32_at(60))
+            let times: [i64; 4] = [used.0, used.1, changed.0, changed.1]
+            let _ = match open {
+                .Some(f) => Mac.futimens(f.fd, times)?
+                .None => Mac.utimensat(HERE, path.view_of(), times, NO_FOLLOW)?
+            }
+        }
+    }
+    if open is .Some(_) { s.open.leave(r.node) }
+    got?
+}
+
+/// Seconds and nanoseconds, or what stands for the time now and for no change.
+priv fn time_to_set(wanted: bool, now: bool, seconds: u64, nanoseconds: u32) -> (i64, i64) {
+    if !wanted { return (0, -2) }
+    if now { return (0, -1) }
+    (seconds.cast_signed(), nanoseconds.to_i64())
+}
+
+/// Makes a file that isn't a normal one or a folder.
+priv fn Server.make_special(s: Server, path: std.bytes.Bytes, mode: u32) needs { Mac } fails { std.os.Errno } {
+    let rights = mode & 0o7777
+    match mode & KIND {
+        REGULAR | 0 => close(open_file(path.view_of(), O_WRONLY | O_CREAT | O_EXCL, rights)?)
+        PIPE => { let _ = Mac.mkfifo(path.view_of(), rights)? }
+        SOCKET => {
+            // Only a program that listens there can make one. Linux needs no more than the file, since
+            // both ends are in the VM.
+            let address = std.bytes.Bytes.new()
+            if path.len() > 104 { fail errno(EINVAL) }
+            address.push_byte((path.len() + 2).to_u8())
+            address.push_byte(1)
+            address.push_bytes(path.view_of())
+            let fd = Mac.socket(1, 1, 0)?
+            let got = try Mac.bind(fd, address.view_of())
+            close(fd)
+            let _ = got?
+        }
+        _ => fail errno(EPERM)
+    }
+    if mode & KIND == SOCKET || rights & s.mask != 0 { let _ = Mac.chmod(path.view_of(), rights)? }
+}
+
+priv fn Server.rename(s: Server, r: Request, names: u64, flags: u32) needs { Mac } fails { std.os.Errno } {
+    let name = r.text(names)?
+    let from = s.nodes.path(r.node, name)
+    let to = s.nodes.path(r.u64_at(0), r.text(names + name.len + 1)?)
+    let how: u32 = match flags {
+        0 => 0
+        // Only if there's nothing yet.
+        1 => 4
+        // Swap the two.
+        2 => 2
+        _ => fail errno(EINVAL)
+    }
+    s.keep_before_loss(to)
+    let _ = Mac.rename(HERE, from.view_of(), HERE, to.view_of(), how)?
+    s.nodes.moved(from.view_of(), to.view_of())
+}
+
+const LINUX_WRITES: u32 = 3
+const LINUX_EXCLUSIVE: u32 = 0x80
+const LINUX_TRUNCATE: u32 = 0x200
+const LINUX_APPEND: u32 = 0x400
+
+priv fn Server.open_node(s: Server, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let flags = r.u32_at(0)
+    let writes = flags & LINUX_WRITES != 0
+    let known = s.open.find(r.node)
+    let used = (known ?? NOT_OPEN).users > 0
+    let path = s.nodes.path(r.node, [])
+    if !writes && (known ?? NOT_OPEN).fd < 0 && !is_listed(r.node) {
+        let facts = look_closely_at(path.view_of())?
+        if s.can_read(facts) {
+            s.open.promise(r.node)
+            put_opened(mut out)
+            put_attributes(mut out, r.node, facts, s.me, s.trust)
+            return
+        }
+    }
+    let f = s.open.join(r.node, writes) ?? {
+        let fd = open_as(path, flags, 0, 0)?
+        s.add_open(r.node, fd, writes)?
+    }
+    let got = try {
+        if flags & LINUX_TRUNCATE != 0 && writes { let _ = Mac.ftruncate(f.fd, 0)? }
+        let facts = look_closely_at_open(f.fd)?
+        // Someone deleted it, or put another one in its place. Linux then looks for its name again,
+        // unless a program there still has this one.
+        if facts.links == 0 && !used { fail errno(ESTALE) }
+        facts
+    }
+    if got is .Err(_) { s.open.leave(r.node) }
+    put_opened(mut out)
+    put_attributes(mut out, r.node, got?, s.me, s.trust)
+}
+
+/// Whether opening a file to read it will work, and soon.
+priv fn Server.can_read(s: Server, f: Facts) -> bool { f.mode & KIND == REGULAR && f.owner == s.me && f.mode & 0o400 != 0 && f.flags & ELSEWHERE == 0 }
+
+/// Joins those who use a file, if someone does. It's open then. Call `OpenFiles.leave` afterwards.
+fn Server.use(s: Server, node: u64, writes: bool) -> Option<OpenFile> needs { Mac } {
+    let f = s.open.join(node, writes) ?? return .None
+    if f.fd != PROMISED { return .Some(f) }
+    let fd = s.keep_promise(node) ?? {
+        s.open.leave(node)
+        return .None
+    }
+    .Some(OpenFile { fd, ..f })
+}
+
+/// Opens a file that we've promised to open.
+fn Server.keep_promise(s: Server, node: u64) -> i32 needs { Mac } fails { std.os.Errno } {
+    s.open.keep_promise(node, open_file(s.nodes.path(node, []).view_of(), O_RDONLY, 0)?)
+}
+
+/// Opens the file at `path` if we've promised to, because it's about to lose its name.
+priv fn Server.keep_before_loss(s: Server, path: std.bytes.Bytes) needs { Mac } {
+    if !s.open.owes_any() { return }
+    let f = look_at(path.view_of()) ?? return
+    if s.open.owes(f.file) { let _ = (try s.keep_promise(f.file)).ok() }
+}
+
+/// Closes what nobody has used for a while. Files that programs hold open without reading them get opened
+/// here, because someone on the Mac could delete them.
+fn Server.tidy(s: Server) needs { Mac } {
+    for node in s.open.old_promises() { let _ = (try s.keep_promise(node)).ok() }
+    s.open.tidy()
+}
+
+/// Adds a file that was just opened.
+priv fn Server.add_open(s: Server, node: u64, fd: i32, writes: bool) -> OpenFile needs { Mac } fails { std.os.Errno } {
+    let facts = try look_at_open(fd)
+    if facts is .Err(_) { close(fd) }
+    s.open.add(node, fd, writes, facts?.flags)
+}
+
+/// The number that we'd get back with each request, for which the file's own is enough, and how to treat
+/// the file.
+priv fn put_opened(mut out: std.bytes.Bytes) {
+    out.push_u64_le(0)
+    out.push_u32_le(KEEP_CONTENT)
+    out.push_u32_le(0)
+}
+
+/// Opens a file so that all who write to it can share it. That means reading too, but not every
+/// file allows both. With `O_APPEND`, `writev` adds to the end of the file, while `pwritev` still writes where
+/// it's told to.
+priv fn open_as(path: std.bytes.Bytes, flags: u32, more: i32, mode: u32) -> i32 needs { Mac } fails { std.os.Errno } {
+    if flags & LINUX_WRITES == 0 && more == 0 { return open_file(path.view_of(), O_RDONLY, 0)? }
+    let how = more | O_APPEND
+    let got = try open_file(path.view_of(), O_RDWR | how, mode)
+    if got is .Err(e) && e.code == EACCES && flags & LINUX_WRITES != 2 {
+        return open_file(path.view_of(), (flags & LINUX_WRITES).to_i32() | how, mode)?
+    }
+    got?
+}
+
+priv fn Server.create(s: Server, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let flags = r.u32_at(0)
+    let name = r.text(16)?
+    let path = s.nodes.path(r.node, name)
+    let rights = r.u32_at(4) & 0o7777
+    let empty = if flags & LINUX_TRUNCATE != 0 { O_TRUNC } else { 0 }
+    let exclusive = flags & LINUX_EXCLUSIVE != 0
+    let fd = if exclusive || rights & s.mask != 0 {
+        let got = try open_as(path, flags, O_CREAT | O_EXCL, rights)
+        match got {
+            .Ok(new) => {
+                if rights & s.mask != 0 { let _ = (try Mac.fchmod(new, rights)).ok() }
+                new
+            }
+            .Err(e) => if exclusive || e.code != EEXIST { fail e } else { open_as(path, flags, O_CREAT | empty, rights)? }
+        }
+    } else {
+        open_as(path, flags, O_CREAT | empty, rights)?
+    }
+    let got = try look_closely_at_open(fd)
+    if got is .Err(_) { close(fd) }
+    let facts = got?
+    let node = s.nodes.name_of(facts, r.node, name)
+    let _ = s.open.add(node, fd, true, facts.flags)
+    put_entry(mut out, node, facts, s.me, s.trust)
+    put_opened(mut out)
+}
+
+/// Makes a file longer, or parts of it empty.
+priv fn Server.make_room(s: Server, r: Request) needs { Mac } fails { std.os.Errno } {
+    let keep_size: u32 = 1
+    let hole: u32 = 2
+    let how = r.u32_at(24)
+    if how & ~(keep_size | hole) != 0 { fail errno(ENOTSUP) }
+    let start = r.u64_at(8)
+    let size = r.u64_at(16)
+    let f = s.use(r.node, true) ?? fail errno(EINVAL)
+    let got = try {
+        if how & hole != 0 {
+            // The Mac only does whole blocks. The rest would have to become zeros, which it doesn't promise.
+            if (start | size) % PAGE.to_u64() != 0 { fail errno(ENOTSUP) }
+            let what: [i64; 3] = [0, start.cast_signed(), size.cast_signed()]
+            let _ = Mac.control(f.fd, PUNCH_HOLE, 0, 0, 0, 0, 0, 0, what)?
+        } else if how == 0 {
+            let end = start.saturating_add(size)
+            let now = look_at_open(f.fd)?.size
+            if now < end {
+                // First makes sure that there's space.
+                let all_of_it: i64 = 4
+                let from_the_end: i64 = 3
+                let what: [i64; 4] = [all_of_it | from_the_end << 32, 0, (end - now).cast_signed(), 0]
+                // Some kinds of disks can't.
+                if (try Mac.control(f.fd, PREALLOCATE, 0, 0, 0, 0, 0, 0, what)) is .Err(e) && e.code == ENOSPC { fail e }
+                let _ = Mac.ftruncate(f.fd, end.cast_signed())?
+            }
+        }
+    }
+    s.open.leave(r.node)
+    got?
+}
+
+const PREALLOCATE: i32 = 42
+const PUNCH_HOLE: i32 = 99
+
+/// Programs on Linux can only keep attributes of their own with files. The other kinds are about the
+/// system, and the Mac has no place for them.
+priv fn attribute_name(name: [u8], otherwise: i32) -> std.bytes.Bytes fails { std.os.Errno } {
+    if !name.starts_with(b"user.") { fail errno(otherwise) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(name)
+    out.push_byte(0)
+    out
+}
+
+/// The most that Linux takes as a value.
+const VALUE_MAX: u64 = 65536
+
+priv fn Server.read_attribute(s: Server, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let name = attribute_name(r.text(8)?, ENOATTR)?
+    let value = std.bytes.Bytes.zeroed(VALUE_MAX)
+    let got = Mac.getxattr(s.nodes.path(r.node, []).view_of(), name.view_of(), mut value.slice_mut(0, VALUE_MAX), 0, 1)?
+    put_value(mut out, value.view_range(0, got.to_u64()), r.u32_at(0))?
+}
+
+priv fn Server.list_attributes(s: Server, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let all = std.bytes.Bytes.zeroed(VALUE_MAX)
+    let got = Mac.listxattr(s.nodes.path(r.node, []).view_of(), mut all.slice_mut(0, VALUE_MAX), 1)?.to_u64()
+    let ours = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < got {
+        let end = std.bytes.find_byte(all.view_of(), at, got, 0)
+        let name = all.view_range(at, end)
+        if name.starts_with(b"user.") {
+            ours.push_bytes(name)
+            ours.push_byte(0)
+        }
+        at = end + 1
+    }
+    put_value(mut out, ours.view_of(), r.u32_at(0))?
+}
+
+/// Says how long a value is if there's no `room`, or else what it is.
+priv fn put_value(mut out: std.bytes.Bytes, value: [u8], room: u32) fails { std.os.Errno } {
+    if room == 0 {
+        out.push_u32_le(value.len.to_u32())
+        out.push_u32_le(0)
+        return
+    }
+    if value.len > room.to_u64() { fail errno(ERANGE) }
+    out.push_bytes(value)
+}

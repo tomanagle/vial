@@ -1,0 +1,18 @@
+Package {
+    name: "sharefs"
+    deps: [Dep { name: "bus" }, Dep { name: "virtio" }]
+    ffi: Ffi {
+        symbols: [
+            "open", "close", "fstat", "lstat", "ftruncate", "truncate", "fchmod", "chmod", "futimens", "utimensat"
+            "readlink", "symlink", "linkat", "mkdir", "mkfifo", "rmdir", "unlink", "renameatx_np", "fsync", "lseek", "fcntl"
+            "sync_volume_np", "getfsstat", "getattrlist", "fgetattrlist", "getattrlistbulk", "statfs", "getxattr", "setxattr", "listxattr", "removexattr"
+            "socket", "bind", "umask", "geteuid", "usleep"
+            "FSEventStreamCreate", "FSEventStreamScheduleWithRunLoop", "FSEventStreamStart", "FSEventStreamStop"
+            "FSEventStreamInvalidate", "FSEventStreamRelease", "CFRunLoopGetCurrent", "CFRunLoopRunInMode", "CFRunLoopStop"
+            "CFStringCreateWithBytes", "CFStringGetCString", "CFArrayCreate", "CFArrayGetValueAtIndex", "CFDictionaryGetValue"
+            "CFNumberGetValue", "CFRelease", "vial_files_changed", "mmap", "munmap", "memcpy", "strlen"
+            "__atomic_load_8", "__atomic_load_4", "__atomic_store_8"
+        ]
+        macos: Link { frameworks: ["CoreFoundation", "CoreServices"] }
+    }
+}

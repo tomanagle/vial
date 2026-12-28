@@ -1,0 +1,212 @@
+namespace sharefs
+
+/// Apple's file system events: what other programs on the Mac do with files. Ours don't count.
+pub shareable extern service Events {
+    @c_symbol("vial_files_changed")
+    fn callback() -> std.ffi.CFn<u64>
+    fn create(allocator: u64, happened: std.ffi.CFn<u64>, @ptr context: [u64], folders: u64, since: u64, delay: f64, flags: u32) -> u64 = "FSEventStreamCreate"
+    fn schedule(stream: u64, run_loop: u64, mode: u64) = "FSEventStreamScheduleWithRunLoop"
+    fn start(stream: u64) -> bool = "FSEventStreamStart"
+    fn stop(stream: u64) = "FSEventStreamStop"
+    fn invalidate(stream: u64) = "FSEventStreamInvalidate"
+    fn release_stream(stream: u64) = "FSEventStreamRelease"
+
+    fn current_loop() -> u64 = "CFRunLoopGetCurrent"
+    /// Waits for events, and has `files_changed` called with them. With `once`, it returns after that.
+    fn run_loop(mode: u64, seconds: f64, once: bool) -> i32 = "CFRunLoopRunInMode"
+    fn stop_loop(run_loop: u64) = "CFRunLoopStop"
+
+    fn string(allocator: u64, bytes: [u8], encoding: u32, external: bool) -> u64 = "CFStringCreateWithBytes"
+    fn copy_string(string: u64, to: u64, size: i64, encoding: u32) -> bool = "CFStringGetCString"
+    fn array(allocator: u64, @ptr values: [u64], count: i64, callbacks: u64) -> u64 = "CFArrayCreate"
+    fn item(array: u64, index: i64) -> u64 = "CFArrayGetValueAtIndex"
+    fn field(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn copy_number(number: u64, kind: i64, to: u64) -> bool = "CFNumberGetValue"
+    fn release(object: u64) = "CFRelease"
+
+    fn mmap(at: u64, size: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn munmap(at: u64, size: u64) -> i32 = "munmap"
+    fn copy_out(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
+    fn length(text: u64) -> u64 = "strlen"
+    fn load(at: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn load_u32(at: u64, order: i32) -> u32 = "__atomic_load_4"
+    fn store(at: u64, value: u64, order: i32) = "__atomic_store_8"
+}
+
+const UTF8: u32 = 0x08000100
+
+/// Folders on the Mac that containers use.
+linear struct Watcher {
+    /// Memory that events are kept in until the callback is over. It starts with how much of it is in
+    /// use, and the names of the fields that we want. Then come the events: `EVENT_HEAD` bytes, and
+    /// the path.
+    block: u64
+    run_loop: std.sync.Atomic<u64>
+    /// By path.
+    folders: std.sync.Mutex<Map<str, Watched>>
+    bell: std.sync.Semaphore
+}
+
+/// A folder, how many mounts there are of it, and since when we look.
+@derive(Copy)
+struct Watched { stream: u64, users: u64, since: i64 }
+
+const BLOCK: u64 = 1 << 22
+const PATH_KEY: u64 = 8
+const FILE_KEY: u64 = 16
+const EVENTS_START: u64 = 64
+const EVENT_HEAD: u64 = 16
+const LONGEST_PATH: u64 = 1025
+
+fn Watcher.new() -> Watcher needs { Events } {
+    let (read_write, private_anonymous): (i32, i32) = (3, 0x1002)
+    let block = Events.mmap(0, BLOCK, read_write, private_anonymous, -1, 0)
+    if block != std.u64.MAX {
+        Events.store(block, EVENTS_START, 0)
+        Events.store(block + PATH_KEY, Events.string(0, b"path", UTF8, false), 0)
+        Events.store(block + FILE_KEY, Events.string(0, b"fileID", UTF8, false), 0)
+    }
+    Watcher {
+        block, run_loop: std.sync.Atomic.new(0u64), folders: std.sync.Mutex.new(Map.new()), bell: std.sync.Semaphore.new(0)
+    }
+}
+
+fn Watcher.free(move w: Watcher) needs { Events } {
+    let watched = w.folders.with { mut all => all.values() }
+    for f in watched { end_stream(f.stream) }
+    let Watcher { block, folders, .. } = move w
+    let _ = std.sync.Mutex.into_inner(move folders)
+    if block == std.u64.MAX { return }
+    Events.release(Events.load(block + PATH_KEY, 0))
+    Events.release(Events.load(block + FILE_KEY, 0))
+    let _ = Events.munmap(block, BLOCK)
+}
+
+priv fn end_stream(stream: u64) needs { Events } {
+    Events.stop(stream)
+    Events.invalidate(stream)
+    Events.release_stream(stream)
+}
+
+/// Starts to watch a folder and everything in it.
+fn Watcher.add(w: Watcher, folder: str) needs { Events, std.sys.Clock } {
+    let run_loop = w.run_loop.load(.Acquire)
+    if run_loop == 0 || w.block == std.u64.MAX { return }
+    let added = w.folders.with { mut all =>
+        let old = all.lookup(folder) ?? Watched { stream: 0, users: 0, since: std.time.wall_ns() }
+        let stream = if old.stream != 0 { old.stream } else { start_stream(w.block, folder, run_loop) }
+        if stream != 0 { all.insert(folder.clone(), Watched { stream, users: old.users + 1, ..old }) }
+        old.stream == 0 && stream != 0
+    }
+    if added { w.bell.release(1) }
+}
+
+/// Since when we know what happens to a file.
+fn Watcher.since(w: Watcher, path: str) -> i64 {
+    w.folders.with { mut all =>
+        let first: i64 = std.i64.MAX
+        for folder in all.keys() {
+            if !path.starts_with(folder) { continue }
+            if all.lookup(folder) is .Some(f) { first = std.num.min(first, f.since) }
+        }
+        first
+    }
+}
+
+fn Watcher.remove(w: Watcher, folder: str) needs { Events } {
+    w.folders.with { mut all =>
+        let old = all.lookup(folder) ?? return
+        if old.users > 1 {
+            all.insert(folder.clone(), Watched { users: old.users - 1, ..old })
+        } else {
+            end_stream(old.stream)
+            let _ = all.remove(folder)
+        }
+    }
+}
+
+priv fn start_stream(block: u64, folder: str, run_loop: u64) -> u64 needs { Events } {
+    let path = Events.string(0, folder, UTF8, false)
+    if path == 0 { return 0 }
+    let folders = Events.array(0, [path], 1, 0)
+    // Dictionaries with the details, at once, without what we do ourselves, for each file.
+    let flags: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x40
+    let stream = Events.create(0, Events.callback(), [0, block, 0, 0, 0], folders, std.u64.MAX, 0.0, flags)
+    Events.release(folders)
+    Events.release(path)
+    if stream == 0 { return 0 }
+    let mode = default_mode()
+    Events.schedule(stream, run_loop, mode)
+    Events.release(mode)
+    if Events.start(stream) { return stream }
+    Events.invalidate(stream)
+    Events.release_stream(stream)
+    0
+}
+
+priv fn default_mode() -> u64 needs { Events } { Events.string(0, b"kCFRunLoopDefaultMode", UTF8, false) }
+
+/// macOS calls this on the thread that waits in `Events.run_loop`. `block` is a watcher's.
+@c_fn("vial_files_changed")
+priv fn files_changed(_stream: u64, block: u64, count: u64, events: u64, flags: u64, _numbers: u64) {
+    provide { Events } {
+        let used = Events.load(block, 0)
+        for i in 0..count {
+            if used + EVENT_HEAD + LONGEST_PATH + 8 > BLOCK { break }
+            let event = Events.item(events, i.cast_signed())
+            let path = Events.field(event, Events.load(block + PATH_KEY, 0))
+            let file = Events.field(event, Events.load(block + FILE_KEY, 0))
+            if path == 0 || !Events.copy_string(path, block + used + EVENT_HEAD, LONGEST_PATH.cast_signed(), UTF8) { continue }
+            let size = Events.length(block + used + EVENT_HEAD)
+            Events.store(block + used, size << 32 | Events.load_u32(flags + i * 4, 0).to_u64(), 0)
+            Events.store(block + used + 8, 0, 0)
+            let signed_64: i64 = 4
+            if file != 0 { let _ = Events.copy_number(file, signed_64, block + used + 8) }
+            used += EVENT_HEAD + (size + 8 & ~7)
+        }
+        Events.store(block, used, 0)
+    }
+}
+
+/// Something that happened to a file.
+struct Event { flags: u32, file: u64, path: str }
+
+/// Waits for events, but no longer than some seconds. The first caller is the thread that listens from then on.
+fn Watcher.wait(w: Watcher, longest: f64) -> Vec<Event> needs { Events } {
+    let out: Vec<Event> = []
+    if w.block == std.u64.MAX {
+        w.bell.acquire(1)
+        return out
+    }
+    w.run_loop.store(Events.current_loop(), .Release)
+    let mode = default_mode()
+    let ended = Events.run_loop(mode, longest, true)
+    Events.release(mode)
+    let nothing_to_wait_for: i32 = 1
+    if ended == nothing_to_wait_for {
+        w.bell.acquire(1)
+        return out
+    }
+    let end = Events.load(w.block, 0)
+    let at = EVENTS_START
+    while at < end {
+        let what = Events.load(w.block + at, 0)
+        let size = what >> 32
+        let path = std.bytes.Bytes.zeroed(size)
+        let _ = Events.copy_out(mut path.slice_mut(0, size), w.block + at + EVENT_HEAD, size)
+        out.push(Event { flags: (what & 0xffffffff).to_u32(), file: Events.load(w.block + at + 8, 0), path: path.into_str_lossy() })
+        at += EVENT_HEAD + (size + 8 & ~7)
+    }
+    Events.store(w.block, EVENTS_START, 0)
+    out
+}
+
+/// Seconds. If it starts just when `close` is called, closing takes that long.
+const LONGEST_WAIT: f64 = 5.0
+const SHORT_WAIT: f64 = 0.05
+
+fn Watcher.close(w: Watcher) needs { Events } {
+    let run_loop = w.run_loop.load(.Acquire)
+    if run_loop != 0 { Events.stop_loop(run_loop) }
+    w.bell.release(1)
+}

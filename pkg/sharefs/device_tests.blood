@@ -1,0 +1,210 @@
+namespace sharefs
+
+/// The guest's side of one queue. Its rings come first, then a buffer to send and one to receive.
+@derive(Copy)
+struct Guest { base: u64, sent: u16 }
+
+const QUEUE_SIZE: u16 = 16
+const WRITABLE: u16 = 2
+const HAS_NEXT: u16 = 1
+
+/// Puts the rings of queue `lane` at `base`.
+priv fn Share.plug_in(s: Share, lane: u64, base: u64) -> Guest needs { bus.Ram } {
+    bus.Ram.store_u32_le(base + 0x200, 0)
+    s.lanes[lane].work.with { mut w =>
+        w.queue = virtio.Queue.open(virtio.Setup { size: QUEUE_SIZE, ready: true, descriptors: base, available: base + 0x100, used: base + 0x200 }, false)
+    }
+    Guest { base, sent: 0 }
+}
+
+priv fn Guest.to_send(g: Guest) -> u64 { g.base + 0x1000 }
+priv fn Guest.to_receive(g: Guest) -> u64 { g.base + 0x3000 }
+
+/// Offers what's in the buffer to send, unless `size` is 0, and `room` for the answer.
+priv fn Guest.offer(mut g: Guest, size: u32, room: u32) needs { bus.Ram } {
+    let first = g.sent % (QUEUE_SIZE / 2) * 2
+    let entry = g.base + first.to_u64() * 16
+    bus.Ram.store_u64_le(entry, if size == 0 { g.to_receive() } else { g.to_send() })
+    bus.Ram.store_u32_le(entry + 8, if size == 0 { room } else { size })
+    bus.Ram.store_u16_le(entry + 12, if size == 0 { WRITABLE } else if room > 0 { HAS_NEXT } else { 0 })
+    bus.Ram.store_u16_le(entry + 14, first + 1)
+    bus.Ram.store_u64_le(entry + 16, g.to_receive())
+    bus.Ram.store_u32_le(entry + 24, room)
+    bus.Ram.store_u16_le(entry + 28, WRITABLE)
+    bus.Ram.store_u16_le(g.base + 0x104 + (g.sent % QUEUE_SIZE).to_u64() * 2, first)
+    g.sent += 1
+    bus.Ram.store_u16_le(g.base + 0x102, g.sent)
+}
+
+priv fn Guest.returned(g: Guest) -> u16 needs { bus.Ram } { bus.Ram.load_u16_le(g.base + 0x202) }
+
+/// How long the last answer was.
+priv fn Guest.written(g: Guest) -> u32 needs { bus.Ram } { bus.Ram.load_u32_le(g.base + 0x204 + ((g.sent - 1) % QUEUE_SIZE).to_u64() * 8 + 4) }
+
+priv fn next_random(mut state: u64) -> u64 {
+    state = state ^ state << 13
+    state = state ^ state >> 7
+    state = state ^ state << 17
+    state
+}
+
+test "Linux hears news when it has room for them" {
+    provide { Mac, Events, bus.Fake, std.sys.Host } {
+        let s = Share.new(5, "mac", 1)?
+        defer s.free()
+        let g = s.plug_in(0, bus.FAKE_BASE)
+        for name in ["one", "two"] { s.news.with { mut all => all.push_back(News { folder: 3, file: 4, name: name.clone(), what: NEWS_CREATED }) } }
+        s.write(virtio.NOTIFY, 0)
+        assert g.returned() == 0 && !bus.Outside.is_high(5)
+        g.offer(0, 300)
+        s.write(virtio.NOTIFY, 0)
+        assert g.returned() == 1 && g.written() == 32 && bus.Outside.is_high(5)
+        assert bus.Ram.load_u64_le(g.to_receive() + 8) == 4 && bus.Ram.load_u32_le(g.to_receive() + 28) == std.bytes.load_u32_le(b"one\0", 0)
+        g.offer(0, 300)
+        g.offer(0, 300)
+        s.write(virtio.NOTIFY, 0)
+        assert g.returned() == 2 && bus.Ram.load_u32_le(g.to_receive() + 28) == std.bytes.load_u32_le(b"two\0", 0)
+    }
+}
+
+test "any request gets an answer" {
+    provide { Mac, Events, bus.Fake, std.sys.Host } {
+        let path = make_folder("any")
+        defer remove_folder(path)
+        std.sys.write_text("$path/a", "content")?
+        std.sys.Fs.make_dir_all("$path/b/c")?
+        let nodes: Vec<u64> = [0, LISTED, LISTED + 7, std.u64.MAX]
+        for name in ["a", "b", "b/c", "."] { nodes.push(look_at(ended("$path/$name").view_of())?.file) }
+        let s = Share.new(5, "mac", 1)?
+        defer s.free()
+        let g = s.plug_in(1, bus.FAKE_BASE)
+        let calls = Call.new()
+        calls.use_page(g.to_send())
+        let state: u64 = 0x9e3779b97f4a7c15
+        for round in 0..20000u64 {
+            let kind = (next_random(mut state) % 50).to_u32()
+            let size = 40 + (next_random(mut state) % 120).to_u32()
+            // What a request says is random, except that names are from here, so nothing outside can change.
+            for i in 0..size.to_u64() / 8 + 1 {
+                let n = next_random(mut state)
+                let word = match n % 4 {
+                    0 => 0
+                    1 => nodes[n / 4 % nodes.len()]
+                    2 => n / 4 % 5
+                    _ => 0x0061006200610062
+                }
+                bus.Ram.store_u64_le(g.to_send() + i * 8, word)
+            }
+            // The file that stands for all others is in memory, so it can't have holes, and nothing can be
+            // added to the end of the real one, which may be anywhere.
+            if kind == WRITE {
+                bus.Ram.store_u64_le(g.to_send() + 48, next_random(mut state) % 1000)
+                bus.Ram.store_u32_le(g.to_send() + 72, 0)
+            }
+            bus.Ram.store_u32_le(g.to_send() + 4, kind)
+            bus.Ram.store_u64_le(g.to_send() + 8, round)
+            bus.Ram.store_u64_le(g.to_send() + 16, nodes[next_random(mut state) % nodes.len()])
+            let room = (next_random(mut state) % 3 * 100).to_u32()
+            let sent = if next_random(mut state) % 20 == 0 { size % 40 + 1 } else { size }
+            if round % 2 == 1 {
+                let answer = g.to_send() + CALL_ANSWER
+                bus.Ram.store_u32_le(g.to_send(), sent)
+                bus.Ram.store_u32_le(g.to_send() + AT_PIECES, (next_random(mut state) % 3).to_u32())
+                bus.Ram.store_u32_le(answer, 0)
+                s.call(mut calls)
+                let got = bus.Ram.load_u32_le(answer)
+                // Without an answer, it isn't a request, or takes long.
+                assert if got == 0 { sent < 40 || kind is FSYNC | FSYNCDIR } else { got >= 16 && got <= (CALL_PIECES - CALL_ANSWER).to_u32() }
+                continue
+            }
+            g.offer(sent, room)
+            s.write(virtio.NOTIFY, 1)
+            // Another thread would do it.
+            if s.unfinished.load(.SeqCst) != 0 { s.do_next_job() }
+            assert g.returned() == g.sent && g.written() <= room
+            if g.written() > 0 {
+                assert g.written() >= 16 && bus.Ram.load_u32_le(g.to_receive()) == g.written() && bus.Ram.load_u64_le(g.to_receive() + 8) == round
+            }
+        }
+        assert s.unfinished.load(.SeqCst) == 0
+    }
+}
+
+/// Puts a request into the page for calls.
+priv fn put_call(page: u64, kind: u32, node: u64, body: [u8], pieces: u32, for_answer: bool) needs { bus.Ram } fails { bus.Error } {
+    bus.Ram.store_u32_le(page, (REQUEST_HEAD + body.len).to_u32())
+    bus.Ram.store_u32_le(page + 4, kind)
+    bus.Ram.store_u64_le(page + 16, node)
+    bus.Ram.store_u32_le(page + AT_PIECES, pieces)
+    bus.Ram.store_u32_le(page + AT_DIRECTION, if for_answer { 1 } else { 0 })
+    bus.Ram.copy_in(page + REQUEST_HEAD, body)?
+    bus.Ram.store_u32_le(page + CALL_ANSWER, 0)
+}
+
+test "a call brings its answer" {
+    provide { Mac, Events, bus.Fake, std.sys.Host } {
+        let path = make_folder("call")
+        defer remove_folder(path)
+        std.sys.write_text("$path/a", "content")?
+        let long = "x".repeat(200)
+        std.sys.write_text("$path/$long", "")?
+        let folder = look_at(ended(path).view_of())?.file
+        let file = look_at(ended("$path/a").view_of())?.file
+        let s = Share.new(5, "mac", 1)?
+        defer s.free()
+        let page = bus.FAKE_BASE + 0x8000
+        let answer = page + CALL_ANSWER
+
+        // Without its page, a CPU gets no answer.
+        let c = Call.new()
+        put_call(page, LOOKUP, folder, b"a\0", 0, false)?
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) == 0
+        c.use_page(page)
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) == 16 + 40 + 88 && bus.Ram.load_u32_le(answer + 4) == 0 && bus.Ram.load_u64_le(answer + 16) == file
+        put_call(page, LOOKUP, folder, b"b\0", 0, false)?
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) == 16 && bus.Ram.load_u32_le(answer + 4) == (-2i32).cast_unsigned()
+        put_call(page, LOOKUP, folder, ended(long).view_of(), 0, false)?
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) == 16 + 40 + 88 && bus.Ram.load_u64_le(answer + 16) == look_at(ended("$path/$long").view_of())?.file
+
+        // Reads into two pieces, and writes from them. The file that stands for all others is in memory.
+        bus.Outside.set_file(b"0123456789")
+        put_call(page, OPEN, file, b"\x02\0\0\0\0\0\0\0", 0, false)?
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) > 16
+        let head = std.bytes.Bytes.zeroed(CONTENT_HEAD)
+        head.put_u64_le(8, 2)
+        head.put_u32_le(16, 7)
+        for (n, len) in [(0u64, 3u64), (1, 4)] {
+            bus.Ram.store_u64_le(page + CALL_PIECES + n * 16, bus.FAKE_BASE + 0x100 * n)
+            bus.Ram.store_u64_le(page + CALL_PIECES + n * 16 + 8, len)
+        }
+        put_call(page, READ, file, head.view_of(), 2, true)?
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) == 16 + 7 && bus.Ram.load_u32_le(answer + 4) == 0
+        assert bus.Ram.load_u16_le(bus.FAKE_BASE + 1) == 0x3433 && bus.Ram.load_u32_le(bus.FAKE_BASE + 0x100) == 0x38373635
+        head.put_u64_le(8, 0)
+        put_call(page, WRITE, file, head.view_of(), 2, false)?
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) == 16 + 8 && bus.Ram.load_u32_le(answer + 16) == 7 && bus.Outside.file().view_of() == b"2345678789"
+
+        // Too many pieces, one outside of the memory, and requests of impossible sizes.
+        put_call(page, READ, file, head.view_of(), 65, true)?
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) == 0
+        bus.Ram.store_u64_le(page + CALL_PIECES, 0)
+        put_call(page, READ, file, head.view_of(), 2, true)?
+        s.call(mut c)
+        assert bus.Ram.load_u32_le(answer) == 16 && bus.Ram.load_u32_le(answer + 4) == (-5i32).cast_unsigned()
+        for size in [0u32, 39, 1537, std.u32.MAX] {
+            put_call(page, LOOKUP, folder, b"a\0", 0, false)?
+            bus.Ram.store_u32_le(page, size)
+            s.call(mut c)
+            assert bus.Ram.load_u32_le(answer) == 0
+        }
+        assert s.unfinished.load(.SeqCst) == 0 && !bus.Outside.is_high(5)
+    }
+}
