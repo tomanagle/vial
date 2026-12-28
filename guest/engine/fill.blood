@@ -19,7 +19,7 @@ struct Filling { from: str, to: str }
 fn Engine.fill_volumes(mut e: Engine, n: u64, c: u64) -> bool needs { std.sys.Host, linux.Sys } fails { Problem } {
     let saved = e.containers[c].saved
     let folders: Vec<Filling> = []
-    if saved.machine { folders.push(Filling { from: "/", to: machine_root(saved.id) }) }
+    if saved.machine { folders.push(Filling { from: "/", to: "${staging_folder(saved.id)}/root" }) }
     for m in saved.mounts {
         if m.kind != "volume" || m.bare || !m.part.is_empty() { continue }
         let v = e.volumes.lookup(m.name) ?? continue

@@ -112,8 +112,10 @@ fn Engine.load_containers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
         if entry.kind == .Dir { e.chore([RUNTIME, "clean", "vial/${entry.name}"]) }
     }
     let left: Vec<Mounted> = []
+    let unfinished: Vec<str> = []
     for file in e.inventory.names(CONTAINERS) {
         let folder = "$CONTAINERS/$file"
+        if is_staging(file) { unfinished.push(folder); continue }
         let bytes = std.sys.Fs.read("$folder/container.json") ?? {
             e.inventory.missing("$folder/container.json")
             continue
@@ -146,6 +148,7 @@ fn Engine.load_containers(mut e: Engine) needs { std.sys.Host, linux.Sys } {
         let c = e.containers.len() - 1
         if ours && !e.adopt_builder(c) { e.clean_container(c) } else { e.containers[c].checkpoint() }
     }
+    if e.inventory.complete() { for path in unfinished { discard(path) } }
     e.drop_nameless(left)
     for c in 0..e.containers.len() {
         if e.containers[c].state != .Exited || !e.containers[c].starts_again() { continue }
@@ -218,7 +221,7 @@ fn Engine.create_container(mut e: Engine, name: str, body: [u8], platform: Optio
     })?
     saved.mounts = e.make_mounts(mounts)?
 
-    let folder = container_folder(id)
+    let folder = staging_folder(id)
     let parts: Vec<str> = if saved.machine { ["root"] } else { ["upper", "work"] }
     let made = try {
         for part in parts { std.sys.Fs.make_dir_all("$folder/$part")? }

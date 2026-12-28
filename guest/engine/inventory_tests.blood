@@ -29,3 +29,12 @@ test "a failed blob read preserves unrelated layers and image documents" {
         assert std.sys.Fs.read_text("$DOCUMENTS/doc")? == "keep"
     } }
 }
+
+test "only a new container's private staging folder can be discarded on startup" {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert is_staging("new-$id")
+    assert !is_staging(id)
+    assert !is_staging("new-")
+    assert !is_staging("new-x$id")
+    assert !is_staging("new-${id[0..63]}g")
+}

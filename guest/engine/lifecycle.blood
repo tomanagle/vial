@@ -1,5 +1,14 @@
 namespace engine
 
+// Only a completed container gets a folder named by ID. A missing
+// container.json under a published ID always warrants investigation.
+fn staging_folder(id: str) -> str { "$CONTAINERS/new-$id" }
+
+fn is_staging(name: str) -> bool {
+    let id = name.strip_prefix("new-") ?? return false
+    id.len() == 64 && std.enc.is_lower_hex(id)
+}
+
 // An API change publishes its new state only after the record is durable.
 // A runtime notification describes something that already happened.
 fn Saved.persist(s: Saved) needs { linux.Sys } fails { Problem } {
@@ -19,7 +28,10 @@ fn Container.rename(mut c: Container, name: str) needs { linux.Sys } fails { Pro
 }
 
 fn Engine.container_made(mut e: Engine, c: u64) needs { linux.Sys, std.sys.Clock } fails { Problem } {
-    e.containers[c].saved.persist()?
+    let saved = e.containers[c].saved
+    let folder = staging_folder(saved.id)
+    save("$folder/container.json", std.json.encode(saved)) ?? fail problem(500, DISK_FAILED)
+    linux.rename(folder, container_folder(saved.id)) ?? fail problem(500, DISK_FAILED)
     flush_directory(CONTAINERS) ?? fail problem(500, DISK_FAILED)
     e.containers[c].state = .Created
     e.container_event(c, "create", [])
@@ -36,7 +48,14 @@ fn Engine.clean_container(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys
 
 /// Forgets a container that doesn't run, with everything it wrote.
 fn Engine.remove_container(mut e: Engine, c: u64) needs { std.sys.Host, linux.Sys } fails { Problem } {
-    let _ = retire(container_folder(e.containers[c].saved.id)) ?? fail problem(500, DISK_FAILED)
+    let id = e.containers[c].saved.id
+    let folder = container_folder(id)
+    if e.containers[c].state == .Making {
+        // A final directory sync can fail after the rename succeeded.
+        let staged = staging_folder(id)
+        if std.sys.Fs.exists(staged) ?? fail problem(500, DISK_FAILED) { folder = staged }
+    }
+    let _ = retire(folder) ?? fail problem(500, DISK_FAILED)
     if e.containers[c].state != .Making { e.container_event(c, "destroy", []) }
     e.containers[c].gone = true
     e.containers[c].run += 1

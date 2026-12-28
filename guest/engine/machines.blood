@@ -88,7 +88,7 @@ fn furnish(saved: Saved) needs { linux.Sys } fails { Problem } {
         ("resolv.conf", "nameserver ${linux.show_ip(ports.NAMES)}\n")
     ]
     let got = try {
-        let root = linux.open(machine_root(saved.id), linux.O_PATH | linux.O_DIRECTORY)?
+        let root = linux.open("${staging_folder(saved.id)}/root", linux.O_PATH | linux.O_DIRECTORY)?
         defer { let _ = linux.Sys.close(root) }
         let etc = linux.open_in(root, "/etc", linux.O_DIRECTORY)?
         defer { let _ = linux.Sys.close(etc) }
