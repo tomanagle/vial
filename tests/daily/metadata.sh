@@ -15,12 +15,21 @@ refused() {
   if d "$@" >"$lab/error" 2>&1; then echo "Unexpected success: $*"; exit 1; fi
   grep -i 'could not write to the disk' "$lab/error"
 }
+# Record only actions that the requests below could publish. Include the
+# setup events so a broken history endpoint cannot pass this check.
+history() {
+  d events --since 10m --until "$(($(date +%s)+1))" --format '{{.Type}} {{.Action}} {{.Actor.ID}}' |
+    grep -E '^(image tag|container (rename|update)|network (create|connect)) '
+}
+history >"$lab/events-before"
 refused tag alpine:3.22 local/phantom:latest
 refused tag local/other:v1 local/owner:v1
 refused rename original renamed
 refused network create phantomnet
 refused update --memory 128m --memory-swap 256m original
 refused network connect spare original
+history >"$lab/events-after"
+diff -u "$lab/events-before" "$lab/events-after"
 unchanged() {
   if d image inspect local/phantom:latest >/dev/null 2>&1; then exit 1; fi
   test "$(d image inspect local/owner:v1 -f '{{.Id}}')" = "$(d image inspect alpine:3.22 -f '{{.Id}}')"

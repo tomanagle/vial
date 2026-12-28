@@ -30,6 +30,11 @@ start_lab() {
   "$vial" start ${LAB_DISK:+--disk "$LAB_DISK"} --cpus "${LAB_CPUS:-4}" --memory "${LAB_MB:-4096}"
   test "$(d context inspect vial --format '{{.Endpoints.docker.Host}}')" = "unix://$lab/.vial/run/docker.sock"
 }
+if [ "${LAB_SMALL_DISK:-}" = 1 ]; then
+  mkdir -p "$lab/.vial"
+  cp -c build/empty.ext4 "$lab/.vial/data.img"
+  test "$(stat -f %z "$lab/.vial/data.img")" = 1073741824
+fi
 start_lab
 # Optional tar produced by docker image save. Test disks stay independent.
 if [ -n "${LAB_IMAGES:-}" ]; then d load -i "$LAB_IMAGES"; fi
