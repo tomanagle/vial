@@ -12,7 +12,7 @@ The hosted checks do not boot Vial. Run `make verify` on an Apple Silicon Mac wi
 
 | Command | What must happen |
 |---|---|
-| `make check test` | Typechecking and linting succeed. All selected tests pass. GNU PAX 1.0 sparse files keep their holes when unpacked. Unsupported sparse formats are rejected. |
+| `make check test` | Typechecking succeeds with no workspace lint advisories. Simulated test disks verify that cleanup checks the device and volume UUID before detaching. All selected tests pass. GNU PAX 1.0 sparse files keep their holes when unpacked. Unsupported sparse formats are rejected. |
 | `make boot-test vm-test` | Linux boots under QEMU and Vial. CPUs, disk persistence, sockets and shutdown work. |
 | `make container-test` | The runtime matches the reference behavior for supported settings, including mounts, capabilities and system call filters. |
 | `make docker-test` | The Docker CLI, Compose and Buildx work against a new Vial home. Tests cover shared folders, image transfers, networking, Linux machines and VM recovery. |
@@ -43,7 +43,7 @@ Install Docker with Compose and Buildx, Node.js 22.12 or later with npm, Python 
 | `make tools-test` | Run Testcontainers in Node, Python, Java and Go, the Python Docker SDK and the Dev Containers CLI. Check Compose Watch, SSH and cache mounts, a private registry with a temporary credential helper, and a cached image offline. |
 | `make files-test` | Switch Git branches under Vite, replace source files, check symlinks, filename case and executable bits, compare concurrent writes, read 200,000 files and verify 10,000 watched renames. |
 | `make network-test` | Check localhost conflicts, dual-stack service discovery, static addresses across restarts, overlapping service names in two projects, DNS after replacement, 300 ordered WebSocket messages, reconnection and HTTPS through a CONNECT proxy with a private CA. |
-| `make storage-test` | Crash during a PostgreSQL migration and verify PostgreSQL, MySQL and Redis records. Recreate empty volumes. Interrupt an image pull, retry and check the contents. Fill the Mac backing volume, free space and verify writes across restarts. |
+| `make storage-test` | Recover a repaired image after incomplete discovery. Check tag, volume and network changes after a sudden stop. Verify failed changes on a full guest disk leave inspection and events unchanged. Exercise disabled logging, rotation and live readers. Crash during a PostgreSQL migration and verify PostgreSQL, MySQL and Redis records. Recreate empty volumes. Interrupt an image pull, retry and check the contents. Fill the Mac backing volume, free space and verify writes across restarts. |
 | `make resource-test` | Check VM resource settings, a container memory limit, survival of a second container, build cache cleanup, disk reuse and read-only diagnostics. |
 | `make apps-test` | Edit a Next.js page backed by PostgreSQL and Redis, run a Django task with Celery, load WordPress with MySQL and probe Elasticsearch, MinIO and n8n. |
 | `make upstream-test` | Fetch pinned upstream revisions. Check Prometheus and Grafana, Django, WordPress and Supabase before and after Compose restarts. Build the Laravel Sail PHP 8.4 runtime, create a Laravel app, migrate it and run its tests. |
@@ -52,9 +52,9 @@ To repeat just one project after `make all`, run `bash tests/daily/upstream.sh s
 
 ### Overnight run
 
-Run `make soak-test` separately. Its default duration is eight hours with a 20-second pause between cycles. For a short exercise use `SOAK_SECONDS=1200 SOAK_PAUSE=5 make soak-test`. Each cycle edits the web service, writes a database row, builds and runs a worker, sleeps and wakes the project and checks the response and container count. The final checks count committed rows and look for leftover containers after teardown.
+Run `make soak-test` separately. Its default duration is eight hours with a 20-second pause between cycles. For a short exercise use `SOAK_SECONDS=1200 SOAK_PAUSE=5 make soak-test`. Each cycle edits the web service, writes a database row, builds and runs a worker, sleeps and wakes the project and checks the response and container count. The final checks count committed rows and compare the containers, networks and volumes before setup and after teardown.
 
-The script prints a CSV path under `build` with elapsed seconds, cycle, VM resident memory, CPU usage, allocated disk space and open file count. After five warmup cycles, it compares the first ten samples with the last two ten-sample windows. It flags successive increases exceeding 512 MiB of memory, 30 CPU percentage points, 1 GiB of allocated disk or 32 open files relative to the baseline. Inspect a failure for growing caches and logs as well as leaked resources.
+The script prints a CSV path under `build` with elapsed seconds, cycle, VM resident memory, CPU usage, allocated disk space, open file counts for the VM process and guest engine, and container, network and volume counts. After five warmup cycles, it compares the first ten samples with the last two ten-sample windows. It flags successive increases exceeding 512 MiB of memory, 30 CPU percentage points, 1 GiB of allocated disk, 32 host descriptors or 16 guest engine descriptors relative to the baseline. Any sustained increase across those windows in container, network or volume counts also fails the run. Inspect a failure for growing caches and logs as well as leaked resources.
 
 ## Access to Mac files
 

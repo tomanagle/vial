@@ -120,11 +120,13 @@ This prevents accidents, but it doesn't lock an agent in: one that can run comma
 
 ## Work on it
 
+The [architecture guide](docs/architecture.md) follows a Docker request through Vial and explains how the engine saves changes and recovers after a crash.
+
 | Command | What it does |
 |---|---|
 | `make verify` | Builds Vial and runs the [core test suite](docs/plan.md), including stress and power-loss tests |
 | `make test` | Runs the unit tests |
-| `make check` | Typechecks and lints |
+| `make check` | Typechecks, lints and tests RAM disk cleanup with simulated devices |
 | `make kernel` | Builds the Linux kernel, which takes a few minutes the first time |
 | `make fex` | Builds [FEX](https://github.com/FEX-Emu/FEX), which runs programs for Intel CPUs. It takes a few minutes the first time |
 | `make graphics` | Builds virglrenderer and downloads MoltenVK, which let containers use the GPU. It takes about a minute the first time |
