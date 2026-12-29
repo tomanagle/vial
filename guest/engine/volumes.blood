@@ -173,6 +173,9 @@ fn Engine.users_of(e: Engine, volume: str) -> Vec<u64> {
 /// Removes a volume that no container has. Returns the folder in the trash that it's in now.
 fn Engine.remove_volume(mut e: Engine, name: str) -> str needs { std.sys.Host, linux.Sys } fails { Problem } {
     if !e.volumes.contains(name) { fail problem(404, "get $name: no such volume") }
+    // A skipped container could be the only owner. This also covers
+    // explicit removal with force, which bypasses the prune route.
+    if !e.inventory.complete() { fail problem(503, e.inventory.warnings[0]) }
     let users: Vec<str> = []
     for n in e.users_of(name) { users.push(e.containers[n].saved.id.clone()) }
     if !users.is_empty() { fail problem(409, "remove $name: volume is in use - [${joined(users, ", ")}]") }
