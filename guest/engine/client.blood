@@ -17,6 +17,7 @@ struct Client {
     last: bool
     doing: Doing
 
+    operation: str
     request: Option<http1.Request>
     /// The program that should talk to BuildKit for it, and what that has to know.
     for_builder: (str, str)
@@ -89,7 +90,7 @@ const CONTENT_MAX: u64 = 8388608
 priv fn Client.new() -> Client {
     Client {
         fd: -1, watching: 0, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), ended: false, closing: false, last: false
-        doing: .Request, request: .None, for_builder: ("", ""), build: "", files: "", body: .Rest, content: std.bytes.Bytes.new(), brief: false, skipping: false, container: 0, exec: -1, removed: false
+        doing: .Request, operation: "OTHER other", request: .None, for_builder: ("", ""), build: "", files: "", body: .Rest, content: std.bytes.Bytes.new(), brief: false, skipping: false, container: 0, exec: -1, removed: false
         sends_input: false, streams: (false, false), framed: false
         log: LogReader { parts: [], live: std.bytes.Bytes.new(), over: false, output: false, errors: false, times: false, follow: false, since: 0, until: 0 }, events: std.Default.default(), stats: std.Default.default(), pull: 0, project: 0
     }
@@ -268,6 +269,7 @@ const OLDEST_VERSION: str = "1.40"
 
 /// Sends a whole answer. An empty text is an answer without a body.
 fn Engine.respond(mut e: Engine, n: u64, status: u16, json: str) {
+    if status >= 400 { e.failed_request(n, status) }
     let fields = usual_fields()
     if !json.is_empty() { fields.push(("Content-Type", "application/json")) }
     fields.push(("Content-Length", "${json.len()}"))
@@ -293,6 +295,7 @@ fn Engine.finish_response(mut e: Engine, n: u64) {
 /// Gets ready for the next request, if there will be one.
 fn Engine.answered(mut e: Engine, n: u64) {
     e.clients[n].doing = .Request
+    e.clients[n].operation = "OTHER other"
     if e.clients[n].last { e.clients[n].closing = true }
 }
 

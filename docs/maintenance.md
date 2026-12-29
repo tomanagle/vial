@@ -59,3 +59,9 @@ vial start
 ```
 
 Log defaults apply to newly created containers. Explicit Docker options take precedence. A log size of zero leaves rotation disabled by default. The cache budget is a BuildKit garbage collection target in decimal MB. Active builds can exceed it. Zero restores BuildKit defaults. The guest agent checks file-cache memory at the chosen interval (5–3600 seconds, default 30) and checks more often under Mac memory pressure. These settings live in `resources.json` in the Vial home, outside the guest disk.
+
+## Collect diagnostics
+
+Run `vial diagnostics` or `vial diagnostics report.zip`. Vial creates a private ZIP with a single `report.json`. It does not upload anything. Review the report before sharing it.
+
+The report includes host and guest storage, VM health, counts of recognized error categories in the last MiB of the VM log, and up to 32 recent failed HTTP responses by method, API category and status. It omits raw errors, object names, paths, headers, request bodies, environment values and container output. The request history is in memory and resets on engine restart. Errors inside an already open stream may have no HTTP failure status. If the engine is down, the report marks collection incomplete and retains the available host measurements.

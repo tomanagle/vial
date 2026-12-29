@@ -7,6 +7,7 @@ fn Engine.answer(mut e: Engine, n: u64, r: http1.Request, body: std.bytes.Bytes)
     let path = t.path.clone()
     if path[0].len() > 1 && path[0].starts_with("v") && is_digit(path[0].byte(1)) { check_version(path.remove(0) ?? "")? }
     if path.is_empty() { fail problem(404, "page not found") }
+    e.clients[n].operation = operation_kind(r.method, path[0])
     if path[0] == "_ping" {
         e.ping(n, r.method == "HEAD")
         return
@@ -44,6 +45,7 @@ fn Engine.answer(mut e: Engine, n: u64, r: http1.Request, body: std.bytes.Bytes)
             let _ = rest.remove(0) ?? ""
             e.answer_about_projects(n, r.method, rest)?
         }
+        "GET vial" if rest.len() == 1 && rest[0] == "failures" => e.respond(n, 200, std.json.encode(e.failures))
         "GET vial" if rest.len() == 1 && rest[0] == "domains" => e.respond(n, 200, std.json.encode(e.domains_view()))
         "GET vial" if rest.len() == 1 && rest[0] == "overview" => e.respond(n, 200, std.json.encode(e.overview()))
         "GET vial" if rest.len() == 1 && rest[0] == "uses" => e.respond(n, 200, std.json.encode(e.uses()))

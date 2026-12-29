@@ -4,6 +4,7 @@ namespace engine
 /// where they are and get used again, so those numbers stay right.
 struct Engine {
     poller: std.sys.Poller
+    failures: Vec<FailedRequest>
     clients: Vec<Client>
     programs: Vec<Program>
     containers: Vec<Container>
@@ -104,7 +105,7 @@ priv fn prepare() -> Engine needs { std.sys.Host, linux.Sys } fails { Problem } 
     let list = std.sys.Fs.read("/etc/seccomp.json") ?? fail problem(500, "could not read /etc/seccomp.json")
     let e = Engine {
         poller: std.sys.Poll.open() ?? fail problem(500, "could not wait for events")
-        clients: [], programs: [], containers: [], execs: [], images: [], pulls: [], networks: [], volumes: Map.new(), jobs: [], agent: Agent.new(), builder: Builder.new(), host_net: -1, host_sockets: -1, host_ports: [], next_port: FIRST_PORT
+        failures: [], clients: [], programs: [], containers: [], execs: [], images: [], pulls: [], networks: [], volumes: Map.new(), jobs: [], agent: Agent.new(), builder: Builder.new(), host_net: -1, host_sockets: -1, host_ports: [], next_port: FIRST_PORT
         defaults: defaults(std.sys.Fs.read_text("/proc/cmdline") ?? "")
         domains: Domains.new(std.sys.Fs.read_text("/proc/cmdline") ?? "")
         routes: linux.open_netlink(linux.ROUTES) ?? fail problem(500, "could not set up networks")

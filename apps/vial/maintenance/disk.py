@@ -16,10 +16,10 @@ GIB = 1024 ** 3
 PROJECT = 'com.docker.compose.project'
 
 
-def api(home, path):
-    client = HTTPConnection('localhost', timeout=120)
+def api(home, path, timeout=120):
+    client = HTTPConnection('localhost', timeout=timeout)
     client.sock = socket.socket(socket.AF_UNIX)
-    client.sock.settimeout(120)
+    client.sock.settimeout(timeout)
     try:
         client.sock.connect(str(home / 'run/docker.sock'))
         client.request('GET', '/v1.45' + path)

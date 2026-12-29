@@ -31,7 +31,7 @@ Vial keeps its images, containers and log in `~/.vial`. The VM disk, `data.img`,
 
 `vial status` shows the VM and disk settings. If Docker can't connect, run `vial doctor` to check the VM, Docker context, Compose, Buildx and free Mac storage. It leaves your settings alone.
 
-See [data and recovery](docs/maintenance.md) for whole-VM backups and restoring individual named volumes.
+See [data and recovery](docs/maintenance.md) for backups, disk repair and upgrades. Use `vial resources` for project memory, CPU and storage usage. `vial diagnostics` writes a redacted support archive for you to review.
 
 On a user-defined bridge, `docker network create --ipv6 dev` adds local IPv6 addresses alongside IPv4. You can specify one IPv4 subnet and one IPv6 `/64`. Containers can use each other's names over either protocol. Published ports and internet access still use IPv4.
 

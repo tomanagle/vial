@@ -116,6 +116,7 @@ resource-test: all ## Verify VM limits, container OOM handling, cleanup and diag
 	bash tests/daily/resources.sh
 	bash tests/daily/budgets.sh
 	bash tests/daily/doctor.sh
+	bash tests/daily/diagnostics.sh
 
 apps-test: all ## Check development apps and services in local Compose fixtures
 	bash tests/daily/apps.sh

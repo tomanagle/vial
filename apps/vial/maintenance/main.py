@@ -10,6 +10,7 @@ import storage
 import disk
 import repair
 import resources
+import diagnostics
 import upgrade
 
 
@@ -21,6 +22,7 @@ def main():
     disk.register(commands)
     repair.register(commands)
     resources.register(commands)
+    diagnostics.register(commands)
     for name, function in [('backup', storage.backup), ('restore', storage.restore)]:
         command = commands.add_parser(name)
         command.add_argument('directory', type=Path)

@@ -1,0 +1,23 @@
+namespace engine
+
+// Never keep the request URL, object name, headers, body or error text.
+// A fixed vocabulary lets the host share failures without sharing inputs.
+@derive(std.Json)
+struct FailedRequest { operation: str, status: u16 }
+
+fn operation_kind(method: str, family: str) -> str {
+    let verb = match method {
+        "GET" | "POST" | "HEAD" | "PUT" | "DELETE" => method.clone()
+        _ => "OTHER"
+    }
+    let area = match family {
+        "containers" | "networks" | "volumes" | "images" | "build" | "builder" | "exec" | "system" | "vial" => family.clone()
+        _ => "other"
+    }
+    "$verb $area"
+}
+
+fn Engine.failed_request(mut e: Engine, n: u64, status: u16) {
+    if e.failures.len() == 32 { let _ = e.failures.try_remove(0) }
+    e.failures.push(FailedRequest { operation: e.clients[n].operation.clone(), status })
+}

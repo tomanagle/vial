@@ -1,0 +1,6 @@
+namespace engine
+
+test "support records retain only recognized operation categories" {
+    assert operation_kind("POST", "containers") == "POST containers"
+    assert operation_kind("private", "secret") == "OTHER other"
+}
