@@ -4,12 +4,9 @@ namespace sharefs
 /// file is the slowest thing about reading a small one, and programs often come back.
 ///
 /// Everyone shares one descriptor, since reads and writes say where. It also keeps files that were
-/// deleted while open. When Linux has a file's content already, nobody reads it from us. So we only
-/// promise to open a file that a program wants to read, and do it when someone needs it.
+/// deleted or replaced on the Mac between a successful guest open and the first read.
 linear struct OpenFiles {
     parts: Vec<std.sync.Mutex<Part>>
-    /// How many files we've promised to open.
-    promised: std.sync.Atomic<u64>
 }
 
 /// Files are spread over these, so that CPUs seldom wait for each other.
@@ -42,20 +39,18 @@ struct OpenFile {
 }
 
 const NOWHERE: u64 = 0xffffffffffffffff
-/// Instead of a descriptor, for a file that isn't open yet and for no file.
-const PROMISED: i32 = -2
 const CLOSED: i32 = -1
 const NOT_OPEN: OpenFile = OpenFile { fd: -1, users: 0, writes: false, slow: false, place: 0xffffffffffffffff, idle: false, before: -1 }
 
 fn OpenFiles.new() -> OpenFiles {
     let parts = Vec.new_linear<std.sync.Mutex<Part>>()
     for _ in 0..PARTS { parts.push_linear(std.sync.Mutex.new(Part { files: Map.new(), spare: Vec.filled(SPARE, 0u64), next: 0 })) }
-    OpenFiles { parts: move parts, promised: std.sync.Atomic.new(0u64) }
+    OpenFiles { parts: move parts }
 }
 
 fn OpenFiles.free(move o: OpenFiles) needs { Mac } {
     o.close_all()
-    let OpenFiles { parts, .. } = move o
+    let OpenFiles { parts } = move o
     parts.drain_with { move p => let _ = std.sync.Mutex.into_inner(move p) }
 }
 
@@ -78,66 +73,6 @@ fn OpenFiles.join(o: OpenFiles, node: u64, writes: bool) -> Option<OpenFile> {
     }
 }
 
-/// Notes that someone uses a file, without opening it. Someone else may have opened it meanwhile.
-fn OpenFiles.promise(o: OpenFiles, node: u64) {
-    o.parts[part_of(node)].with { mut p =>
-        let f = p.files.get(node) ?? {
-            let _ = o.promised.fetch_add(1, .AcqRel)
-            OpenFile { fd: PROMISED, place: NOWHERE, ..NOT_OPEN }
-        }
-        if f.place != NOWHERE {
-            p.spare[f.place] = 0
-            f.place = NOWHERE
-        }
-        f.users += 1
-        p.files.insert(node, f)
-    }
-}
-
-/// Keeps a promise with `fd`. The result is the descriptor to use, or `CLOSED` when nobody needs it
-/// anymore.
-fn OpenFiles.keep_promise(o: OpenFiles, node: u64, fd: i32) -> i32 needs { Mac } {
-    o.parts[part_of(node)].with { mut p =>
-        let f = p.files.get(node) ?? {
-            close(fd)
-            return CLOSED
-        }
-        if f.fd != PROMISED {
-            close(fd)
-            return f.fd
-        }
-        let _ = o.promised.fetch_sub(1, .AcqRel)
-        f.fd = fd
-        p.files.insert(node, f)
-        fd
-    }
-}
-
-/// Whether there's a promise to open `node`.
-fn OpenFiles.owes(o: OpenFiles, node: u64) -> bool { o.promised.load(.Acquire) > 0 && (o.find(node) ?? NOT_OPEN).fd == PROMISED }
-
-/// Whether there's any promise at all.
-fn OpenFiles.owes_any(o: OpenFiles) -> bool { o.promised.load(.Acquire) > 0 }
-
-/// The promises that are older than the last call.
-fn OpenFiles.old_promises(o: OpenFiles) -> Vec<u64> {
-    let out: Vec<u64> = []
-    if !o.owes_any() { return out }
-    for i in 0..PARTS {
-        let nodes = o.parts[i].with { mut p =>
-            let old: Vec<u64> = []
-            for node in p.files.keys() {
-                let f = p.files.get(node) ?? continue
-                if f.fd != PROMISED { continue }
-                if f.idle { old.push(node) } else { p.files.insert(node, OpenFile { idle: true, ..f }) }
-            }
-            old
-        }
-        out.append_copy(nodes)
-    }
-    out
-}
-
 /// A file that someone has open, for as long as they do.
 fn OpenFiles.find(o: OpenFiles, node: u64) -> Option<OpenFile> { o.parts[part_of(node)].with { mut p => (try p.files.get(node)).ok() } }
 
@@ -145,7 +80,7 @@ fn OpenFiles.close_all(o: OpenFiles) needs { Mac } {
     for i in 0..PARTS {
         o.parts[i].with { mut p =>
             for f in p.files.values() {
-                if f.fd == PROMISED { let _ = o.promised.fetch_sub(1, .AcqRel) } else { close(f.fd) }
+                close(f.fd)
                 if f.before != CLOSED { close(f.before) }
             }
             p = Part { files: Map.new(), spare: Vec.filled(SPARE, 0u64), next: 0 }
@@ -160,11 +95,6 @@ fn OpenFiles.add(o: OpenFiles, node: u64, fd: i32, writes: bool, flags: u32) -> 
         let f = OpenFile { fd, users: 1, writes, slow: flags & ELSEWHERE != 0, place: NOWHERE, ..NOT_OPEN }
         if (try p.files.get(node)) is .Ok(old) {
             if old.place != NOWHERE { p.spare[old.place] = 0 }
-            if old.fd == PROMISED {
-                let _ = o.promised.fetch_sub(1, .AcqRel)
-                p.files.insert(node, OpenFile { users: old.users + 1, ..f })
-                return OpenFile { users: old.users + 1, ..f }
-            }
             if old.writes || !writes {
                 close(fd)
                 f = OpenFile { users: old.users + 1, place: NOWHERE, idle: false, ..old }
@@ -187,11 +117,6 @@ fn OpenFiles.leave(o: OpenFiles, node: u64) needs { Mac } {
         f.users -= 1
         if f.users > 0 {
             p.files.insert(node, f)
-            return
-        }
-        if f.fd == PROMISED {
-            let _ = o.promised.fetch_sub(1, .AcqRel)
-            let _ = p.files.remove(node)
             return
         }
         if f.before != CLOSED {

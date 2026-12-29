@@ -226,7 +226,7 @@ pub fn Share.serve(s: Share, tidies: bool) needs { bus.Ram, bus.Irq, Mac, Events
         if !tidies {
             s.bell.acquire(1)
         } else if !s.bell.acquire_timeout(1, std.time.seconds(TIDY_SECONDS)) {
-            s.server.tidy()
+            s.server.open.tidy()
             continue
         }
         if s.closing.load(.SeqCst) { return }
@@ -371,7 +371,7 @@ priv fn Share.finish(s: Share, mut j: Job) -> u32 needs { bus.Ram, Mac } {
     if j.request.kind == READ {
         let at = if j.chain.writable.is_empty() { return 0 } else { j.chain.writable[0] }
         if at.len < ANSWER_HEAD || !virtio.skip_front(mut j.chain.writable, ANSWER_HEAD) { return 0 }
-        let got = try s.server.read_content(j.file, j.request, j.chain.writable.view_of())
+        let got = try read_content(j.file, j.request, j.chain.writable.view_of())
         let (size, code) = match got {
             .Ok(n) => (n, 0i32)
             .Err(e) => (0u64, to_linux(e.code))
@@ -416,10 +416,9 @@ priv fn Server.takes_long(s: Server, j: Job) -> bool {
 }
 
 /// Reads a part of a file into `to`.
-priv fn Server.read_content(s: Server, f: OpenFile, r: Request, to: [bus.Span]) -> u64 needs { bus.Ram, Mac } fails { std.os.Errno } {
+priv fn read_content(f: OpenFile, r: Request, to: [bus.Span]) -> u64 needs { bus.Ram } fails { std.os.Errno } {
     if f.fd == CLOSED { fail errno(EIO) }
-    let fd = if f.fd == PROMISED { s.keep_promise(r.node)? } else { f.fd }
-    moved_bytes(try bus.Ram.file_read(fd, r.u64_at(8), to))?
+    moved_bytes(try bus.Ram.file_read(f.fd, r.u64_at(8), to))?
 }
 
 /// Linux wants to know what the file is like now.

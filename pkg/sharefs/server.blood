@@ -81,7 +81,6 @@ fn Server.answer(s: Server, r: Request, mut out: std.bytes.Bytes) needs { Mac } 
         }
         UNLINK => {
             let path = s.nodes.path(r.node, r.text(0)?)
-            s.keep_before_loss(path)
             if (try Mac.unlink(path.view_of())) is .Err(e) && !s.went_along(r.node, r.text(0)?, e) { fail e }
         }
         RMDIR => { let _ = Mac.rmdir(s.nodes.path(r.node, r.text(0)?).view_of())? }
@@ -96,7 +95,7 @@ fn Server.answer(s: Server, r: Request, mut out: std.bytes.Bytes) needs { Mac } 
         CREATE => s.create(r, mut out)?
         RELEASE => s.open.leave(r.node)
         FSYNC => {
-            let f = s.use(r.node, false) ?? fail errno(EINVAL)
+            let f = s.open.join(r.node, false) ?? fail errno(EINVAL)
             let got = try save(f.fd)
             s.open.leave(r.node)
             got?
@@ -132,7 +131,7 @@ fn Server.answer(s: Server, r: Request, mut out: std.bytes.Bytes) needs { Mac } 
         REMOVEXATTR => { let _ = Mac.removexattr(s.nodes.path(r.node, []).view_of(), attribute_name(r.text(0)?, EPERM)?.view_of(), 1)? }
         FALLOCATE => s.make_room(r)?
         LSEEK => {
-            let f = s.use(r.node, false) ?? fail errno(EINVAL)
+            let f = s.open.join(r.node, false) ?? fail errno(EINVAL)
             // The Mac has the numbers for holes and data the other way round.
             let what: i32 = if r.u32_at(16) == 3 { 4 } else { 3 }
             let got = try Mac.lseek(f.fd, r.u64_at(8).cast_signed(), what)
@@ -202,7 +201,7 @@ priv fn Server.facts(s: Server, node: u64, closely: bool) -> Facts needs { Mac }
         .Err(e) => {
             // Someone may still use it after it was deleted.
             if e.code != ENOENT { fail e }
-            let f = s.use(node, false) ?? fail e
+            let f = s.open.join(node, false) ?? fail e
             let facts = try look_closely_at_open(f.fd)
             s.open.leave(node)
             facts?
@@ -222,7 +221,7 @@ priv fn Server.went_along(s: Server, folder: u64, name: [u8], why: std.os.Errno)
 priv fn Server.change(s: Server, r: Request) needs { Mac } fails { std.os.Errno } {
     let what = r.u32_at(0)
     let path = s.nodes.path(r.node, [])
-    let open = s.use(r.node, what & SET_SIZE != 0)
+    let open = s.open.join(r.node, what & SET_SIZE != 0)
     let got = try {
         if what & SET_SIZE != 0 {
             let size = r.u64_at(16).cast_signed()
@@ -295,7 +294,6 @@ priv fn Server.rename(s: Server, r: Request, names: u64, flags: u32) needs { Mac
         2 => 2
         _ => fail errno(EINVAL)
     }
-    s.keep_before_loss(to)
     let _ = Mac.rename(HERE, from.view_of(), HERE, to.view_of(), how)?
     s.nodes.moved(from.view_of(), to.view_of())
 }
@@ -311,15 +309,6 @@ priv fn Server.open_node(s: Server, r: Request, mut out: std.bytes.Bytes) needs 
     let known = s.open.find(r.node)
     let used = (known ?? NOT_OPEN).users > 0
     let path = s.nodes.path(r.node, [])
-    if !writes && (known ?? NOT_OPEN).fd < 0 && !is_listed(r.node) {
-        let facts = look_closely_at(path.view_of())?
-        if s.can_read(facts) {
-            s.open.promise(r.node)
-            put_opened(mut out)
-            put_attributes(mut out, r.node, facts, s.me, s.trust)
-            return
-        }
-    }
     let f = s.open.join(r.node, writes) ?? {
         let fd = open_as(path, flags, 0, 0)?
         s.add_open(r.node, fd, writes)?
@@ -335,39 +324,6 @@ priv fn Server.open_node(s: Server, r: Request, mut out: std.bytes.Bytes) needs 
     if got is .Err(_) { s.open.leave(r.node) }
     put_opened(mut out)
     put_attributes(mut out, r.node, got?, s.me, s.trust)
-}
-
-/// Whether opening a file to read it will work, and soon.
-priv fn Server.can_read(s: Server, f: Facts) -> bool { f.mode & KIND == REGULAR && f.owner == s.me && f.mode & 0o400 != 0 && f.flags & ELSEWHERE == 0 }
-
-/// Joins those who use a file, if someone does. It's open then. Call `OpenFiles.leave` afterwards.
-fn Server.use(s: Server, node: u64, writes: bool) -> Option<OpenFile> needs { Mac } {
-    let f = s.open.join(node, writes) ?? return .None
-    if f.fd != PROMISED { return .Some(f) }
-    let fd = s.keep_promise(node) ?? {
-        s.open.leave(node)
-        return .None
-    }
-    .Some(OpenFile { fd, ..f })
-}
-
-/// Opens a file that we've promised to open.
-fn Server.keep_promise(s: Server, node: u64) -> i32 needs { Mac } fails { std.os.Errno } {
-    s.open.keep_promise(node, open_file(s.nodes.path(node, []).view_of(), O_RDONLY, 0)?)
-}
-
-/// Opens the file at `path` if we've promised to, because it's about to lose its name.
-priv fn Server.keep_before_loss(s: Server, path: std.bytes.Bytes) needs { Mac } {
-    if !s.open.owes_any() { return }
-    let f = look_at(path.view_of()) ?? return
-    if s.open.owes(f.file) { let _ = (try s.keep_promise(f.file)).ok() }
-}
-
-/// Closes what nobody has used for a while. Files that programs hold open without reading them get opened
-/// here, because someone on the Mac could delete them.
-fn Server.tidy(s: Server) needs { Mac } {
-    for node in s.open.old_promises() { let _ = (try s.keep_promise(node)).ok() }
-    s.open.tidy()
 }
 
 /// Adds a file that was just opened.
@@ -434,7 +390,7 @@ priv fn Server.make_room(s: Server, r: Request) needs { Mac } fails { std.os.Err
     if how & ~(keep_size | hole) != 0 { fail errno(ENOTSUP) }
     let start = r.u64_at(8)
     let size = r.u64_at(16)
-    let f = s.use(r.node, true) ?? fail errno(EINVAL)
+    let f = s.open.join(r.node, true) ?? fail errno(EINVAL)
     let got = try {
         if how & hole != 0 {
             // The Mac only does whole blocks. The rest would have to become zeros, which it doesn't promise.

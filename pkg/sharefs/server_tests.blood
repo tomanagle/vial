@@ -135,6 +135,23 @@ test "a file that someone reads outlives its name" {
     }
 }
 
+test "a Mac replacement before the first read preserves the open file" {
+    provide { Mac, std.sys.Host } {
+        let path = make_folder("replace")
+        defer remove_folder(path)
+        std.sys.write_text("$path/current", "old")?
+        std.sys.write_text("$path/next", "replacement")?
+        let s = Setting.new(path)?
+        defer s.free()
+        let old = s.node("current")?
+        let _ = s.ask(request(OPEN, old, [0, 0]))?
+        let _ = Mac.rename(HERE, ended("$path/next").view_of(), HERE, ended("$path/current").view_of(), 0)?
+        assert s.node("current")? != old
+        assert std.bytes.load_u64_le(s.ask(request(GETATTR, old, [0, 0, 0, 0]))?.view_of(), 16 + 8) == 3
+        let _ = s.ask(request(RELEASE, old, []))?
+    }
+}
+
 test "files, folders and disks can be saved" {
     provide { Mac, std.sys.Host } {
         let path = make_folder("save")

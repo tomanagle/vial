@@ -69,7 +69,7 @@ fn Listings.clear(l: Listings) { for i in 0..PARTS { l.parts[i].with { mut p => 
 
 /// Reads a folder from the Mac.
 fn Server.read_folder(s: Server, node: u64) -> Lines needs { Mac } fails { std.os.Errno } {
-    let folder = s.use(node, false) ?? s.open.add(node, open_file(s.nodes.path(node, []).view_of(), O_RDONLY, 0)?, false, 0)
+    let folder = s.open.join(node, false) ?? s.open.add(node, open_file(s.nodes.path(node, []).view_of(), O_RDONLY, 0)?, false, 0)
     let got = s.listings.turns[node % PARTS].with { mut _turn => try s.read_lines(node, folder.fd) }
     s.open.leave(node)
     match move got {

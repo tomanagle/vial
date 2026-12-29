@@ -42,6 +42,28 @@ test "$(stat -f %Lp "$share/$name")" = 640
 chmod 444 "$share/$name"
 if d exec -u 0 peer sh -c 'echo wrong >>"$1"' sh "$name"; then exit 1; fi
 grep -qx changed "$share/$name"
+# An open handle must keep the original bytes even if the Mac replaces
+# the file before the guest issues its first read.
+printf original >"$share/held"
+printf replacement >"$share/replacement"
+docker --context vial exec peer python -c '
+from pathlib import Path
+import time
+with open("held", "rb") as f:
+    Path("opened").touch()
+    for _ in range(200):
+        if Path("replaced").exists(): break
+        time.sleep(.05)
+    else: raise TimeoutError()
+    assert f.read() == b"original"
+assert Path("held").read_bytes() == b"replacement"' &
+reader=$!
+for i in {1..100}; do test ! -f "$share/opened" || break; sleep .05; done
+test -f "$share/opened"
+mv "$share/replacement" "$share/held"
+touch "$share/replaced"
+wait "$reader"
+echo 'ok: open handle survives a Mac replacement before the first read'
 # Replace a file while the other side repeatedly opens it. Each read must
 # see one complete generation, including under an editor-style rename.
 cat >"$share/atomic.py" <<'PY'
