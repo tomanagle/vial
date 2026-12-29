@@ -93,6 +93,7 @@ network-test: all ## Check port conflicts, dual stack, DNS, WebSockets, proxies 
 	bash tests/daily/ports.sh
 	bash tests/daily/dual.sh
 	bash tests/daily/network.sh
+	bash tests/daily/concurrent.sh
 	bash tests/daily/reconnect.sh
 	bash tests/daily/proxy.sh
 
