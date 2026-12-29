@@ -12,3 +12,16 @@ fn maintenance(home: client.Home, action: str, words: Vec<str>) needs { std.sys.
     if !output.stdout.is_empty() { say(output.stdout.trim()) }
     if !(output.status is .Code { code: 0 }) { fail problem(output.stderr.trim()) }
 }
+
+@derive(std.Json, Copy)
+priv struct ResourceOptions { log_mib: u64, log_files: u64, cache_mb: u64, reclaim_seconds: u64 }
+
+fn resource_options(home: client.Home) -> str needs { std.sys.Fs } fails { client.Problem } {
+    let path = "${home.path}/resources.json"
+    let message = "Invalid resource settings at $path"
+    if !(std.sys.Fs.exists(path) ?? fail problem(message)) { return "" }
+    let limits = oci.read_json<ResourceOptions>(std.sys.Fs.read(path) ?? fail problem(message)) ?? fail problem(message)
+    if limits.log_mib > 1048576 || limits.log_files < 1 || limits.log_files > 64 || limits.cache_mb > 1048576 ||
+        limits.reclaim_seconds < 5 || limits.reclaim_seconds > 3600 { fail problem(message) }
+    " vial.log_mib=${limits.log_mib} vial.log_files=${limits.log_files} vial.cache_mb=${limits.cache_mb} vial.reclaim_seconds=${limits.reclaim_seconds}"
+}

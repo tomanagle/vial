@@ -177,6 +177,7 @@ fn Engine.create_container(mut e: Engine, name: str, body: [u8], platform: Optio
     let setup = oci.read_json<Setup>(body) ?? fail problem(400, "invalid container config")
     let extras = oci.read_json<Extras>(body) ?? fail problem(400, "invalid container config")
     let terms = effective_terms(extras.host_config)?
+    e.defaults.apply(mut terms.log_config)
     if terms.uts_mode == "host" && !setup.hostname.is_empty() { fail problem(400, "conflicting options: hostname and the UTS mode") }
     if !setup.stop_signal.is_empty() && signal_number(setup.stop_signal) is .None { fail problem(400, "invalid signal: ${setup.stop_signal}") }
 

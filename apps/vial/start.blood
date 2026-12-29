@@ -51,12 +51,13 @@ priv fn boot_disk(home: client.Home, move bundle: client.Bundle, cpus: Option<u3
     // It takes only what containers use, and gives that back.
     let megabytes = memory ?? (std.num.max(2 * GIB, mac_memory / 4) / 1048576).to_u32()
     let domains = read_domains()?
+    let options = resource_options(home)?
     let service = std.sys.command(bundle.service)
     for word in [
         "boot", "--kernel", bundle.kernel, "--image", bundle.root, "--disk", home.disk(), "--cpus", "$count", "--memory", "$megabytes", "--first-memory", FIRST_MEMORY
         "--socket", "${ports.DOCKER}=${home.docker_socket()}", "--socket", "${ports.STOP}=${home.stop_socket()}"
         "--service", "${ports.FETCH}=${bundle.fetch}", "--service", "${ports.RESOLVE}=${bundle.resolve}", "--network", "${ports.NETWORK}", "--share", "--graphics", bundle.graphics
-        "--append", "root=/dev/vda ro init=/bin/init $LINUX_OPTIONS${if domains.is_empty() { "" } else { " vial.domains=${std.text.join(domains, ",")}" }}"
+        "--append", "root=/dev/vda ro init=/bin/init $LINUX_OPTIONS$options${if domains.is_empty() { "" } else { " vial.domains=${std.text.join(domains, ",")}" }}"
     ] { std.sys.arg(mut service, word) }
     if !domains.is_empty() {
         for word in ["--service", "${ports.DOMAINS}=${bundle.domains}", "--socket", "${ports.DELIVER}=${home.deliver_socket()}"] { std.sys.arg(mut service, word) }

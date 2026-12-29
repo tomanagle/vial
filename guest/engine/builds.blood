@@ -95,7 +95,12 @@ priv fn Engine.make_builder(mut e: Engine, image: Image) needs { std.sys.Host, l
     for path in [BUILDER_STATE, BUILDER_RUN] { std.sys.Fs.make_dir_all(path) ?? fail problem(500, "could not make $path") }
     let host = linux.show_ip(ports.MAC)
     // What it runs shares its network. That's the container's, not the VM's.
-    let words = "[\"--oci-worker-net=host\",\"--oci-worker-labels=org.mobyproject.buildkit.worker.moby.host-gateway-ip=$host\",\"--allow-insecure-entitlement=network.host\",\"--allow-insecure-entitlement=device\"]"
+    let args: Vec<str> = ["--oci-worker-net=host", "--oci-worker-labels=org.mobyproject.buildkit.worker.moby.host-gateway-ip=$host", "--allow-insecure-entitlement=network.host", "--allow-insecure-entitlement=device"]
+    if e.defaults.cache_mb > 0 {
+        args.push("--oci-worker-gc")
+        args.push(e.defaults.cache_flag())
+    }
+    let words = std.json.encode(args)
     let binds = "[\"${BUILDER_STATE.replace(DATA, DOCKER_ROOT)}:/var/lib/buildkit\",\"${BUILDER_RUN.replace(DATA, DOCKER_ROOT)}:/run/buildkit\"]"
     let setup = "{\"Image\":\"$BUILDKIT\",\"Hostname\":\"buildkitsandbox\",\"Cmd\":$words,\"StopTimeout\":2,\"Healthcheck\":{\"Test\":[\"NONE\"]},\"HostConfig\":{\"Privileged\":true,\"Binds\":$binds}}"
     let c = e.create_container("", std.bytes.of_str(setup).view_of(), .None, .Some(image.clone()))?
@@ -112,6 +117,12 @@ priv fn Engine.make_builder(mut e: Engine, image: Image) needs { std.sys.Host, l
 /// Takes the container of an earlier run of the VM. Returns whether it's of any use.
 fn Engine.adopt_builder(mut e: Engine, c: u64) -> bool {
     if e.containers[c].saved.image != BUILDKIT_DIGEST { return false }
+    // Recreate the daemon with the same persistent cache when the budget changes.
+    let prior = ""
+    for arg in e.containers[c].saved.command {
+        if arg.starts_with("--oci-worker-gc-keepstorage=") { prior = arg.clone() }
+    }
+    if prior != e.defaults.cache_flag() { return false }
     // Earlier Vials had another name for its folders.
     for m in e.containers[c].saved.mounts { if m.source.starts_with("$DATA/") { return false } }
     e.builder.container = c

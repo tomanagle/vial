@@ -114,6 +114,7 @@ storage-test: all build/empty.ext4 ## Interrupt pulls and transactions and fill 
 
 resource-test: all ## Verify VM limits, container OOM handling, cleanup and diagnostics
 	bash tests/daily/resources.sh
+	bash tests/daily/budgets.sh
 	bash tests/daily/doctor.sh
 
 apps-test: all ## Check development apps and services in local Compose fixtures

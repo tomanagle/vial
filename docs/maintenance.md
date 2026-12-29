@@ -45,3 +45,17 @@ Install `e2fsprogs` and stop Vial. Run `vial repair` for a read-only ext4 check 
 - `vial repair --recover DIR` replaces the whole disk from a verified backup and retains the damaged disk. Changes after the backup will be absent from the recovered VM.
 
 Preserve the original and the journal if repair fails. Filesystem repair cannot reconstruct invalid application records.
+
+## Resource defaults
+
+`vial resources` groups running and stopped containers by Compose project and reports current memory, cumulative CPU seconds and disk usage. Disk attribution uses Compose labels. Containers outside Compose appear by name for CPU and memory, and their unlabelled storage is grouped separately.
+
+Stop Vial before changing the settings. Omitted settings retain their current values.
+
+```sh
+vial stop
+vial resources set --log-mib 10 --log-files 3 --cache-mb 4096 --reclaim-seconds 30
+vial start
+```
+
+Log defaults apply to newly created containers. Explicit Docker options take precedence. A log size of zero leaves rotation disabled by default. The cache budget is a BuildKit garbage collection target in decimal MB. Active builds can exceed it. Zero restores BuildKit defaults. The guest agent checks file-cache memory at the chosen interval (5–3600 seconds, default 30) and checks more often under Mac memory pressure. These settings live in `resources.json` in the Vial home, outside the guest disk.

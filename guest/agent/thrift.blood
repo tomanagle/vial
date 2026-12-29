@@ -85,10 +85,15 @@ fn Thrift.plan(mut t: Thrift, now: Household) -> Chores {
 
 /// Goes on for as long as the VM runs, unless Linux doesn't say how it's doing.
 fn save_memory() needs { std.sys.Host, linux.Sys } {
+    let interval = ROUND
+    for option in (std.sys.Fs.read_text("/proc/cmdline") ?? "").trim().split(" ") {
+        let value = option.strip_prefix("vial.reclaim_seconds=") ?? continue
+        interval = std.num.clamp(std.num.parse_u64(value) ?? 30, 5, 3600) * SECOND
+    }
     let mac: i32 = -1
     let t = Thrift.new(look_around(false) ?? return)
     loop {
-        std.sys.Clock.sleep(std.time.nanos(if t.before.hurry { HURRIED_ROUND } else { ROUND }))
+        std.sys.Clock.sleep(std.time.nanos(if t.before.hurry { HURRIED_ROUND } else { interval }))
         let chores = t.plan(look_around(is_mac_short(mut mac)) ?? return)
         // It returns an error when it couldn't take all of it, which is fine. With a swappiness of 0 it only
         // takes files.

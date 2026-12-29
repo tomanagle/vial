@@ -19,6 +19,11 @@ pub enum Command {
     Status
     @cli.Command(help: "Check the VM, Docker context, plugins and storage without changing anything")
     Doctor
+    @cli.Command(help: "Show project usage or configure log retention, build cache and memory reclamation")
+    Resources {
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Options")
+        words: Vec<str>
+    }
     @cli.Command(help: "Inspect a stopped disk or recover with --fix-filesystem or --recover DIR")
     Repair {
         @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Options")
@@ -96,7 +101,7 @@ pub fn main() -> u8 {
                 .Err(e) => complain(e)
             }
         }
-        if words.len() > 1 && (words[0] is "backup" | "restore" | "repair" | "disk") && words[1] != "--" {
+        if words.len() > 1 && (words[0] is "backup" | "restore" | "repair" | "disk" | "resources") && words[1] != "--" {
             let _ = (try words.insert(1, "--")).ok()
         }
         let command = try { cli.parse<Command>(words)? } catch { usage => return cli.report(usage) }
@@ -107,6 +112,7 @@ pub fn main() -> u8 {
                 .Stop => stop(home)?
                 .Status => return status(home)
                 .Doctor => return doctor(home)
+                .Resources { words } => maintenance(home, "resources", words)?
                 .Repair { words } => maintenance(home, "repair", words)?
                 .Disk { words } => maintenance(home, "disk", words)?
                 .Restore { words } => maintenance(home, "restore", words)?

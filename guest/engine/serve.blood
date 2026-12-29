@@ -24,6 +24,7 @@ struct Engine {
     host_sockets: i32
     host_ports: Vec<HostPort>
     domains: Domains
+    defaults: Defaults
     /// Where to look for the next free port on the Mac.
     next_port: u16
     timers: Vec<Timer>
@@ -104,6 +105,7 @@ priv fn prepare() -> Engine needs { std.sys.Host, linux.Sys } fails { Problem } 
     let e = Engine {
         poller: std.sys.Poll.open() ?? fail problem(500, "could not wait for events")
         clients: [], programs: [], containers: [], execs: [], images: [], pulls: [], networks: [], volumes: Map.new(), jobs: [], agent: Agent.new(), builder: Builder.new(), host_net: -1, host_sockets: -1, host_ports: [], next_port: FIRST_PORT
+        defaults: defaults(std.sys.Fs.read_text("/proc/cmdline") ?? "")
         domains: Domains.new(std.sys.Fs.read_text("/proc/cmdline") ?? "")
         routes: linux.open_netlink(linux.ROUTES) ?? fail problem(500, "could not set up networks")
         timers: [], projects: [], next_look: 0, presser: (0, 0), events: std.VecDeque.new(), strangers: []

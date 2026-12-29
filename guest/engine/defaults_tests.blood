@@ -1,0 +1,15 @@
+namespace engine
+
+test "resource defaults preserve per-container options and disabled logs" {
+    let d = defaults("quiet vial.log_mib=8 vial.log_files=3 vial.cache_mb=256")
+    let log = effective_terms("{}")?.log_config
+    d.apply(mut log)
+    assert log.retention()?.bytes == 8388608 && log.retention()?.files == 3
+    let custom = effective_terms(r#"{"LogConfig":{"Config":{"max-size":"-1","max-file":"1"}}}"#)?.log_config
+    d.apply(mut custom)
+    assert custom.retention()?.bytes == 0 && custom.retention()?.files == 1
+    let off = effective_terms(r#"{"LogConfig":{"Type":"none"}}"#)?.log_config
+    d.apply(mut off)
+    assert off.retention()?.files == 0
+    assert d.cache_flag() == "--oci-worker-gc-keepstorage=1,0,256"
+}

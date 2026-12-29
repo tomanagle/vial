@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import storage
 import disk
 import repair
+import resources
 import upgrade
 
 
@@ -19,6 +20,7 @@ def main():
     commands = parser.add_subparsers(required=True)
     disk.register(commands)
     repair.register(commands)
+    resources.register(commands)
     for name, function in [('backup', storage.backup), ('restore', storage.restore)]:
         command = commands.add_parser(name)
         command.add_argument('directory', type=Path)

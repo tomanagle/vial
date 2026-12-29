@@ -1,0 +1,25 @@
+namespace engine
+
+@derive(Copy, Default)
+struct Defaults { log_mib: u64, log_files: u64, cache_mb: u64 }
+
+fn defaults(options: str) -> Defaults {
+    let out: Defaults = std.Default.default()
+    for option in options.trim().split(" ") {
+        if (try option.strip_prefix("vial.log_mib=")) is .Ok(v) { out.log_mib = std.num.parse_u64(v) ?? 0 }
+        if (try option.strip_prefix("vial.log_files=")) is .Ok(v) { out.log_files = std.num.parse_u64(v) ?? 1 }
+        if (try option.strip_prefix("vial.cache_mb=")) is .Ok(v) { out.cache_mb = std.num.parse_u64(v) ?? 0 }
+    }
+    out
+}
+
+fn Defaults.apply(d: Defaults, mut log: LogConfig) {
+    if d.log_mib == 0 || log.driver != "json-file" { return }
+    if !log.options.contains("max-size") { log.options.insert("max-size", "${d.log_mib}m") }
+    if !log.options.contains("max-file") { log.options.insert("max-file", "${std.num.max(1u64, d.log_files)}") }
+}
+
+fn Defaults.cache_flag(d: Defaults) -> str {
+    if d.cache_mb == 0 { return "" }
+    "--oci-worker-gc-keepstorage=1,0,${d.cache_mb}"
+}
