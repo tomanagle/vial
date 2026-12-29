@@ -36,3 +36,12 @@ These clones share storage on the same Mac. Keep an independent backup and remov
 Use `vial disk` to see host allocation, guest free space and the bytes written to each Compose project's container layers and local volumes. Unlabelled objects appear under `(unassigned)`. Image layers and caches can be shared across projects. The report warns below 5 GiB free on the Mac. Guest warnings start below 10% free or 1 GiB, whichever is smaller.
 
 For offline changes install `brew install e2fsprogs`. Make a backup, run `vial stop`, then use `vial disk grow 64` to grow to 64 GiB or `vial disk reclaim` to copy only allocated ext4 blocks. Growth accepts whole GiB up to 1024. Neither command deletes Docker objects. Vial validates a temporary copy before switching. Leave enough Mac space for that copy. APFS snapshots can retain blocks after compaction.
+
+## Inspect and recover a stopped VM
+
+Install `e2fsprogs` and stop Vial. Run `vial repair` for a read-only ext4 check and a scan of image, container, network and volume records. It reports missing layers, duplicate tag owners and possible orphans. An orphan is a lead for investigation. Vial never deletes it during inspection.
+
+- `vial repair --fix-filesystem` runs the conservative filesystem repair mode on a clone and validates it before switching. The prior disk is retained.
+- `vial repair --recover DIR` replaces the whole disk from a verified backup and retains the damaged disk. Changes after the backup will be absent from the recovered VM.
+
+Preserve the original and the journal if repair fails. Filesystem repair cannot reconstruct invalid application records.

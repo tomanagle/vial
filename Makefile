@@ -100,6 +100,7 @@ storage-test: all build/empty.ext4 ## Interrupt pulls and transactions and fill 
 	bash tests/daily/backup.sh
 	bash tests/daily/upgrade.sh
 	bash tests/daily/disk.sh
+	bash tests/daily/repair.sh
 	bash tests/daily/recovery.sh
 	bash tests/daily/durable.sh
 	bash tests/daily/metadata.sh
