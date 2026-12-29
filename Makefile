@@ -84,6 +84,7 @@ compat-test: all ## Compare with a local Docker engine and check sparse files
 tools-test: all ## Exercise Testcontainers, Dev Containers, Compose Watch and BuildKit
 	bash tests/daily/tools.sh
 	bash tests/daily/development.sh
+	bash tests/daily/build-recovery.sh
 
 files-test: all ## Check Git, Vite, concurrent writes and watched renames on Mac shares
 	bash tests/daily/files.sh
