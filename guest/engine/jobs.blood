@@ -19,7 +19,7 @@ enum JobKind {
     /// Copies files into a container, or out of it. `file` is what the runtime reads, if it has to help.
     Visit { container: u64, id: str, file: str, put: bool }
     /// Gives a container that runs other limits.
-    Update { container: u64, id: str, terms: str }
+    Update { container: u64, id: str, terms: str, run: u64, prior: Vec<(str, str)> }
     /// Makes an image out of a container, which waits meanwhile if it `pauses`.
     Commit { container: u64, id: str, name: str, comment: str, pauses: bool }
     /// Answers the client on its own.
@@ -101,18 +101,25 @@ fn Engine.job_ended(mut e: Engine, pid: i32, status: i32) -> bool needs { std.sy
                 e.client_back(job.client, if status == 0 { "" } else { said }, !put)
                 e.visit_over(container, id, file)
             }
-            .Update { container, id, terms } => {
-                if status == 0 && !e.containers[container].gone && e.containers[container].saved.id == id {
-                    let updated = try e.container_updated(container, terms)
-                    if updated is .Err(p) {
-                        let why = "Limits changed at runtime but could not be saved. ${p.why}"
-                        if job.client != NOBODY { e.refuse(job.client, problem(500, why)) }
-                        std.sys.Stdio.eprintln("engine: $why")
-                        return true
-                    }
+            .Update { container, id, terms, run, prior } => {
+                let current = e.containers[container]
+                if current.gone || current.saved.id != id || current.run != run {
+                    if job.client != NOBODY { e.refuse(job.client, problem(409, "Container changed during update")) }
+                    return true
                 }
-                if job.client == NOBODY { return true }
-                if status == 0 { e.respond(job.client, 200, UPDATED) } else { e.refuse(job.client, problem(500, "Cannot update container $id: $said")) }
+                let why = if status == 0 { "" } else { "Cannot update container $id: $said" }
+                if status == 0 {
+                    let updated = try e.container_updated(container, terms)
+                    if updated is .Err(p) { why = p.why.clone() }
+                }
+                if !why.is_empty() {
+                    if !restore_limits(id, prior) {
+                        e.containers[container].uncertain_limits = .Some(run)
+                        why.push(" Could not restore all live limits. Restart container $id to reconcile them.")
+                        std.sys.Stdio.eprintln("engine: $why")
+                    }
+                    if job.client != NOBODY { e.refuse(job.client, problem(500, why)) }
+                } else if job.client != NOBODY { e.respond(job.client, 200, UPDATED) }
             }
             .Commit { .. } => e.committed(job.client, job.what, said, status != 0)
             .Answer => e.client_back(job.client, said, true)

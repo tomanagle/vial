@@ -485,11 +485,13 @@ struct SystemFacts {
 }
 
 fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clock } {
+    let warnings = e.inventory.warnings.clone()
     let all: u64 = 0
     let running: u64 = 0
     let paused: u64 = 0
     for c in e.containers {
         if !c.is_visible() { continue }
+        if c.uncertain_limits == .Some(c.run) { warnings.push("Live limits may differ from saved limits. Restart container ${c.saved.id} to reconcile them.") }
         all += 1
         if c.paused { paused += 1 } else if c.state.is_live() { running += 1 }
     }
@@ -509,6 +511,6 @@ fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clo
         docker_root_dir: DOCKER_ROOT, name: "vial", labels: [], server_version: compatible_version(), default_runtime: "runc", security_options: ["name=seccomp,profile=builtin", "name=cgroupns"]
         // The listing itself opens a directory descriptor.
         open_files: (std.sys.Fs.list("/proc/self/fd") ?? []).len().saturating_sub(1)
-        warnings: e.inventory.warnings.clone()
+        warnings
     }
 }

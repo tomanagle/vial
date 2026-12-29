@@ -6,6 +6,13 @@ d run --name source alpine:3.22 sh -c 'echo new >/value'
 d commit source local/other:v1
 d rm source
 d tag alpine:3.22 local/owner:v1
+d run -d --name live --pids-limit 128 --cpus .5 alpine:3.22 sleep 180
+check_limits() {
+  test "$(d inspect live -f '{{.HostConfig.PidsLimit}}')" = "$1"
+  test "$(d exec live cat /sys/fs/cgroup/pids.max)" = "$1"
+  test "$(d exec live cat /sys/fs/cgroup/cpu.max)" = "$2 100000"
+}
+check_limits 128 50000
 d run -d --name writer -v records:/data alpine:3.22 sleep 120
 d exec writer sh -ec '
   sync
@@ -28,6 +35,8 @@ refused rename original renamed
 refused network create phantomnet
 refused update --memory 128m --memory-swap 256m original
 refused network connect spare original
+refused update --pids-limit 256 --cpus .75 live
+check_limits 128 50000
 history >"$lab/events-after"
 diff -u "$lab/events-before" "$lab/events-after"
 unchanged() {
@@ -39,6 +48,9 @@ unchanged() {
 unchanged
 d exec writer sh -c 'rm /data/pad /data/pad2; sync'
 d rm -f writer
+d update --pids-limit 256 --cpus .75 live
+check_limits 256 75000
+d rm -f live
 "$vial" stop
 start_lab
 unchanged

@@ -16,7 +16,7 @@ Follow a Docker request from the Mac into the Linux guest. The host owns the VM 
 1. Decode the request. Merge a partial update with the existing settings before calling [effective_terms](../guest/engine/terms.blood). Creation, updates and restoration share this validation.
 2. Apply defaults and resolve namespace partners by ID. Use the typed settings for execution. `Terms.record` preserves unrelated JSON fields for compatibility. `whole_terms` fills in the Docker inspection response. Reject a known unsupported behavior before saving it.
 3. Prepare the change, persist it and then publish the new state and success event. [Lifecycle operations](../guest/engine/lifecycle.blood) distinguish changes a user requests from checkpoints of a process that has already started or exited. A failed checkpoint is logged.
-4. Test what Docker reports, what the process sees, which events arrive and what survives a restart. A live resource update can reach the kernel before saving its metadata fails. In that case the request fails and the previous saved limits apply on restart.
+4. Test what Docker reports, what the process sees, which events arrive and what survives a restart. A live resource update can reach the kernel before saving its metadata fails. Vial restores the previous kernel limits before reporting failure. If that fails, Docker info and Vial status flag the container until it restarts with its saved limits.
 
 ## Disk and recovery
 

@@ -52,7 +52,13 @@ fn Engine.update_container(mut e: Engine, n: u64, c: u64, body: [u8]) needs { st
         e.respond(n, 200, UPDATED)
         return
     }
-    e.start_job(n, [RUNTIME, "update", cgroup_of(id)], std.json.encode(news), [], .Update { container: c, id, terms: text })?
+    for job in e.jobs {
+        if job.what is .Update { container, .. } {
+            if container == c { fail problem(409, "Container update in progress") }
+        }
+    }
+    let prior = current_limits(id, news) ?? fail problem(500, "Could not read current limits")
+    e.start_job(n, [RUNTIME, "update", cgroup_of(id)], std.json.encode(news), [], .Update { container: c, id, terms: text, run: e.containers[c].run, prior })?
 }
 
 const UPDATED: str = "{\"Warnings\":null}"
@@ -106,4 +112,32 @@ fn Engine.container_updated(mut e: Engine, c: u64, terms: str) needs { linux.Sys
     e.containers[c].saved = next
     e.containers[c].terms = parsed
     e.container_event(c, "update", [])
+}
+
+// Read kernel values, including defaults and changes made by the workload.
+// Restore only the controls this particular update can touch.
+fn current_limits(id: str, r: oci.Resources) -> Vec<(str, str)> needs { linux.Sys } fails { std.os.Errno } {
+    let group = linux.open("$CGROUPS/$id", linux.O_DIRECTORY)?
+    defer { let _ = linux.Sys.close(group) }
+    let prior: Vec<(str, str)> = []
+    for (file, needed) in [
+        ("pids.max", r.pids.limit is .Some(_)), ("memory.max", r.memory.limit is .Some(_))
+        ("memory.low", r.memory.reservation is .Some(_)), ("cpu.weight", r.cpu.shares is .Some(_))
+        ("cpu.max", r.cpu.period is .Some(_) || r.cpu.quota is .Some(_))
+        ("cpuset.cpus", !r.cpu.cpus.is_empty()), ("cpuset.mems", !r.cpu.mems.is_empty())
+    ] {
+        if needed { prior.push((file.clone(), linux.read_setting(group, file)?)) }
+    }
+    prior
+}
+
+fn restore_limits(id: str, prior: Vec<(str, str)>) -> bool needs { linux.Sys } {
+    let group = linux.open("$CGROUPS/$id", linux.O_DIRECTORY) ?? return false
+    defer { let _ = linux.Sys.close(group) }
+    let ok = true
+    for (file, value) in prior {
+        if (try linux.read_setting(group, file)).ok() == .Some(value.clone()) { continue }
+        if (try linux.write_setting(group, file, value)) is .Err(_) { ok = false }
+    }
+    ok
 }

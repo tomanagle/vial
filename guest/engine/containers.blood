@@ -12,6 +12,7 @@ struct Container {
     program: u64
     /// Goes up with each start and stop, so that a timer knows whether it still applies.
     run: u64
+    uncertain_limits: Option<u64>
     log: Log
     /// A file that stands for its network while it runs, or -1.
     net: i32
@@ -67,7 +68,7 @@ fn Container.new(move saved: Saved, move terms: Terms, state: State) -> Containe
     // Programs may look at once, before `docker` says it again.
     let size: (u16, u16) = if terms.console_size.len() == 2 { (terms.console_size[0], terms.console_size[1]) } else { (0, 0) }
     Container {
-        gone: false, saved, terms, state, paused: false, program: 0, run: 0, log: Log.closed(), net: -1, ports: [], watched: [], size, health
+        gone: false, saved, terms, state, paused: false, program: 0, run: 0, uncertain_limits: .None, log: Log.closed(), net: -1, ports: [], watched: [], size, health
         ending: false, stops: false, starts_over: false, doomed: false, takes_volumes: false
         pause_ms: RESTART_FIRST, warning: "", visits: 0, waits_to_start: false, project: NOWHERE, worked: 0
     }
