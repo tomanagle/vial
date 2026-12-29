@@ -1,0 +1,2 @@
+# Unified diffs prefix unchanged lines with a space, even on blank lines and before tabs.
+guest/kernel/patches/*.patch whitespace=-blank-at-eol,-space-before-tab

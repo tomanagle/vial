@@ -73,10 +73,12 @@ path = Path('current')
 ready, done = Path('reading'), Path('done')
 values = [bytes([i]) * 65536 for i in (65, 66)]
 if sys.argv[1] == 'write':
-    for i in range(500):
+    # Burst saves can replace the name again even while Linux revalidates
+    # a stale lookup. Pause on alternating generations so readers see both.
+    for i in range(int(sys.argv[2])):
         Path('next').write_bytes(values[i % 2])
         Path('next').replace(path)
-        if i % 10 == 0: time.sleep(.005)
+        if i % 11 == 0: time.sleep(.005)
     done.touch()
 else:
     ready.touch()
@@ -101,9 +103,14 @@ for side in mac guest; do
   reader=$!
   for i in {1..100}; do test ! -f reading || break; sleep .05; done
   test -f reading
-  if [ "$side" = mac ]; then python3 atomic.py write; else d exec editor python atomic.py write; fi
+  if [ "$side" = mac ]; then python3 atomic.py write 5000; else d exec editor python atomic.py write 500; fi
   wait "$reader"
 done
+rm current
+d exec peer python -c '
+try: open("current", "rb")
+except FileNotFoundError: pass
+else: raise AssertionError("opened deleted file")'
 echo 'ok: Unicode, permissions and atomic replacements in both directions'
 mkdir lib one two
 echo '{"name":"fixture","version":"1.0.0","main":"index.js"}' >lib/package.json

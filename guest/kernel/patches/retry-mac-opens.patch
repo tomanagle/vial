@@ -1,0 +1,72 @@
+Retry a read-only open when another Mac save races the revalidated lookup.
+
+Linux already retries ESTALE once. Each subsequent lookup can race another
+rename before the host opens that inode. Retry only on a Mac share, before
+the file is opened, with the usual path and permission checks each time.
+Bound the retries and let a pending signal interrupt them.
+
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -1499,6 +1499,7 @@
+ #define SB_I_MULTIROOT	0x00010000	/* Multiple roots to the dentry tree */
+ #define SB_I_DELETES_NAMES 0x00020000	/* Deletes a name, whatever it stands for */
+ #define SB_I_KEEPS_ORDER 0x00040000	/* No name gets to the disk before what was written until then */
++#define SB_I_RETRY_OPEN 0x00080000	/* Lookup and open can race a host rename */
+ 
+ /* Possible states of 'frozen' field */
+ enum {
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -2032,7 +2032,7 @@
+ 	virtio_fs_start_all_queues(fs);
+ 	/* There's no disk that would have to look for what isn't wanted. */
+ 	sb->s_bdi->ra_pages = SZ_1M / PAGE_SIZE;
+-	sb->s_iflags |= SB_I_DELETES_NAMES;
++	sb->s_iflags |= SB_I_DELETES_NAMES | SB_I_RETRY_OPEN;
+ 	fuse_send_init(fm);
+ 	mutex_unlock(&virtio_fs_mutex);
+ 	return 0;
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -24,6 +24,7 @@
+ #include <linux/namei.h>
+ #include <linux/pagemap.h>
+ #include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
+ #include <linux/fsnotify.h>
+ #include <linux/personality.h>
+ #include <linux/security.h>
+@@ -4142,8 +4143,9 @@
+ 			const struct open_flags *op, unsigned flags)
+ {
+ 	struct file *file;
+-	int error;
+-
++	int error, retries = 0;
++
++retry:
+ 	file = alloc_empty_file(op->open_flag, current_cred());
+ 	if (IS_ERR(file))
+ 		return file;
+@@ -4157,8 +4159,20 @@
+ 		while (!(error = link_path_walk(s, nd)) &&
+ 		       (s = open_last_lookups(nd, file, op)) != NULL)
+ 			;
+-		if (!error)
++		if (!error) {
+ 			error = do_open(nd, file, op);
++			/* The Mac may replace the file again after LOOKUP_REVAL. */
++			if (unlikely(error == -ESTALE) && (flags & LOOKUP_REVAL) &&
++			    !(op->open_flag & (O_ACCMODE | O_CREAT | O_TRUNC)) &&
++			    !(file->f_mode & FMODE_OPENED) && nd->path.dentry &&
++			    (nd->path.dentry->d_sb->s_iflags & SB_I_RETRY_OPEN) &&
++			    d_is_reg(nd->path.dentry) && !signal_pending(current) &&
++			    retries++ < 32) {
++				terminate_walk(nd);
++				fput_close(file);
++				goto retry;
++			}
++		}
+ 		terminate_walk(nd);
+ 	}
+ 	if (likely(!error)) {
