@@ -1,0 +1,14 @@
+namespace vial
+
+// Run the bundled maintenance tools in isolated Python mode, independent
+// of the user's virtual environment and current working directory.
+fn maintenance(home: client.Home, action: str, words: Vec<str>) needs { std.sys.Host } fails { client.Problem } {
+    let bundle = client.Bundle.find()?
+    let folder = std.path.parent(bundle.service) ?? fail problem("cannot locate maintenance tools")
+    let command = std.sys.command("/usr/bin/python3")
+    for arg in ["-I", "-B", "$folder/maintenance/main.py", home.path.clone(), action.clone()] { std.sys.arg(mut command, arg) }
+    for word in words { std.sys.arg(mut command, word) }
+    let output = std.sys.Process.run_status(command) ?? fail problem("could not run maintenance tools with /usr/bin/python3")
+    if !output.stdout.is_empty() { say(output.stdout.trim()) }
+    if !(output.status is .Code { code: 0 }) { fail problem(output.stderr.trim()) }
+}

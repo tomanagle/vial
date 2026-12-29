@@ -97,6 +97,7 @@ network-test: all ## Check port conflicts, dual stack, DNS, WebSockets, proxies 
 	bash tests/daily/proxy.sh
 
 storage-test: all build/empty.ext4 ## Interrupt pulls and transactions and fill a disposable Mac volume
+	bash tests/daily/backup.sh
 	bash tests/daily/recovery.sh
 	bash tests/daily/durable.sh
 	bash tests/daily/metadata.sh
@@ -128,11 +129,12 @@ build/fetch build/resolve build/domains build/vial build/desktop build/menubar: 
 # Vial as it's installed: programs people type in `bin`, and what those need in the other folders.
 APP := build/app
 DISK_TEMPLATES := $(addprefix $(APP)/share/vial/data.ext4.,8 32 128 512)
-APP_PARTS := $(DISK_TEMPLATES) $(APP)/libexec/viald $(APP)/libexec/fetch $(APP)/libexec/resolve $(APP)/libexec/domains $(APP)/share/vial/kernel $(APP)/share/vial/root.erofs $(APP)/share/vial/data.ext4 $(APP)/share/vial/fex-licences.txt \
+APP_PARTS := $(patsubst apps/vial/maintenance/%,$(APP)/libexec/maintenance/%,$(wildcard apps/vial/maintenance/*.py)) $(DISK_TEMPLATES) $(APP)/libexec/viald $(APP)/libexec/fetch $(APP)/libexec/resolve $(APP)/libexec/domains $(APP)/share/vial/kernel $(APP)/share/vial/root.erofs $(APP)/share/vial/data.ext4 $(APP)/share/vial/fex-licences.txt \
   $(APP)/libexec/graphics/virgl_render_server $(APP)/libexec/graphics/libMoltenVK.dylib $(APP)/libexec/graphics/abilities $(APP)/share/vial/graphics-licences.txt \
   $(APP)/libexec/VialMenu.app $(APP)/Vial.app
 
 $(APP)/bin/vial: build/vial $(APP_PARTS)
+$(filter $(APP)/libexec/maintenance/%,$(APP_PARTS)): $(APP)/libexec/maintenance/%: apps/vial/maintenance/%
 $(APP)/libexec/viald: build/viald
 $(APP)/libexec/fetch: build/fetch
 $(APP)/libexec/resolve: build/resolve

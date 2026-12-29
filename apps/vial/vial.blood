@@ -19,6 +19,16 @@ pub enum Command {
     Status
     @cli.Command(help: "Check the VM, Docker context, plugins and storage without changing anything")
     Doctor
+    @cli.Command(help: "Verify and restore DIR [--volume NEW_NAME] [--replace] [--verify]")
+    Restore {
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Options")
+        words: Vec<str>
+    }
+    @cli.Command(help: "Back up a stopped VM or an idle volume to DIR [--volume NAME]")
+    Backup {
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Options")
+        words: Vec<str>
+    }
     @cli.Command(help: "Show containers, images, logs and a shell in this terminal, and control them")
     Ui
     @cli.Command(help: "Open Vial's window")
@@ -84,6 +94,8 @@ pub fn main() -> u8 {
                 .Stop => stop(home)?
                 .Status => return status(home)
                 .Doctor => return doctor(home)
+                .Restore { words } => maintenance(home, "restore", words)?
+                .Backup { words } => maintenance(home, "backup", words)?
                 .Ui => return show_ui(home)?
                 .App => show_app(home)?
                 .Menubar { word } => change_item(home, word)?

@@ -3,6 +3,10 @@ namespace vial
 const GIB: u64 = 1073741824
 
 fn start(home: client.Home, cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) needs { std.sys.Host, apple.Sys, std.os.Libc } fails { client.Problem } {
+    std.sys.Fs.make_dir_all(home.run()) ?? fail problem("could not make ${home.run()}")
+    let lock = std.sys.Fs.open("${home.path}/.maintenance", .Append) ?? fail problem("cannot open maintenance lock")
+    defer { std.sys.Fs.close_quiet(move lock) }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail problem("Another startup or disk operation is in progress")
     let began = std.sys.Clock.now()
     if cpus == .Some(0) { fail problem("--cpus must be at least 1") }
     if memory is .Some(mb) && mb < 1024 { fail problem("--memory must be at least 1024 MB") }
@@ -19,7 +23,6 @@ fn start(home: client.Home, cpus: Option<u32>, memory: Option<u32>, disk: Option
         return
     }
     let bundle = client.Bundle.find()?
-    std.sys.Fs.make_dir_all(home.run()) ?? fail problem("could not make ${home.run()}")
     if !(std.sys.Fs.exists(home.disk()) ?? false) {
         let gb = disk ?? 1024
         make_disk(home, if gb == 1024 { bundle.disk.clone() } else { "${bundle.disk}.$gb" })?
