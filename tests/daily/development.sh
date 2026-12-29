@@ -65,6 +65,11 @@ printf '{"credHelpers":{"%s":"fixture"}}\n' "$to" >"$lab/.docker/config.json"
 d tag watch-local "$to/team/web:1"
 d push "$to/team/web:1"
 d rmi "$to/team/web:1" watch-local
+# No cached local tag can satisfy the build. Resolve with the temporary
+# credential helper and read the result without the registry.
+printf 'FROM %s/team/web:1\nRUN cp /src/text /result\n' "$to" |
+  d build --pull --no-cache -t private-build -
+test "$(d run --rm --network none private-build cat /result)" = before
 d pull "$to/team/web:1"
 test "$(wc -l <"$lab/helper-log")" -ge 2
 d rm -f registry

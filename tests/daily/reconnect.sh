@@ -12,7 +12,15 @@ probe() {
     }, () => { clearTimeout(timer); socket.destroy(); });
     socket.on("error", () => process.exit(1));'
 }
+build_probe() {
+  d build --no-cache --build-arg "TARGET=$1" - <<'DOCKER'
+FROM node:22-alpine
+ARG TARGET
+RUN node -e 'const t=setTimeout(()=>process.exit(1),10000);const host=process.env.TARGET;const s=require("node:tls").connect({host,servername:host,port:443,family:4},()=>{clearTimeout(t);s.destroy()})'
+DOCKER
+}
 probe example.com
+build_probe example.com
 if [ "${ROAM_MODE:-}" = manual ]; then
   read -r -p 'Switch Wi-Fi or VPN, then press Return to check the running VM. '
 else
@@ -26,6 +34,7 @@ for target in example.com ${ROAM_HOST:+"$ROAM_HOST"}; do
     sleep 1
   done
   probe "$target"
+  build_probe "$target"
 done
 test "$(d inspect --format '{{.Id}} {{.RestartCount}}' client)" = "$client 0"
 echo "ok: DNS and outbound TLS recovered without restarting the client"

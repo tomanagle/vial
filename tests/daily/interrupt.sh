@@ -32,6 +32,9 @@ for i in {1..80}; do
   sleep .25
 done
 to=$(registry)
+printf 'FROM %s/team/test:1\nRUN sha256sum -c /check\n' "$to" |
+  d build --pull --no-cache -t recovered-build -
+d run --rm --network none recovered-build sha256sum -c /check
 d pull "$to/team/test:1"
 d run --rm "$to/team/test:1" sha256sum -c /check
 echo "ok: registry volume, interrupted pull and checksum on retry"
