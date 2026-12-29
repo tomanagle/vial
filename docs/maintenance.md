@@ -24,3 +24,9 @@ vial restore ~/Backups/records --volume restored_records
 ```
 
 Restore requires a new volume name. Point the project at the restored volume and check its contents before retiring the original.
+
+## Upgrade a disk
+
+The first launch with an unversioned disk creates a private APFS clone named `pre-upgrade-*.img`. Format 1 keeps the existing ext4 layout and uses the engine's durable records. Vial records the format after the new engine answers. A failed launch rolls back to the snapshot and preserves the failed attempt. If interrupted, the next launch resolves the pending upgrade before trying again. An unknown version stops startup.
+
+These clones share storage on the same Mac. Keep an independent backup and remove old clones only after verifying your projects.

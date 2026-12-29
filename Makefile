@@ -98,6 +98,7 @@ network-test: all ## Check port conflicts, dual stack, DNS, WebSockets, proxies 
 
 storage-test: all build/empty.ext4 ## Interrupt pulls and transactions and fill a disposable Mac volume
 	bash tests/daily/backup.sh
+	bash tests/daily/upgrade.sh
 	bash tests/daily/recovery.sh
 	bash tests/daily/durable.sh
 	bash tests/daily/metadata.sh

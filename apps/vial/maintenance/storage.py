@@ -42,6 +42,7 @@ def offline(home, allow_missing=False):
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('Disk in use. Stop Vial and wait for other maintenance to finish.')
+        require(not (home / 'upgrade-pending').exists(), 'Run vial start to resolve a pending upgrade first')
         yield disk
 
 
@@ -131,8 +132,11 @@ def backup(home, args):
         else:
             payload = staging / 'data.img'
             with offline(home) as disk:
+                marker = home / 'storage-version'
+                version = int(marker.read_text()) if marker.exists() else 0
+                require(version in (0, 1), 'Unknown storage format')
                 checksum = sparse_copy(disk, payload)
-        meta = dict(version=1, kind=kind, volume=args.volume, checksum=checksum)
+        meta = dict(version=1, storage=0 if args.volume else version, kind=kind, volume=args.volume, checksum=checksum)
         manifest = staging / 'manifest.json'
         manifest.write_text(json.dumps(meta) + '\n')
         sync(manifest)
@@ -176,5 +180,8 @@ def restore(home, args):
             with staged.open('rb') as data:
                 data.seek(1080)
                 require(data.read(2) == b'\x53\xef', 'Expected an ext4 disk')
+            require(meta.get('storage', 0) in (0, 1), 'Unsupported disk version')
+            # An unmarked restore follows the same guarded path as a legacy VM.
+            (home / 'storage-version').unlink(missing_ok=True)
             install(home, staged)
     print('Restore complete')

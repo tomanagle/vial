@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import storage
+import upgrade
 
 
 def main():
@@ -22,6 +23,9 @@ def main():
             command.add_argument('--replace', action='store_true')
             command.add_argument('--verify', action='store_true')
         command.set_defaults(function=function)
+    migration = commands.add_parser('migrate')
+    migration.add_argument('phase', choices=['prepare', 'finish', 'abort'])
+    migration.set_defaults(function=upgrade.migrate)
     args = parser.parse_args(sys.argv[2:])
     args.function(home, args)
 

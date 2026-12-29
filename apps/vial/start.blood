@@ -23,11 +23,28 @@ fn start(home: client.Home, cpus: Option<u32>, memory: Option<u32>, disk: Option
         return
     }
     let bundle = client.Bundle.find()?
-    if !(std.sys.Fs.exists(home.disk()) ?? false) {
+    let fresh = !(std.sys.Fs.exists(home.disk()) ?? false)
+    let pending = std.sys.Fs.exists("${home.path}/upgrade-pending") ?? fail problem("cannot check upgrade state")
+    if fresh && pending { fail problem("Missing disk during an upgrade. Preserve the upgrade snapshot.") }
+    if fresh {
         let gb = disk ?? 1024
         make_disk(home, if gb == 1024 { bundle.disk.clone() } else { "${bundle.disk}.$gb" })?
     }
 
+    let version = "${home.path}/storage-version"
+    let migrating = !fresh && (pending || (std.sys.Fs.read_text(version) ?? "").trim() != "1")
+    if fresh { maintenance(home, "migrate", ["finish"])? }
+    if migrating { maintenance(home, "migrate", ["prepare"])? }
+    let outcome = try boot_disk(home, bundle, cpus, memory, began)
+    if migrating {
+        if outcome is .Ok(_) { maintenance(home, "migrate", ["finish"])? }
+        else if !home.is_running() { maintenance(home, "migrate", ["abort"])? }
+    }
+    outcome?
+    connect_docker(home)?
+}
+
+priv fn boot_disk(home: client.Home, move bundle: client.Bundle, cpus: Option<u32>, memory: Option<u32>, began: u64) needs { std.sys.Host, apple.Sys, std.os.Libc } fails { client.Problem } {
     let (mac_cpus, mac_memory) = resources()
     // Our VM needs two of the Mac's CPUs for itself.
     let count = cpus ?? (if mac_cpus > 3 { mac_cpus - 2 } else { 1 }).to_u32()
@@ -73,7 +90,6 @@ fn start(home: client.Home, cpus: Option<u32>, memory: Option<u32>, disk: Option
         fail problem("${if over { "Vial ended while starting" } else { "Vial didn't start in time" }}. The end of ${home.log()}:\n${last_lines(home.log(), 5)}")
     }
     say("Vial started in ${(std.sys.Clock.now() - began) / 1000000} ms.")
-    connect_docker(home)?
 }
 
 /// Only problems go to the console, because each letter there interrupts the VM. And Linux shouldn't
