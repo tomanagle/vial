@@ -30,3 +30,9 @@ Restore requires a new volume name. Point the project at the restored volume and
 The first launch with an unversioned disk creates a private APFS clone named `pre-upgrade-*.img`. Format 1 keeps the existing ext4 layout and uses the engine's durable records. Vial records the format after the new engine answers. A failed launch rolls back to the snapshot and preserves the failed attempt. If interrupted, the next launch resolves the pending upgrade before trying again. An unknown version stops startup.
 
 These clones share storage on the same Mac. Keep an independent backup and remove old clones only after verifying your projects.
+
+## Manage disk space
+
+Use `vial disk` to see host allocation, guest free space and the bytes written to each Compose project's container layers and local volumes. Unlabelled objects appear under `(unassigned)`. Image layers and caches can be shared across projects. The report warns below 5 GiB free on the Mac. Guest warnings start below 10% free or 1 GiB, whichever is smaller.
+
+For offline changes install `brew install e2fsprogs`. Make a backup, run `vial stop`, then use `vial disk grow 64` to grow to 64 GiB or `vial disk reclaim` to copy only allocated ext4 blocks. Growth accepts whole GiB up to 1024. Neither command deletes Docker objects. Vial validates a temporary copy before switching. Leave enough Mac space for that copy. APFS snapshots can retain blocks after compaction.

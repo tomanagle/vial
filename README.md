@@ -27,7 +27,7 @@ build/app/bin/vial stop
 
 `vial start` adds a Docker context called `vial` and doesn't change which one you use, so OrbStack or Docker Desktop keep working next to it. To switch, use `docker context use vial`. If you don't have `docker`, Compose or Buildx, it downloads the official ones and makes `vial` the context.
 
-Vial keeps its images, containers and log in `~/.vial`. The VM disk, `data.img`, grows as you use it, up to 1 TiB by default. To limit a new VM to four CPUs, 4096 MiB of memory and a 32 GiB disk, use `vial start --cpus 4 --memory 4096 --disk 32`. Choose 8, 32, 128, 512 or 1024 GiB when creating the disk. Omit `--disk` on later starts to reuse it. Vial refuses to resize an existing disk.
+Vial keeps its images, containers and log in `~/.vial`. The VM disk, `data.img`, grows as you use it, up to 1 TiB by default. To limit a new VM to four CPUs, 4096 MiB of memory and a 32 GiB disk, use `vial start --cpus 4 --memory 4096 --disk 32`. Choose 8, 32, 128, 512 or 1024 GiB when creating the disk. Omit `--disk` on later starts to reuse it. To expand an existing disk, stop Vial and run `vial disk grow 64` for a 64 GiB disk.
 
 `vial status` shows the VM and disk settings. If Docker can't connect, run `vial doctor` to check the VM, Docker context, Compose, Buildx and free Mac storage. It leaves your settings alone.
 

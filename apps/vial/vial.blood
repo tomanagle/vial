@@ -10,7 +10,7 @@ pub enum Command {
         cpus: Option<u32>
         @cli.Command(value_name: "MB", help: "Memory for containers. Without it, a quarter of the Mac's")
         memory: Option<u32>
-        @cli.Command(value_name: "GiB", help: "Size of a new disk in GiB (8, 32, 128, 512 or 1024). Existing disks keep their size")
+        @cli.Command(value_name: "GiB", help: "Size of a new disk in GiB (8, 32, 128, 512 or 1024). Use vial disk grow for existing disks")
         disk: Option<u32>
     }
     @cli.Command(help: "Stop every container, and then Vial")
@@ -19,6 +19,11 @@ pub enum Command {
     Status
     @cli.Command(help: "Check the VM, Docker context, plugins and storage without changing anything")
     Doctor
+    @cli.Command(help: "Show storage by project or, when stopped, grow GIB or reclaim unused space")
+    Disk {
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Options")
+        words: Vec<str>
+    }
     @cli.Command(help: "Verify and restore DIR [--volume NEW_NAME] [--replace] [--verify]")
     Restore {
         @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Options")
@@ -94,6 +99,7 @@ pub fn main() -> u8 {
                 .Stop => stop(home)?
                 .Status => return status(home)
                 .Doctor => return doctor(home)
+                .Disk { words } => maintenance(home, "disk", words)?
                 .Restore { words } => maintenance(home, "restore", words)?
                 .Backup { words } => maintenance(home, "backup", words)?
                 .Ui => return show_ui(home)?

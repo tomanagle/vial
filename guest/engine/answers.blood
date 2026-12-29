@@ -471,6 +471,7 @@ struct SystemFacts {
     index_server_address: str
     @std.Json(rename: "NFd")
     open_files: u64
+    vial_free_bytes: u64
     @std.Json(rename: "NCPU")
     cpus: u64
     @std.Json(rename: "MemTotal")
@@ -484,8 +485,12 @@ struct SystemFacts {
     warnings: Vec<str>
 }
 
-fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clock } {
+fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clock, linux.Sys } {
     let warnings = e.inventory.warnings.clone()
+    let (capacity, free) = linux.disk_space(DATA) ?? (0, 0)
+    if capacity > 0 && free < std.num.min(capacity / 10, 1073741824) {
+        warnings.push("Vial disk is low on space. Check vial disk and docker system df.")
+    }
     let all: u64 = 0
     let running: u64 = 0
     let paused: u64 = 0
@@ -510,6 +515,7 @@ fn Engine.system_facts(e: Engine) -> SystemFacts needs { std.sys.Fs, std.sys.Clo
         operating_system: "Vial", os_type: "linux", architecture: "aarch64", index_server_address: "https://index.docker.io/v1/", cpus: count_cpus(), memory: memory_size()
         docker_root_dir: DOCKER_ROOT, name: "vial", labels: [], server_version: compatible_version(), default_runtime: "runc", security_options: ["name=seccomp,profile=builtin", "name=cgroupns"]
         // The listing itself opens a directory descriptor.
+        vial_free_bytes: free
         open_files: (std.sys.Fs.list("/proc/self/fd") ?? []).len().saturating_sub(1)
         warnings
     }
