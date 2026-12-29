@@ -35,7 +35,7 @@ See [data and recovery](docs/maintenance.md) for whole-VM backups and restoring 
 
 On a user-defined bridge, `docker network create --ipv6 dev` adds local IPv6 addresses alongside IPv4. You can specify one IPv4 subnet and one IPv6 `/64`. Containers can use each other's names over either protocol. Published ports and internet access still use IPv4.
 
-Containers can use any folder that you can: `docker run -v ~/code/shop:/app …`. A writable mount can change your original files. Add `:ro` to the mount for read-only access. macOS asks once before Vial may look into some of them, such as Documents, Desktop and Downloads.
+Containers can use any folder that you can: `docker run -v ~/code/shop:/app …`. A writable mount can change your original files. Mac file access uses the Mac account running Vial. Changing the Linux user alone does not protect a writable Mac mount. Add `:ro` to the mount for read-only access. macOS asks once before Vial may look into some of them, such as Documents, Desktop and Downloads.
 
 Projects made for Linux often use folders that you can't make on a Mac, such as `/etc/pihole` or `/srv/app`. Vial keeps those in its VM.
 

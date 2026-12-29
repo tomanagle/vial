@@ -88,6 +88,7 @@ tools-test: all ## Exercise Testcontainers, Dev Containers, Compose Watch and Bu
 
 files-test: all ## Check Git, Vite, concurrent writes and watched renames on Mac shares
 	bash tests/daily/files.sh
+	bash tests/daily/shared.sh
 	bash tests/daily/rename.sh
 
 network-test: all ## Check port conflicts, dual stack, DNS, WebSockets, proxies and TLS
